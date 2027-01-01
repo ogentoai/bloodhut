@@ -1,0 +1,367 @@
+namespace hut.server
+
+// A connection with a port of a sandbox is only bytes for as long as it lives. A few threads look after all of them, so that a
+// thousand that are silent cost nothing.
+
+pub const PUMPS: u64 = 2
+/// So much may wait on its way to one side before we stop listening to the other.
+priv const FULL: u64 = 1 << 20
+/// A program that says nothing for this long, in milliseconds, has lost its visitor.
+priv const SILENCE: u64 = 900_000
+
+/// How what a program says is changed on its way.
+pub enum Pass {
+    /// An answer of which the head still has to come. It gets these lines.
+    Head { add: str }
+    Bytes
+    /// The visitor speaks WebSocket, and the program doesn't know that.
+    Frames
+}
+
+/// A visitor, and the program that they came for.
+pub struct Pipe {
+    pub id: str
+    pub visitor: i32
+    /// -1 when it has said its last word.
+    pub program: i32
+    pub pass: Pass
+    /// What waits for the visitor, and what waits for the program.
+    pub down: std.bytes.Bytes
+    pub up: std.bytes.Bytes
+    /// The beginning of something that isn't complete yet.
+    part: std.bytes.Bytes
+    answered: bool = false
+    last: u64 = 0
+    told: u64 = 0
+    wants: u64 = 5
+}
+
+pub fn pipe(id: str, program: i32, move pass: Pass) -> Pipe { Pipe { id: id.clone(), visitor: -1, program, pass, down: std.bytes.Bytes.new(), up: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() } }
+
+pub shareable service Pumps {
+    fn give(move p: Pipe)
+    /// Who came since the last time.
+    fn fresh() -> Vec<Pipe>
+    fn ready(move w: std.sys.Waker)
+}
+
+priv struct Hall { waiting: Vec<Pipe> = [], wakers: Vec<std.sys.Waker> = [], next: u64 = 0 }
+
+priv fn hall() -> Shared<Mutex<Hall>> { std.sync.Shared.new_mutex<Hall>(Hall {}) }
+
+priv fn close_hall(move b: Shared<Mutex<Hall>>) {
+    std.sync.Shared.release_mutex_with(move b) { move h => {
+        let Hall { wakers, .. } = move h
+        std.Vec.drain_with(move wakers) { move w => w.release() }
+    } }
+}
+
+pub layer Pumps.Here: Pumps {
+    let book: Shared<Mutex<Hall>> = hall()
+    defer close_hall(move book)
+
+    fn give(move p: Pipe) {
+        std.sync.Shared.with_mutex(book, { mut h =>
+            h.waiting.push(p)
+            h.next += 1
+            if h.wakers.len() > 0 { h.wakers[h.next % h.wakers.len()].wake() }
+        })
+    }
+    fn fresh() -> Vec<Pipe> {
+        std.sync.Shared.with_mutex(book, { mut h => {
+            let out = h.waiting.clone()
+            h.waiting = []
+            out
+        } })
+    }
+    fn ready(move w: std.sys.Waker) {
+        std.sync.Shared.with_mutex(book, { mut h => h.wakers.push(w.share()) })
+        w.release()
+    }
+}
+
+/// What one call on a connection did.
+priv enum Did { Some { n: u64 }, Later, Ended }
+
+priv fn did(e: std.sys.IoError) -> Did { if e.kind is .WouldBlock || e.kind is .Other(c) && c == std.os.EINTR { .Later } else { .Ended } }
+
+priv fn take_in(raw: i32, mut into: std.bytes.Bytes) -> Did needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let r: Did = try {
+        let n = std.sys.Net.recv_upto(fd, mut into, 262_144)?
+        if n == 0 { .Ended } else { .Some(n) }
+    } catch { e => did(e) }
+    let _ = std.os.into_raw(move fd)
+    r
+}
+
+/// Sends what waits, as far as it goes. False if nobody takes it any more.
+priv fn send_out(raw: i32, mut from: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if from.len() == 0 { return true }
+    let fd = std.os.from_raw(raw)
+    let at: u64 = 0
+    let ok = true
+    while at < from.len() {
+        let r: Did = try { .Some(std.sys.Net.send_from(fd, from, at)?) } catch { e => did(e) }
+        match r {
+            .Some(n) => at += n
+            .Later => break
+            .Ended => {
+                ok = false
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    from.consume(at)
+    ok
+}
+
+priv fn hang_up(raw: i32) needs { std.sys.Net } { if raw >= 0 { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+
+/// Carries bytes for as long as this server lives.
+pub fn pump() needs { Pumps, Now, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let .Some(ear) = (try std.sys.Poll.open()).ok() else { return }
+    let .Some(w) = (try ear.waker(std.sys.Token { raw: 0 })).ok() else { return }
+    Pumps.ready(move w)
+    let pipes: Map<u64, Pipe> = Map.new()
+    let n: u64 = 0
+    let swept: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(262_144)
+    while true {
+        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(5_000_000_000)) ?? 0
+        let now = now_ms()
+        for fresh in Pumps.fresh() {
+            let p = fresh.clone()
+            n += 1
+            p.last = now
+            for raw in [p.visitor, p.program] {
+                let fd = std.os.from_raw(raw)
+                std.sys.Net.set_nonblocking(fd, true) ?? ()
+                let _ = std.os.into_raw(move fd)
+            }
+            let ok = true
+            for side in [(p.visitor, n * 2), (p.program, n * 2 + 1)] { if (try std.sys.Poll.register(mut ear, side.0, std.sys.Token { raw: side.1 }, std.sys.Interest.of(.Readable))) is .Err(_) { ok = false } }
+            ok = ok && send_out(p.program, mut p.up) && send_out(p.visitor, mut p.down)
+            if ok {
+                p.listen(mut ear, n)
+                pipes.insert(n, p)
+            } else { p.end() }
+        }
+        for e in events {
+            let key = e.token.raw / 2
+            if key == 0 { continue }
+            let .Some(p) = pipes.remove(key) else { continue }
+            if p.step(e, mut buf, now) {
+                p.listen(mut ear, key)
+                pipes.insert(key, p)
+            } else { p.end() }
+        }
+        if now > swept + 5_000 {
+            swept = now
+            for key in pipes.keys() {
+                let .Some(p) = pipes.get_cloned(key) else { continue }
+                // Who speaks WebSocket may be silent for as long as they like.
+                let late = now > p.last + SILENCE && !(p.pass is .Bytes && p.told == std.u64.MAX) && !(p.pass is .Frames)
+                if !late { continue }
+                let _ = pipes.remove(key)
+                if !p.answered { let _ = refuse(mut p, 504, "upstream_timeout") }
+                p.end()
+            }
+        }
+    }
+}
+
+priv fn Pipe.end(p: Pipe) needs { Now, std.sys.Net } {
+    hang_up(p.visitor)
+    hang_up(p.program)
+    Now.leave(p.id)
+}
+
+/// Says to the visitor what went wrong, if they haven't heard anything yet.
+priv fn refuse(mut p: Pipe, status: u64, word: str) -> bool needs { std.sys.Net } {
+    let body = "{\"error\": \"$word\"}"
+    p.down.push_str("HTTP/1.1 $status ${if status == 504 { "Gateway Timeout" } else { "Bad Gateway" }}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nContent-Security-Policy: frame-ancestors *\r\nConnection: close\r\n\r\n$body")
+    p.answered = true
+    send_out(p.visitor, mut p.down)
+}
+
+/// Something happened on one side. False if this is over.
+priv fn Pipe.step(mut p: Pipe, e: std.sys.PollEvent, mut buf: std.bytes.Bytes, now: u64) -> bool needs { Now, std.sys.Net } {
+    let visitor = e.token.raw % 2 == 0
+    if !visitor && p.program < 0 { return true }
+    if e.writable {
+        let ok = if visitor { send_out(p.visitor, mut p.down) } else { send_out(p.program, mut p.up) }
+        if !ok && visitor { return false }
+    }
+    if e.readable || e.hangup || e.error {
+        // A program that is gone may still have left something. Then we take all of it.
+        for _ in 0..(if e.hangup && !visitor { 64u64 } else { 1 }) {
+            buf.clear()
+            match take_in(if visitor { p.visitor } else { p.program }, mut buf) {
+                .Later => break
+                .Ended => {
+                    if visitor { return false }
+                    hang_up(p.program)
+                    p.program = -1
+                    if !p.answered && p.pass is .Head(_) { let _ = refuse(mut p, 502, "container_unreachable") }
+                    if p.pass is .Frames { push_frame(mut p.down, 8, [3, 232]) }
+                    break
+                }
+                .Some(_) => {
+                    p.last = now
+                    if p.told != std.u64.MAX && now > p.told + 1000 {
+                        p.told = now
+                        Now.touch(p.id)
+                    }
+                    if visitor {
+                        if p.pass is .Frames { if !p.unwrap(buf) { return false } } else { p.up.push_bytes(buf) }
+                    } else if !p.hear(buf) { return send_out(p.visitor, mut p.down) && p.down.len() > 0 }
+                }
+            }
+        }
+        if p.program >= 0 && !send_out(p.program, mut p.up) { p.up.clear() }
+        if !send_out(p.visitor, mut p.down) { return false }
+    }
+    p.program >= 0 || p.down.len() > 0
+}
+
+/// Tells Linux what we want to hear about.
+priv fn Pipe.listen(mut p: Pipe, mut ear: std.sys.Poller, key: u64) needs { std.sys.Poll } {
+    // Two bits for each side: to read, and to write.
+    let w = (if p.up.len() < FULL { 1u64 } else { 0 }) | (if p.down.len() > 0 { 2u64 } else { 0 }) | (if p.down.len() < FULL { 4u64 } else { 0 }) | (if p.up.len() > 0 { 8u64 } else { 0 })
+    if w & 3 != p.wants & 3 { std.sys.Poll.modify(mut ear, p.visitor, std.sys.Token { raw: key * 2 }, both(w & 3)) ?? () }
+    if p.program >= 0 && w & 12 != p.wants & 12 { std.sys.Poll.modify(mut ear, p.program, std.sys.Token { raw: key * 2 + 1 }, both(w >> 2)) ?? () }
+    p.wants = w
+}
+
+priv fn both(bits: u64) -> std.sys.Interest {
+    let i = if bits & 1 > 0 { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+    if bits & 2 > 0 { i.with(.Writable) } else { i }
+}
+
+/// What the other side said before the visitor was there.
+pub fn Pipe.hear_first(mut p: Pipe, more: Vec<u8>) { if more.len() > 0 { push_frame(mut p.down, 2, more) } }
+
+/// What the program says. False if it makes no sense.
+priv fn Pipe.hear(mut p: Pipe, more: [u8]) -> bool needs { std.sys.Net } {
+    match p.pass {
+        .Bytes => p.down.push_bytes(more)
+        .Frames => {
+            let at: u64 = 0
+            while at < more.len() {
+                let n = std.num.min(more.len() - at, 32_768)
+                push_frame(mut p.down, 2, more[at..at + n])
+                at += n
+            }
+        }
+        .Head { add } => {
+            p.part.push_bytes(more)
+            while true {
+                let end = std.bytes.find(p.part, 0, p.part.len(), b"\r\n\r\n")
+                if p.part.len() >= 5 && !std.bytes.starts_with(p.part, b"HTTP/") || end == p.part.len() && end > HEAD {
+                    hang_up(p.program)
+                    p.program = -1
+                    return refuse(mut p, 502, "container_unreachable") && false
+                }
+                if end == p.part.len() { return true }
+                let (head, last) = answer_head(std.text.from_utf8_lossy(p.part.view_range(0, end)), add)
+                p.down.push_str(head)
+                p.part.consume(end + 4)
+                // "Go on" isn't the answer yet.
+                if !last { continue }
+                p.answered = true
+                p.down.push_bytes(p.part)
+                p.part.clear()
+                // After a switch to another protocol both may be silent for as long as they like.
+                if head[9..12] == "101" { p.told = std.u64.MAX }
+                p.pass = .Bytes
+                return true
+            }
+        }
+    }
+    true
+}
+
+/// The head of an answer as the visitor gets it, and if it is the real one.
+pub fn answer_head(head: str, add: str) -> (str, bool) {
+    let lines = head.split("\r\n")
+    let status = if head.len() >= 12 { head[9..12].clone() } else { "200" }
+    if status.starts_with("1") && status != "101" { return ("$head\r\n\r\n", false) }
+    let out = "${lines[0]}\r\n"
+    let framed = false
+    for i in 1..lines.len() {
+        let name = small(lines[i][..lines[i].find(":") ?? 0])
+        if status != "101" && (name == "connection" || name == "keep-alive") { continue }
+        if name == "content-security-policy" { framed = true }
+        out.push("${lines[i]}\r\n")
+    }
+    if !framed { out.push("Content-Security-Policy: frame-ancestors *\r\n") }
+    out.push(add)
+    if status != "101" { out.push("Connection: close\r\n") }
+    out.push("\r\n")
+    (out, true)
+}
+
+/// A frame of a WebSocket from a server.
+pub fn push_frame(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(0x80 | kind)
+    if body.len() < 126 { out.push_byte(body.len().to_u8()) } else if body.len() < 65_536 {
+        out.push_byte(126)
+        out.push_u16_be(body.len().to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(body.len())
+    }
+    out.push_bytes(body)
+}
+
+/// Takes the frames of a visitor apart. False if they say goodbye, or make no sense.
+priv fn Pipe.unwrap(mut p: Pipe, more: [u8]) -> bool {
+    p.part.push_bytes(more)
+    while p.part.len() >= 6 {
+        let first = p.part.byte(0)
+        let second = p.part.byte(1)
+        // What a browser sends is always masked.
+        if second & 0x80 == 0 { return false }
+        let n = (second & 0x7f).to_u64()
+        let at: u64 = 2
+        if n >= 126 {
+            let wide: u64 = if n == 126 { 2 } else { 8 }
+            at = 2 + wide
+            if p.part.len() < at + 4 { return true }
+            n = 0
+            for i in 2..at { n = n << 8 | p.part.byte(i).to_u64() }
+        }
+        if n > 16 << 20 { return false }
+        if p.part.len() < at + 4 + n { return true }
+        let body = std.bytes.Bytes.with_capacity(n)
+        for i in 0..n { body.push_byte(p.part.byte(at + 4 + i) ^ p.part.byte(at + i % 4)) }
+        p.part.consume(at + 4 + n)
+        match first & 15 {
+            0 | 1 | 2 => p.up.push_bytes(body)
+            8 => return false
+            9 => push_frame(mut p.down, 10, body)
+            _ => {}
+        }
+    }
+    true
+}
+
+test "frames of a visitor" {
+    let p = pipe("", -1, .Frames)
+    // "Hello" as the standard has it, in two pieces.
+    assert p.unwrap([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f]) && p.up.len() == 0
+    assert p.unwrap([0x9f, 0x4d, 0x51, 0x58]) && std.text.from_utf8_lossy(p.up) == "Hello"
+    assert !p.unwrap([0x88, 0x80, 0, 0, 0, 0])
+    push_frame(mut p.down, 2, b"ab")
+    assert p.down.view_of().eq([0x82, 2, 'a', 'b'])
+}
+
+test "heads of answers" {
+    let (h, last) = answer_head("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nX: y", "Z: 1\r\n")
+    assert last && h == "HTTP/1.1 200 OK\r\nX: y\r\nContent-Security-Policy: frame-ancestors *\r\nZ: 1\r\nConnection: close\r\n\r\n"
+    assert !answer_head("HTTP/1.1 103 Early Hints\r\nLink: x", "").1
+    assert answer_head("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade", "").0.contains("Connection: Upgrade")
+}

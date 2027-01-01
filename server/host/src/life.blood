@@ -1,0 +1,290 @@
+namespace hut.server
+
+/// Everything that the life of a sandbox needs.
+pub bundle World = { Book, Now, Nets, Post, Work, Os, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+
+pub fn disks_of(id: str) -> str needs { Book } { "${Book.home()}/disks/$id" }
+
+/// The folder with the disk of an image, or of a snapshot.
+pub fn image_at(disk: str) -> str needs { Book } { "${Book.home()}/templates/$disk" }
+
+priv fn seed_at(cpu: u64, memory: u64) -> str needs { Book } { "${Book.home()}/seeds/${Book.get("marks", "kit") ?? "0"}-$cpu-$memory" }
+
+/// So much memory sandboxes that are awake may have together, in GB.
+pub fn most_memory() -> u64 needs { Book, std.sys.Fs } {
+    let set = Book.set().memory
+    if set > 0 { set } else { std.num.max(strength().memory_gb.saturating_sub(2), 1) }
+}
+
+/// Is there room for a sandbox of this size? One that is awake already isn't counted twice.
+pub fn room_for(memory: u64, already: u64) needs { Book, std.sys.Fs } fails { Fault } {
+    let most = most_memory()
+    let now = awake().saturating_sub(already)
+    if now + memory > most { fail fault(409, "instance_limit_reached", "This server runs at most $most GB of memory at once. $now GB are running now, and this would add $memory GB. Stop or sleep another instance first.") }
+}
+
+/// An empty disk of this many GB, ready to be used. The first of each size is made, the others are copies.
+pub fn blank(gb: u64, to: str) needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Silent } {
+    let dir = "${Book.home()}/blanks"
+    let at = "$dir/$gb"
+    if !(std.sys.Fs.exists(at) ?? false) {
+        let new = "$at.${hex_of(4)}"
+        // The mark tells the agent that nobody owns it yet.
+        let _ = shell("set -e; mkdir -p ${sh(dir)} ${sh("$new.d")}; touch ${sh("$new.d")}/.hut-new; truncate -s ${gb}G ${sh(new)}; mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 -d ${sh("$new.d")} ${sh(new)}; mv ${sh(new)} ${sh(at)}; rm -rf ${sh("$new.d")}")?
+    }
+    clone_file(at, to)?
+}
+
+/// What a machine is told at its start.
+priv fn go_for(b: Box) -> hut.wire.Go needs { Book, std.sys.Clock } {
+    let env = b.image.env.clone()
+    // So that a program can find out where it is, the way it does at Agent37.
+    env.push("AGENT37_INSTANCE_ID=${b.id}")
+    env.push("AGENT37_GATEWAY_PORT=${if b.image.port > 0 { b.image.port } else { 3737 }}")
+    if b.image.ref_.len() > 0 { env.push("AGENT37_RUNTIME_IMAGE_REF=${b.image.ref_}") }
+    if b.boat is .Some(x) { env.push("BOAT_SANDBOX_ID=${b.id}") }
+    for k in b.env.keys_view() { env.push("$k=${opened(b.home, b.env.lookup(k) ?? "")}") }
+    hut.wire.Go {
+        name: if b.boat is .Some(_) { "boat" } else { b.id.clone() }, now_us: (std.sys.Clock.wall().ns / 1000).to_u64(), env, argv: b.image.argv.clone(), user: b.image.user.clone(), cwd: b.image.cwd.clone(), mount: b.mount.clone()
+        dns: ["1.1.1.1", "8.8.8.8"], stop_signal: b.image.signal, fresh: b.fresh, ssh: keys_for(b.home), ssh_key: b.ssh_key.clone(), ca: if b.network.rules.len() > 0 { Book.get("marks", "ca") ?? "" } else { "" }
+    }
+}
+
+/// Who may come into the sandboxes of this workspace over SSH.
+pub fn keys_for(home: str) -> str needs { Book } {
+    let out = ""
+    for k in every<SshKey>("ssh-keys") { if k.home == home { out.push("${k.line}\n") } }
+    out
+}
+
+@derive(std.Json)
+pub struct SshKey { pub id: str, pub home: str, pub name: str, pub line: str, pub fingerprint: str, pub kind: str, pub created: u64 }
+
+/// A value that was given by the name of a saved key.
+pub fn opened(home: str, v: str) -> str needs { Book } {
+    if !v.starts_with("\u{1}secret:") { return v.clone() }
+    if find<Secret>("secrets", "$home/${v[8..]}") is .Some(s) { s.value } else { "" }
+}
+
+@derive(std.Json)
+pub struct Secret { pub home: str, pub name: str, pub value: str, pub created: u64, pub updated: u64 }
+
+/// The last words of a machine.
+priv fn last_words(jail: str) -> str needs { Book, std.sys.Fs } {
+    let text = (std.sys.Fs.read_text("${jail_of(Book.home(), jail)}/log") ?? "").trim()
+    clip(if text.len() > 2000 { text[text.floor_char_boundary(text.len() - 2000)..].clone() } else { text }, 2000)
+}
+
+/// Gives a sandbox a machine and begins its program. Its disks are where they belong. Whoever calls this holds the sandbox.
+pub fn rise(id: str) needs { World } fails { Fault } {
+    let .Some(b) = box(id) else { fail fault(404, "not_found", "Instance not found.") }
+    try { begin_machine(b, .None)? } catch { Silent { why } => {
+        let words = if box(id) is .Some(x) && x.jail.len() > 0 { last_words(x.jail) } else { "" }
+        drop_machine(id)
+        fail Fault { status: 502, code: "provisioning_failed", why: "The machine didn't start: $why", detail: words }
+    } }
+}
+
+/// `memory` is a folder with the saved memory of a machine, if it should go on from there.
+priv fn begin_machine(b: Box, memory: Option<str>) needs { World } fails { Silent } {
+    let home = Book.home()
+    let at = disks_of(b.id)
+    let slot = Nets.take()?
+    let jail = "${b.id}-${b.runs + 1}"
+    let _ = amend(b.id, { mut x =>
+        x.jail = jail.clone()
+        x.slot = slot
+        x.runs += 1
+        x.pid = 0
+    })
+    connect(b, slot, jail)?
+    let kit = Book.set().kit
+    let disks: Vec<(str, str)> = [("$kit/tools", "tools"), ("$at/system", "system"), ("$at/data", "data")]
+    let start = Start { jail: jail.clone(), slot, cpu: b.cpu, memory_mb: b.memory * 1024, files: disks, writes: ["system", "data"] }
+    let seed = seed_at(b.cpu, b.memory)
+    let from = memory ?? (if std.sys.Fs.exists("$seed/state") ?? false { seed.clone() } else { "" })
+    let pid: u64 = 0
+    if from.len() > 0 {
+        start.files.push(("$from/memory", "memory"))
+        start.files.push(("$from/state", "state"))
+        pid = launch(start)?
+        load(home, jail)?
+        if memory is .None { look_again(home, jail)? }
+        go_on(home, jail)?
+    } else {
+        start.files.push(("$kit/kernel", "kernel"))
+        start.files.push(("$kit/agent", "agent"))
+        pid = boot(start)?
+    }
+    let _ = amend(b.id, { mut x => x.pid = pid })
+    let talk = talk_of(home, jail)
+    wait_for_agent(talk, jail, pid)?
+    if memory is .Some(_) {
+        let _ = answer_to_json(talk, 't', hut.wire.Now { now_us: (std.sys.Clock.wall().ns / 1000).to_u64() }, 20_000)?
+    } else {
+        let _ = answer_to_json(talk, 'g', go_for(b), 60_000)?
+        let _ = amend(b.id, { mut x => x.fresh = false })
+    }
+}
+
+priv fn wait_for_agent(talk: str, jail: str, pid: u64) needs { World } fails { Silent } {
+    let until = now_ms() + 30_000
+    while true {
+        let r = try answer_to(talk, 'h', [], 5_000)
+        if r is .Ok(_) { return }
+        if !lives(jail, pid) { fail silent("It stopped while it began.") }
+        if now_ms() > until { fail silent("Its agent didn't answer within 30 seconds.") }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+}
+
+/// Takes the machine of a sandbox away. Its disks stay.
+pub fn drop_machine(id: str) needs { World } {
+    let .Some(b) = box(id) else { return }
+    if b.jail.len() > 0 {
+        end_process(b.jail, b.pid)
+        end_egress(b.slot)
+        Nets.give(b.slot)
+    }
+    let _ = amend(id, { mut x =>
+        x.jail = ""
+        x.pid = 0
+        x.slot = 0
+    })
+}
+
+/// Ends the program of a sandbox in peace, and then its machine.
+pub fn settle_down(id: str) needs { World } {
+    let .Some(b) = box(id) else { return }
+    if b.pid > 0 { let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'q', hut.wire.Hold { seconds: 10 }, 20_000) }
+    drop_machine(id)
+}
+
+/// Saves the memory of a sandbox and lets go of its machine. Gives what it said if that didn't work, and then it runs on.
+pub fn doze(id: str) needs { World } fails { Silent } {
+    let .Some(b) = box(id) else { fail silent("It is gone.") }
+    let home = Book.home()
+    let root = jail_of(home, b.jail)
+    stand_still(home, b.jail)?
+    try {
+        // Only what is in memory gets written. The rest is in the file that this machine began with.
+        if std.sys.Fs.exists("$root/memory") ?? false {
+            clone_file("$root/memory", "$root/new-memory")?
+            let _ = own("$root/new-memory", user_of(b.slot))
+        }
+        save(home, b.jail)?
+        let at = disks_of(id)
+        std.sys.Fs.rename("$root/new-memory", "$at/memory") ?? fail silent("The memory can't be kept.")
+        std.sys.Fs.rename("$root/new-state", "$at/state") ?? fail silent("The memory can't be kept.")
+    } catch { Silent { why } => {
+        let _ = try go_on(home, b.jail)
+        fail silent(why)
+    } }
+    drop_machine(id)
+    let _ = amend(id, { mut x => x.dozes = true })
+}
+
+priv fn forget_memory(id: str) needs { World } {
+    for f in ["memory", "state"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () }
+    let _ = amend(id, { mut x => x.dozes = false })
+}
+
+/// Wakes a sandbox with its memory. If that is of no use any more, it begins fresh from its disks, and says so.
+pub fn rouse(id: str) needs { World } fails { Fault } {
+    let .Some(b) = box(id) else { fail fault(404, "not_found", "Instance not found.") }
+    let why = ""
+    if b.dozes {
+        try {
+            begin_machine(b, .Some(disks_of(id)))?
+            // The machine has the files under names of its own now.
+            for f in ["memory", "state"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () }
+            let _ = amend(id, { mut x =>
+                x.dozes = false
+                x.reason = .None
+            })
+            return
+        } catch { Silent { why: w } => {
+            why = w
+            note("${id}: its memory can't be used: $w")
+            drop_machine(id)
+        } }
+    }
+    forget_memory(id)
+    rise(id)?
+    let now = now_s()
+    let _ = amend(id, { mut x => x.reason = .Some(Reason { code: "memory_not_restored", message: "The memory from before the sleep could not be restored, so the instance booted fresh. Its files are kept.", detail: why.clone(), operation: "wake", at: now }) })
+}
+
+/// Copies both disks while nothing changes on them.
+pub fn copy_disks(b: Box, to: str) needs { World } fails { Silent } {
+    let at = disks_of(b.id)
+    std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for a copy.")
+    let talk = talk_of(Book.home(), b.jail)
+    if b.pid > 0 { let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 30 }, 40_000)? }
+    let r: Result<(), Silent> = try {
+        clone_file("$at/system", "$to/system")?
+        clone_file("$at/data", "$to/data")?
+    }
+    if b.pid > 0 { let _ = try answer_to(talk, 'y', [], 20_000) }
+    r?
+}
+
+/// Copies a running machine with its memory. It stands still meanwhile.
+pub fn copy_alive(b: Box, to: str) needs { World } fails { Silent } {
+    let home = Book.home()
+    let root = jail_of(home, b.jail)
+    let at = disks_of(b.id)
+    std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for a copy.")
+    stand_still(home, b.jail)?
+    let r: Result<(), Silent> = try {
+        if std.sys.Fs.exists("$root/memory") ?? false {
+            clone_file("$root/memory", "$root/new-memory")?
+            let _ = own("$root/new-memory", user_of(b.slot))
+        }
+        save(home, b.jail)?
+        clone_file("$at/system", "$to/system")?
+        clone_file("$at/data", "$to/data")?
+        std.sys.Fs.rename("$root/new-memory", "$to/memory") ?? fail silent("The memory can't be kept.")
+        std.sys.Fs.rename("$root/new-state", "$to/state") ?? fail silent("The memory can't be kept.")
+    }
+    let _ = try go_on(home, b.jail)
+    r?
+}
+
+/// Boots a machine of this size without a sandbox and saves it, so that the next ones begin where it is. It takes a second or
+/// two, once.
+pub fn plant(cpu: u64, memory: u64) needs { World } fails { Silent } {
+    let home = Book.home()
+    let to = seed_at(cpu, memory)
+    if std.sys.Fs.exists("$to/state") ?? false { return }
+    let _ = shell("set -e; mkdir -p ${sh("$home/blanks")}; cd ${sh("$home/blanks")}; [ -f none ] || { truncate -s 1M none.new; mv none.new none; }")?
+    let slot = Nets.take()?
+    let jail = "seed-$cpu-$memory-${hex_of(3)}"
+    let dir = "$home/seeds/making-$jail"
+    std.sys.Fs.make_dir_all(dir) ?? fail silent("There is no room for a seed.")
+    let pid: u64 = 0
+    let r: Result<(), Silent> = try {
+        for d in ["system", "data"] { clone_file("$home/blanks/none", "$dir/$d")? }
+        let kit = Book.set().kit
+        pid = boot(Start { jail: jail.clone(), slot, cpu, memory_mb: memory * 1024, files: [("$kit/tools", "tools"), ("$kit/kernel", "kernel"), ("$kit/agent", "agent"), ("$dir/system", "system"), ("$dir/data", "data")], writes: ["system", "data"] })?
+        wait_for_agent(talk_of(home, jail), jail, pid)?
+        // What Linux still does by itself after its start is done by then.
+        std.sys.Clock.sleep(std.time.millis(700))
+        stand_still(home, jail)?
+        save(home, jail)?
+        let root = jail_of(home, jail)
+        for f in ["memory", "state"] {
+            std.sys.Fs.rename("$root/new-$f", "$dir/$f") ?? fail silent("The seed can't be kept.")
+            let _ = own("$dir/$f", 0)
+        }
+        // Every machine reads these, and none may change them.
+        let _ = shell("chmod 444 ${sh(dir)}/memory ${sh(dir)}/state; rm -f ${sh(dir)}/system ${sh(dir)}/data; rm -rf ${sh(to)}; mv ${sh(dir)} ${sh(to)}")?
+    }
+    let words = if r is .Err(_) { last_words(jail) } else { "" }
+    end_process(jail, pid)
+    Nets.give(slot)
+    if r is .Err(e) {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        fail silent("${e.why} $words")
+    }
+}

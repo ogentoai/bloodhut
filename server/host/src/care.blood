@@ -1,0 +1,189 @@
+namespace hut.server
+
+// What nobody asks for and still has to happen: sleep, goodbyes, crashes, backups at night, and everything after a new start of
+// this server.
+
+/// Hands out work, and never does it itself, so that nothing here ever waits.
+pub fn care() needs { World } {
+    let turns: u64 = 0
+    while true {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        turns += 1
+        let now = now_s()
+        for b in boxes() {
+            if Now.busy(b.id).len() > 0 { continue }
+            match b.status {
+                "running" => {
+                    if !lives(b.jail, b.pid) {
+                        Work.add("again ${b.id}")
+                        continue
+                    }
+                    if b.auto_sleep && is_idle(b) { Work.add("sleep ${b.id}") }
+                    if b.boat is .Some(x) && x.until > 0 && x.until <= now_ms() { Work.add("until ${b.id}") }
+                }
+                "sleeping" | "stopped" => if b.auto_delete > 0 && std.num.max(b.since, b.created) + b.auto_delete <= now { Work.add("delete ${b.id}") }
+                _ => {}
+            }
+        }
+        if turns % 60 == 0 { at_night(now) }
+        if turns % 1800 == 30 { tidy(now) }
+    }
+}
+
+/// Nobody moved a byte or ran a command for as long as this sandbox waits.
+priv fn is_idle(b: Box) -> bool needs { Now, std.sys.Clock } {
+    let last = std.num.max(Now.touched(b.id), std.num.max(b.since, b.created) * 1000)
+    Now.inside("run:${b.id}") == 0 && now_ms() > last + b.idle * 1000
+}
+
+/// Between three and five every sandbox gets a copy of its data, one after the other.
+priv fn at_night(now: u64) needs { World } {
+    let hour = now % 86_400 / 3600
+    if hour != 2 && hour != 3 { return }
+    for b in boxes() {
+        if b.home == "system" || b.boat is .Some(_) || b.created + 86_400 > now { continue }
+        if b.status != "running" && b.status != "sleeping" && b.status != "stopped" { continue }
+        let newest: u64 = 0
+        for k in every<Backup>("backups") { if k.box == b.id && k.kind == "automatic" { newest = std.num.max(newest, k.created) } }
+        // What slept since the last one has nothing new.
+        if newest + 20 * 3600 > now || b.status != "running" && newest > b.since { continue }
+        Work.add("backup ${b.id}")
+    }
+}
+
+/// Takes away what has had its time.
+priv fn tidy(now: u64) needs { World } {
+    for kind in ["once", "revoked"] { for id in Book.ids(kind) {
+        let most: u64 = if kind == "once" { 86_400 } else { 605_000 }
+        if find<Once>(kind, id) is .Some(o) && o.at + most < now { Book.drop(kind, id) }
+    } }
+    for b in every<Build>("builds") {
+        let old = std.num.max(b.created, b.finished)
+        if (b.status == "created" && old + 7200 < now) || b.status != "building" && b.status != "ingesting" && old + 7 * 86_400 < now {
+            Book.drop("builds", b.id)
+            std.sys.Fs.remove_tree("${Book.home()}/builds/${b.id}") ?? ()
+        }
+    }
+}
+
+/// Does what was handed out, one thing after the other.
+pub fn chores() needs { World } {
+    while true {
+        let .Some(job) = Work.next() else {
+            std.sys.Clock.sleep(std.time.millis(25))
+            continue
+        }
+        let w = job.split(" ")
+        try {
+            match w[0] {
+                "plant" => if Now.hold(job, "plant") {
+                    defer Now.free(job)
+                    plant(std.num.parse_u64(w[1]) ?? 2, std.num.parse_u64(w[2]) ?? 4) catch { Silent { why } => fail fault(500, "", why) }
+                }
+                "sleep" => if box(w[1]) is .Some(b) && b.status == "running" && b.auto_sleep && is_idle(b) { sleep(b.id)? }
+                "delete" => if box(w[1]) is .Some(b) && (b.status == "sleeping" || b.status == "stopped") { delete(b.id)? }
+                "backup" => if box(w[1]) is .Some(b) { let _ = back_up(b, true)? }
+                "again" => again_after_crash(w[1])?
+                "mend" => mend(w[1])?
+                _ => {}
+            }
+        } catch { Fault { why, detail, .. } => note("$job: $why $detail") }
+    }
+}
+
+/// The process of a machine ended and nobody asked for that. Its disks are still there, so it begins again.
+priv fn again_after_crash(id: str) needs { World } fails { Fault } {
+    if !Now.hold(id, "restart") { return }
+    defer Now.free(id)
+    let .Some(b) = box(id) else { return }
+    if b.status != "running" || lives(b.jail, b.pid) { return }
+    note("$id: its machine ended by itself. ${last_words(b.jail)}")
+    let _ = turn(id, "restarting", { mut x => x.restarts += 1 })
+    meter(b, now_s())
+    bring_back(id, "restart")?
+}
+
+priv fn bring_back(id: str, operation: str) needs { World } fails { Fault } {
+    drop_machine(id)
+    rise(id) catch { Fault { status, code, why, detail } => {
+        let f = Fault { status, code, why, detail }
+        failed(id, f, operation, "failed")
+        fail f
+    } }
+    Now.touch(id)
+    let _ = turn(id, "running", { mut _x => {} })
+}
+
+/// Something was going on with this sandbox when the server stopped. It ends here the way it should have.
+priv fn mend(id: str) needs { World } fails { Fault } {
+    let .Some(b) = box(id) else { return }
+    if b.status == "deleting" {
+        delete(id)?
+        return
+    }
+    if !Now.hold(id, "mend") { return }
+    defer Now.free(id)
+    match b.status {
+        "stopping" | "archiving" => {
+            drop_machine(id)
+            let _ = turn(id, "stopped", { mut x => x.dozes = false })
+        }
+        "waking" => {
+            drop_machine(id)
+            rouse(id)?
+            let _ = turn(id, "running", { mut x => x.slept = 0 })
+        }
+        "provisioning" => {
+            if (std.sys.Fs.exists("${disks_of(id)}/system") ?? false) && (std.sys.Fs.exists("${disks_of(id)}/data") ?? false) { bring_back(id, "create")? } else { failed(id, fault(502, "provisioning_failed", "The server stopped while this instance was made."), "create", "failed") }
+        }
+        "starting" | "restarting" | "updating" => bring_back(id, "restart")?
+        _ => {}
+    }
+}
+
+/// Finds the machines that went on while this server was away, and clears away what belongs to nobody.
+pub fn settle_in() needs { World } {
+    let home = Book.home()
+    let known: Set<str> = Set.new()
+    for b in boxes() { if b.jail.len() > 0 { let _ = known.insert(b.jail.clone()) } }
+    for d in std.sys.Fs.list("/sys/fs/cgroup/bloodhut") ?? [] {
+        if !(d.kind is .Dir) || known.contains(d.name) { continue }
+        for p in (std.sys.Fs.read_text("/sys/fs/cgroup/bloodhut/${d.name}/cgroup.procs") ?? "").split("\n") { if (std.num.parse_u64(p) ?? 0) > 1 { end_process(d.name, std.num.parse_u64(p) ?? 0) } }
+        end_process(d.name, 0)
+    }
+    for d in std.sys.Fs.list("$home/jail/firecracker") ?? [] { if !known.contains(d.name) { std.sys.Fs.remove_tree("$home/jail/firecracker/${d.name}") ?? () } }
+    let used: Set<str> = Set.new()
+    for b in boxes() {
+        let alive = b.pid > 0 && lives(b.jail, b.pid)
+        if alive {
+            Nets.claim(b.slot)
+            let _ = used.insert("hut${b.slot}")
+        }
+        match b.status {
+            "running" => {}
+            "sleeping" => if alive {
+                // It was about to fall asleep. Now it stays awake.
+                let _ = try go_on(home, b.jail)
+                let _ = turn(b.id, "running", { mut x => x.slept = 0 })
+            }
+            "stopped" | "failed" => {}
+            _ => Work.add("mend ${b.id}")
+        }
+        // Somebody may have been here a moment ago.
+        Now.touch(b.id)
+    }
+    for d in std.sys.Fs.list("/run/netns") ?? [] { if d.name.starts_with("hut") && !used.contains(d.name) { let _ = try shell("ip netns del ${d.name}; ip link del hv${d.name[3..]} 2> /dev/null; true") } }
+    for d in std.sys.Fs.list("$home/disks") ?? [] { if d.name.starts_with(".") || box(d.name) is .None { std.sys.Fs.remove_tree("$home/disks/${d.name}") ?? () } }
+    // A seed is only good for the same kernel, agent and processor.
+    let mark = Book.get("marks", "kit") ?? ""
+    for d in std.sys.Fs.list("$home/seeds") ?? [] { if !d.name.starts_with("$mark-") { std.sys.Fs.remove_tree("$home/seeds/${d.name}") ?? () } }
+    // A build can't go on in a machine that is gone.
+    for b in every<Build>("builds") { if b.status == "ingesting" || b.status == "building" && b.started + 60 < now_s() { keep("builds", b.id, Build { status: "failed", code: "build_failed", why: "The server was started again during this build. Start it once more.", finished: now_s(), ..b.clone() }) } }
+    remember_marks()
+}
+
+/// Makes networks before anybody needs them, and takes old ones apart.
+pub fn weave() needs { Nets, Book, std.sys.Clock } { while true { if !Nets.tend(Book.set().warm) { std.sys.Clock.sleep(std.time.millis(50)) } } }
+
+/// Makes templates, one after the other.
+pub fn build_all() needs { World } { while true { if !do_build() { std.sys.Clock.sleep(std.time.millis(200)) } } }

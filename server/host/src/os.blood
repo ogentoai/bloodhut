@@ -1,0 +1,82 @@
+namespace hut.server
+
+/// The few things that the standard library doesn't ask of Linux.
+pub shareable extern service Os {
+    fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 = "chown"
+    fn rmdir(path: std.ffi.CStr) -> i32 = "rmdir"
+    fn share_blocks(to: i32, what: u64, ...from: u64) -> i32 = "ioctl"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, address: [u8]) -> i32 = "connect"
+}
+
+/// Connects to a socket that has a name in the file system.
+pub fn dial(path: str) -> Option<std.os.Fd> needs { Os, std.sys.Net } {
+    // AF_UNIX, and SOCK_STREAM with SOCK_CLOEXEC
+    let raw = Os.socket(1, 0x80001, 0)
+    if raw < 0 { return .None }
+    let a = std.bytes.Bytes.new()
+    a.push_u16_le(1)
+    a.push_str(path)
+    a.push_byte(0)
+    let fd = std.os.from_raw(raw)
+    if Os.connect(raw, a.view_of()) == 0 { return .Some(move fd) }
+    std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+pub fn own(path: str, id: u64) -> bool needs { Os } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _e => return false }
+        Os.chown(p, id.to_u32(), id.to_u32()) == 0
+    }
+}
+
+/// Takes away a folder that has nothing in it.
+pub fn drop_folder(path: str) -> bool needs { Os } {
+    provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _e => return false }
+        Os.rmdir(p) == 0
+    }
+}
+
+/// A copy of a file that shares its blocks until one of the two changes. It takes as long for a terabyte as for a byte.
+pub fn clone_file(from: str, to: str) needs { Os, std.sys.Fs } fails { Silent } {
+    let a = std.sys.Fs.open(from, .Read) ?? fail silent("$from isn't there.")
+    defer std.sys.Fs.close_quiet(move a)
+    let b = std.sys.Fs.open(to, .Truncate) ?? fail silent("$to can't be made.")
+    defer std.sys.Fs.close_quiet(move b)
+    // FICLONE
+    if Os.share_blocks(b.borrow().raw_fd(), 0x4004_9409, a.borrow().raw_fd().to_u64()) != 0 { fail silent("$to can't be a copy of $from. Are both on the same XFS or Btrfs, with room on it?") }
+}
+
+/// Runs a line of shell of our own. What it says goes along when it fails.
+pub fn shell(script: str) -> str needs { std.sys.Process } fails { Silent } {
+    let c = std.sys.Command { args: ["-c", script.clone()], timeout_ns: 120_000_000_000, ..std.sys.command("/bin/sh") }
+    let r = std.sys.Process.run_status(c) ?? fail silent("This server can't run its own tools.")
+    if !(r.status is .Code(0)) { fail silent(clip(if r.stderr.trim().len() > 0 { r.stderr.trim() } else { r.stdout.trim() }, 600)) }
+    r.stdout
+}
+
+/// A word that a shell leaves as it is.
+pub fn sh(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// What this server has.
+pub struct Strength { pub cpus: u64, pub memory_gb: u64, pub model: str }
+
+pub fn strength() -> Strength needs { std.sys.Fs } {
+    let cpus: u64 = 0
+    let model = ""
+    for line in (std.sys.Fs.read_text("/proc/cpuinfo") ?? "").split("\n") {
+        if line.starts_with("processor") { cpus += 1 }
+        if model.len() == 0 && line.starts_with("model name") { model = line[(line.find(":") ?? 0) + 1..].trim() }
+    }
+    Strength { cpus: std.num.max(cpus, 1), memory_gb: memory_of("MemTotal:") / 1024 / 1024, model }
+}
+
+/// A line of /proc/meminfo, in KB.
+pub fn memory_of(name: str) -> u64 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/meminfo") ?? "").split("\n") {
+        if line.starts_with(name) { for w in line.split(" ") { return std.num.parse_u64(w) ?? continue } }
+    }
+    0
+}

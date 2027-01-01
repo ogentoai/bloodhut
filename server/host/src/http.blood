@@ -53,6 +53,8 @@ pub struct Line {
     pub fd: std.os.Fd
     pub input: std.bytes.Bytes
     pub ear: std.sys.Poller
+    /// A body is still on its way, and nobody took it yet.
+    pub unread: bool
 }
 
 pub fn Line.open(move fd: std.os.Fd) -> Option<Line> needs { std.sys.Net, std.sys.Poll } {
@@ -66,7 +68,7 @@ pub fn Line.open(move fd: std.os.Fd) -> Option<Line> needs { std.sys.Net, std.sy
         std.sys.Net.close_quiet(move fd)
         return .None
     }
-    .Some(Line { fd: move fd, input: std.bytes.Bytes.with_capacity(8192), ear })
+    .Some(Line { fd: move fd, input: std.bytes.Bytes.with_capacity(8192), ear, unread: false })
 }
 
 pub fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
@@ -92,6 +94,7 @@ pub fn Line.hear(mut l: Line, wait_ms: u64) -> Option<Ask> needs { std.sys.Net, 
     }
     let a = read_head(l.input.view_range(0, end))?
     l.input.consume(end + 4)
+    l.unread = a.size > 0 || a.chunked
     if a.head("expect") == "100-continue" { std.sys.Net.send(l.fd, "HTTP/1.1 100 Continue\r\n\r\n") ?? return .None }
     .Some(a)
 }
@@ -158,6 +161,7 @@ pub fn Line.pour(mut l: Line, a: Ask, most: u64, into: ([u8]) -> bool from { int
             l.input.consume(n)
             total += n
         }
+        l.unread = false
         return total
     }
     while true {
@@ -183,7 +187,10 @@ pub fn Line.pour(mut l: Line, a: Ask, most: u64, into: ([u8]) -> bool from { int
                 let e = std.bytes.find(l.input, 0, l.input.len(), b"\r\n")
                 if e < l.input.len() {
                     l.input.consume(e + 2)
-                    if e == 0 { return total }
+                    if e == 0 {
+                        l.unread = false
+                        return total
+                    }
                     continue
                 }
                 if l.input.len() > HEAD || !l.more(60_000) { fail bad("The body ended early.") }
@@ -247,7 +254,7 @@ pub fn Line.answer(mut l: Line, a: Ask, r: Reply) -> bool needs { std.sys.Net } 
     out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\n")
     if r.status != 204 && r.status != 304 { out.push_str("Content-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\n") }
     for h in r.heads { out.push_str("${h.0}: ${h.1}\r\n") }
-    if !a.stay { out.push_str("Connection: close\r\n") }
+    if !a.stay || l.unread { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
     if a.method != "HEAD" && r.status != 204 && r.status != 304 { out.push_bytes(r.body) }
     (try std.sys.Net.send(l.fd, out)).is_ok()

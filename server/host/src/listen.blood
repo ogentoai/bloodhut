@@ -1,0 +1,138 @@
+namespace hut.server
+
+// Every machine tells by itself what its program says, how it is, and when something happens. One thread listens to all of them.
+
+/// Logs are kept in two files of this size at most: the newest, and the one before.
+priv const PAGE: u64 = 2 << 20
+
+priv struct Ear {
+    id: str
+    jail: str
+    raw: i32
+    box: hut.wire.Inbox
+    /// How much its program has said since the machine began.
+    said: u64
+    /// How large the newest file of its log is.
+    size: u64
+    dirty: bool = false
+    marked: u64 = 0
+}
+
+priv fn log_at(id: str) -> str needs { Book } { "${Book.home()}/logs/$id" }
+
+pub fn listen() needs { World } {
+    let .Some(ear) = (try std.sys.Poll.open()).ok() else { return }
+    std.sys.Fs.make_dir_all("${Book.home()}/logs") ?? ()
+    let all: Map<u64, Ear> = Map.new()
+    let n: u64 = 0
+    let looked: u64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(262_144)
+    while true {
+        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(250_000_000)) ?? 0
+        for e in events {
+            let .Some(x) = all.remove(e.token.raw) else { continue }
+            buf.clear()
+            let stays = match take_in(x.raw, mut buf) {
+                .Later => true
+                .Ended => false
+                .Some(_) => {
+                    x.box.add(buf)
+                    while x.box.next() is .Some(f) { x.hear(f) }
+                    !x.box.broken
+                }
+            }
+            if stays { all.insert(e.token.raw, x) } else {
+                x.write_place()
+                hang_up(x.raw)
+            }
+        }
+        let now = now_ms()
+        if now < looked + 250 { continue }
+        looked = now
+        let known: Set<str> = Set.new()
+        for k in all.keys() { let _ = all.modify(k, { mut x =>
+            let _ = known.insert(x.jail.clone())
+            x.write_place()
+        }) }
+        for b in boxes() {
+            if b.pid == 0 || b.status != "running" || known.contains(b.jail) || Now.busy(b.id).len() > 0 { continue }
+            let at = log_at(b.id)
+            let place = (std.sys.Fs.read_text("$at.at") ?? "").split(" ")
+            let from = if place.len() == 2 && place[0] == b.jail { std.num.parse_u64(place[1]) ?? 0 } else { 0 }
+            let .Ok(c) = try ask(talk_of(Book.home(), b.jail), 'w', std.bytes.of_str(std.json.encode(hut.wire.Since { from }))) else { continue }
+            let Call { fd, ear: old, box: inbox, .. } = move c
+            std.sys.Poll.close(mut old) ?? ()
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let raw = std.os.into_raw(move fd)
+            n += 1
+            let size = if (try std.sys.Fs.stat("$at.log")) is .Ok(s) { s.len } else { 0 }
+            if (try std.sys.Poll.register(mut ear, raw, std.sys.Token { raw: n }, std.sys.Interest.of(.Readable))) is .Err(_) {
+                hang_up(raw)
+                continue
+            }
+            all.insert(n, Ear { id: b.id.clone(), jail: b.jail.clone(), raw, box: inbox, said: from, size })
+        }
+    }
+}
+
+/// Writes down how far we got, so that nothing is heard twice after a new start of this server.
+priv fn Ear.write_place(mut e: Ear) needs { Book, std.sys.Fs } {
+    if !e.dirty { return }
+    e.dirty = false
+    std.sys.Fs.write("${log_at(e.id)}.at", std.bytes.of_str("${e.jail} ${e.said}")) ?? ()
+}
+
+priv fn Ear.hear(mut e: Ear, f: hut.wire.Frame) needs { World } {
+    match f.kind {
+        'l' => {
+            e.said += f.body.len()
+            e.dirty = true
+            let at = "${log_at(e.id)}.log"
+            if e.size + f.body.len() > PAGE {
+                std.sys.Fs.rename(at, "$at.1") ?? ()
+                e.size = 0
+            }
+            e.size += f.body.len()
+            append(at, f.body)
+        }
+        'v' => {
+            let v = std.json.decode_bytes<hut.wire.Event>(f.body) ?? return
+            if v.kind == "memory" { Book.put("killed", e.id, "${now_s()}") } else if v.restarts > 0 || v.kind == "ended" { let _ = amend(e.id, { mut b => b.restarts = std.num.max(b.restarts, v.restarts) }) }
+        }
+        'm' => {
+            let m = std.json.decode_bytes<hut.wire.Figures>(f.body) ?? return
+            let now = now_s()
+            if now < e.marked + 55 { return }
+            e.marked = now
+            let x = Mark { at: now, cpu_ms: m.cpu_ms, memory: m.memory, disk: m.disk, system: m.system }
+            Now.measure(e.id, x)
+            append("${log_at(e.id)}.marks", std.bytes.of_str("${x.at} ${x.cpu_ms} ${x.memory} ${x.disk} ${x.system}\n"))
+        }
+        _ => {}
+    }
+}
+
+priv fn append(at: str, data: [u8]) needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(at, .Append) ?? return
+    std.sys.Fs.write_all(fd, data) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Reads the figures of before, after a new start of this server.
+pub fn remember_marks() needs { World } {
+    let old = now_s().saturating_sub(14 * 86_400)
+    for b in boxes() {
+        let at = "${log_at(b.id)}.marks"
+        let text = std.sys.Fs.read_text(at) ?? continue
+        let lines = text.split("\n")
+        let kept = ""
+        for l in lines {
+            let w = [std.num.parse_u64(x) ?? 0 for x in l.split(" ")]
+            if w.len() != 5 || w[0] < old { continue }
+            Now.measure(b.id, Mark { at: w[0], cpu_ms: w[1], memory: w[2], disk: w[3], system: w[4] })
+            kept.push("$l\n")
+        }
+        if kept.len() < text.len() { std.sys.Fs.write(at, std.bytes.of_str(kept)) ?? () }
+    }
+}

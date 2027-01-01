@@ -1,0 +1,62 @@
+namespace hut.server
+
+/// What somebody sent along, and questions about it. What doesn't fit is refused with the words of the API that it came for.
+pub struct Wish { pub v: std.json.Value }
+
+pub fn wish(body: [u8]) -> Wish fails { Fault } {
+    if std.text.from_utf8_lossy(body).trim().len() == 0 { return Wish { v: std.json.object().finish() } }
+    let v = std.json.Value.parse_bytes(body) ?? fail bad("Request body must be valid JSON.")
+    if !v.is_object() { fail bad("Request body must be a JSON object.") }
+    Wish { v }
+}
+
+/// Is it there, and isn't it null?
+pub fn Wish.has(w: Wish, key: str) -> bool { if w.v.get_view(key) is .Some(x) { !x.is_null() } else { false } }
+
+/// Is it there at all, null included?
+pub fn Wish.says(w: Wish, key: str) -> bool { w.v.get_view(key) is .Some(_) }
+
+pub fn Wish.get(w: Wish, key: str) -> Option<std.json.Value> { if w.v.get_view(key) is .Some(x) { if x.is_null() { .None } else { .Some(x.to_owned()) } } else { .None } }
+
+pub fn Wish.keys(w: Wish) -> Vec<str> { if w.v is .Object { keys, .. } { [keys[i].clone() for i in 0..keys.len()] } else { [] } }
+
+pub fn Wish.text(w: Wish, key: str, why: str) -> Option<str> fails { Fault } {
+    let .Some(x) = w.get(key) else { return .None }
+    .Some(x.as_str() ?? fail bad(why))
+}
+
+pub fn Wish.flag(w: Wish, key: str, why: str) -> Option<bool> fails { Fault } {
+    let .Some(x) = w.get(key) else { return .None }
+    .Some(x.as_bool() ?? fail bad(why))
+}
+
+pub fn Wish.whole(w: Wish, key: str, least: u64, most: u64, why: str) -> Option<u64> fails { Fault } {
+    let .Some(x) = w.get(key) else { return .None }
+    let n = x.as_u64() ?? fail bad(why)
+    if n < least || n > most { fail bad(why) }
+    .Some(n)
+}
+
+/// A list of texts.
+pub fn Wish.texts(w: Wish, key: str, why: str) -> Option<Vec<str>> fails { Fault } {
+    let .Some(x) = w.get(key) else { return .None }
+    if !x.is_array() { fail bad(why) }
+    let out: Vec<str> = []
+    for i in 0..x.len() {
+        let .Some(e) = x.at_view(i) else { break }
+        out.push(e.as_str() ?? fail bad(why))
+    }
+    .Some(out)
+}
+
+pub fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) } }
+    out
+}
+
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(e) { out.push(e.to_owned()) } }
+    out
+}

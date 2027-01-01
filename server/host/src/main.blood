@@ -1,2 +1,129 @@
 namespace hut.server
-pub fn main() -> u8 { 0 }
+
+priv const HELP: str = "bloodhut-server: a home for sandboxes on a server of your own
+
+  bloodhut-server serve [options]     run the server
+      --data DIR        where everything is kept (/var/lib/bloodhut, on XFS or Btrfs)
+      --kit DIR         the kernel, the agent and Firecracker (/opt/bloodhut)
+      --domain NAME     the name that all addresses are below, like boxes.example.com
+      --scheme http     for addresses without HTTPS
+      --port N          where it listens on this server (7474)
+      --public          also listen for the outside, without a program in front
+      --memory GB       all sandboxes that are awake together (what this server has, less 2)
+      --region NAME     what it says when somebody asks where a sandbox is (eu)
+      --net A.B         the first half of its inner addresses (10.213)
+
+  bloodhut-server key new NAME [WORKSPACE]     make a key
+  bloodhut-server key list                     what keys there are
+  bloodhut-server key drop ID                  take a key back
+  bloodhut-server status                       what is going on
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os } {
+        let words: Vec<str> = []
+        let set = Setting {}
+        let i: u64 = 1
+        while std.sys.Env.arg(i) is .Some(a) {
+            i += 1
+            if !a.starts_with("--") {
+                words.push(a)
+                continue
+            }
+            if a == "--public" {
+                set.public = true
+                continue
+            }
+            if a == "--help" { break }
+            let v = std.sys.Env.arg(i) ?? ""
+            i += 1
+            match a {
+                "--data" => set.data = v
+                "--kit" => set.kit = v
+                "--domain" => set.domain = small(v)
+                "--scheme" => set.scheme = v
+                "--port" => set.port = (std.num.parse_u64(v) ?? 7474).to_u16()
+                "--memory" => set.memory = std.num.parse_u64(v) ?? 0
+                "--region" => set.place = v
+                "--net" => set.net = v
+                "--warm" => set.warm = std.num.parse_u64(v) ?? 2
+                _ => {
+                    std.sys.Stdio.eprintln("There is no option $a.\n\n$HELP")
+                    return 2
+                }
+            }
+        }
+        if words.len() == 0 {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        if words[0] != "serve" { return errand(words, set) }
+        if set.domain.len() == 0 {
+            // Every browser and most programs take these names for this computer itself.
+            set.domain = "localhost:${set.port}"
+            set.scheme = "http"
+        }
+        try {
+            make_ready(set)?
+            let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(if set.public { 0 } else { 2_130_706_433 }), set.port)
+            let l = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) ?? fail silent("Port ${set.port} is taken already.")
+            defer std.sys.Net.close_quiet(move l)
+            provide { Book.Kept(set.clone()) } { provide { Now.Here, Nets.Here, Post.Here, Work.Here, Names.Here, Pumps.Here, Lobby.Here } { serve(l) } }
+            0
+        } catch {
+            Silent { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("${set.data} can't be used: $path")
+                1
+            }
+        }
+    }
+}
+
+/// So many things can be asked at the same time. What only carries bytes doesn't count.
+priv const HANDS: u64 = 200
+
+priv fn serve(l: std.os.Fd) needs { World, Names, Pumps, Lobby, std.tasks.Tasks } {
+    if Book.get("marks", "admin") is .None { Book.put("marks", "admin", hex_of(24)) }
+    settle_in()
+    Work.add("plant 2 4")
+    let s = strength()
+    note("bloodhut-server $VERSION on ${s.model}, ${s.cpus} processors, ${most_memory()} GB for sandboxes, ${boxes().len()} sandboxes, at ${Book.set().scheme}://${Book.set().domain}")
+    let door = std.sync.Channel.unbounded<i32>()
+    scope {
+        let all = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..PUMPS { all.push_linear(fork { pump() }) }
+        for _ in 0..HANDS { all.push_linear(fork { greet(door) }) }
+        for _ in 0..4u64 { all.push_linear(fork { chores() }) }
+        for _ in 0..4u64 { all.push_linear(fork { deliver() }) }
+        for _ in 0..2u64 { all.push_linear(fork { build_all() }) }
+        all.push_linear(fork { weave() })
+        all.push_linear(fork { care() })
+        all.push_linear(fork { listen() })
+        receive(l, door)
+        std.Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move door)
+}
+
+/// Everything that has to be true before the first sandbox.
+priv fn make_ready(set: Setting) needs { Os, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { Silent } {
+    std.sys.Process.ignore_sigpipe()
+    if !(std.sys.Fs.exists("/dev/kvm") ?? false) { fail silent("This server has no /dev/kvm. It needs to be a real machine, or a virtual one that lets others run in it (nested virtualization).") }
+    for f in ["kernel", "agent", "tools", "firecracker", "jailer", "ssh-keygen"] { if !(std.sys.Fs.exists("${set.kit}/$f") ?? false) { fail silent("${set.kit}/$f is missing. Run the installer again.") } }
+    let _ = shell("mkdir -p ${sh(set.data)} && chmod 711 ${sh(set.data)} && mkdir -p ${sh(set.data)}/state ${sh(set.data)}/jail ${sh(set.data)}/disks ${sh(set.data)}/logs && chmod 700 ${sh(set.data)}/state ${sh(set.data)}/logs")?
+    std.sys.Fs.write("${set.data}/.try", [1]) ?? fail silent("${set.data} can't be written to.")
+    clone_file("${set.data}/.try", "${set.data}/.try2") catch { Silent { .. } => fail silent("${set.data} has to be on XFS or Btrfs, because copies of disks share what is the same there.") }
+    for f in [".try", ".try2"] { std.sys.Fs.remove("${set.data}/$f") ?? () }
+    // Each machine gets a part of the processors and of the memory, and not more.
+    let _ = shell("set -e; cd /sys/fs/cgroup; [ -f cgroup.controllers ] || { echo 'This server needs cgroup v2.' >&2; exit 1; }; for c in cpu memory pids; do echo +$$c > cgroup.subtree_control 2> /dev/null || true; done; mkdir -p bloodhut; for c in cpu memory pids; do echo +$$c > bloodhut/cgroup.subtree_control; done")?
+    ground(set.net)?
+    // What seeds depend on. Another kernel or another processor, and they are made again.
+    let mark = shell("cd ${sh(set.kit)} && (sha256sum kernel agent tools firecracker; grep -m1 'model name' /proc/cpuinfo) | sha256sum | cut -c1-12")?.trim()
+    let dir = "${set.data}/state/marks"
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.Fs.write("$dir/kit.json", std.bytes.of_str(mark)) ?? fail silent("$dir can't be written to.")
+}

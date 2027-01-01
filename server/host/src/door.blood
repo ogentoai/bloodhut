@@ -1,0 +1,139 @@
+namespace hut.server
+
+// Who comes in. One thread waits with everybody who is silent, and as soon as somebody says something they get a hand of their own.
+
+/// A connection on which nobody says anything is closed after this long, in milliseconds.
+priv const PATIENCE: u64 = 130_000
+
+pub shareable service Lobby {
+    fn back(raw: i32)
+    fn fresh() -> Vec<i32>
+    fn ready(move w: std.sys.Waker)
+}
+
+priv struct Chairs { back: Vec<i32> = [], wakers: Vec<std.sys.Waker> = [] }
+
+priv fn chairs() -> Shared<Mutex<Chairs>> { std.sync.Shared.new_mutex<Chairs>(Chairs {}) }
+
+priv fn close_chairs(move b: Shared<Mutex<Chairs>>) {
+    std.sync.Shared.release_mutex_with(move b) { move c => {
+        let Chairs { wakers, .. } = move c
+        std.Vec.drain_with(move wakers) { move w => w.release() }
+    } }
+}
+
+pub layer Lobby.Here: Lobby {
+    let book: Shared<Mutex<Chairs>> = chairs()
+    defer close_chairs(move book)
+
+    fn back(raw: i32) {
+        std.sync.Shared.with_mutex(book, { mut c =>
+            c.back.push(raw)
+            for w in c.wakers { w.wake() }
+        })
+    }
+    fn fresh() -> Vec<i32> {
+        std.sync.Shared.with_mutex(book, { mut c => {
+            let out = c.back.clone()
+            c.back = []
+            out
+        } })
+    }
+    fn ready(move w: std.sys.Waker) {
+        std.sync.Shared.with_mutex(book, { mut c => c.wakers.push(w.share()) })
+        w.release()
+    }
+}
+
+/// Waits with everybody, for as long as this server lives.
+pub fn receive(l: std.os.Fd, door: std.sync.Channel<i32>) needs { Lobby, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(ear) = (try std.sys.Poll.open()).ok() else { return }
+    let .Some(w) = (try ear.waker(std.sys.Token { raw: 0 })).ok() else { return }
+    Lobby.ready(move w)
+    std.sys.Net.set_nonblocking(l, true) ?? ()
+    let _ = try std.sys.Poll.register_fd(mut ear, l.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let waits: Map<i32, u64> = Map.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let swept: u64 = 0
+    while true {
+        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(10_000_000_000)) ?? 0
+        let now = now_ms()
+        for raw in Lobby.fresh() { sit(mut ear, mut waits, raw, now) }
+        for e in events {
+            if e.token.raw == 0 { continue }
+            if e.token.raw == 1 {
+                while (try std.sys.Net.accept(l)) is .Ok(fd) {
+                    std.sys.Net.set_nonblocking(fd, false) ?? ()
+                    sit(mut ear, mut waits, std.os.into_raw(move fd), now)
+                }
+                continue
+            }
+            let raw = (e.token.raw - 2).to_i32()
+            if waits.remove(raw) is .None { continue }
+            std.sys.Poll.deregister(mut ear, raw) ?? ()
+            if door.send(raw) is .Err(_) { hang_up(raw) }
+        }
+        if now > swept + 10_000 {
+            swept = now
+            for raw in waits.keys() { if (waits.lookup(raw) ?? now) + PATIENCE < now {
+                let _ = waits.remove(raw)
+                std.sys.Poll.deregister(mut ear, raw) ?? ()
+                hang_up(raw)
+            } }
+        }
+    }
+}
+
+priv fn sit(mut ear: std.sys.Poller, mut waits: Map<i32, u64>, raw: i32, now: u64) needs { std.sys.Net, std.sys.Poll } { if (try std.sys.Poll.register(mut ear, raw, std.sys.Token { raw: raw.to_u64() + 2 }, std.sys.Interest.of(.Readable))) is .Ok(_) { waits.insert(raw, now) } else { hang_up(raw) } }
+
+/// Helps one visitor after the other.
+pub fn greet(door: std.sync.Channel<i32>) needs { World, Names, Pumps, Lobby } {
+    while true {
+        let .Ok(raw) = try door.recv() else { return }
+        let .Some(l) = Line.open(std.os.from_raw(raw)) else { continue }
+        help(move l)
+    }
+}
+
+/// Answers what a visitor asks, until they have nothing to ask any more.
+priv fn help(move first: Line) needs { World, Names, Pumps, Lobby } {
+    loop (l: Line = move first) {
+        let .Some(n) = help_once(move l) else { break }
+        if n.input.len() == 0 {
+            let Line { fd, ear, .. } = move n
+            std.sys.Poll.close(mut ear) ?? ()
+            Lobby.back(std.os.into_raw(move fd))
+            break
+        }
+        continue(move n)
+    }
+}
+
+/// One question and its answer. Gives the connection back if it can be used again.
+priv fn help_once(move l: Line) -> Option<Line> needs { World, Names, Pumps } {
+    let .Some(a) = l.hear(10_000) else {
+        l.close()
+        return .None
+    }
+    let label = label_of(a.host) ?? ""
+    if label.len() > 0 && label != "api" && label != "sandbox" && label != "www" { return visit(move l, a, label) }
+    let r = front(mut l, a)
+    // What they still sent along is read, so that the next question begins where it begins.
+    if l.unread && !a.chunked && a.size <= 1 << 20 { let _ = try l.body(a, 1 << 20) }
+    let ok = if r is .Some(x) { l.answer(a, x) } else { false }
+    if ok && a.stay && !l.unread { return .Some(move l) }
+    l.close()
+    .None
+}
+
+/// The APIs. Nothing if the answer has been given already, piece by piece.
+priv fn front(mut l: Line, a: Ask) -> Option<Reply> needs { World, Names } {
+    let first = if a.parts.len() > 0 { a.parts[0].clone() } else { "" }
+    match first {
+        "v1" => .Some(agent37(mut l, a))
+        "admin" => .Some(admin(mut l, a))
+        "health" => .Some(reply(200, "{\"ok\":true}"))
+        "" => .Some(reply(200, "{\"name\":\"bloodhut\",\"version\":\"$VERSION\"}"))
+        _ => .Some(wrong(fault(404, "not_found", "Resource not found.")))
+    }
+}

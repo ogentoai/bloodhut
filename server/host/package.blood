@@ -5,5 +5,5 @@ Package {
     entry: "hut.server.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     deps: [Dep { name: "hut.wire", source: .Path { path: "../wire" } }]
-    ffi: Ffi { symbols: ["chown", "ioctl", "getsockopt", "prctl", "sysconf"] }
+    ffi: Ffi { symbols: ["chown", "rmdir", "ioctl", "getsockopt", "prctl", "sysconf", "socket", "connect"] }
 }

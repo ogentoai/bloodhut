@@ -1,0 +1,15 @@
+namespace hut.server
+
+/// Gives a machine the rules of its sandbox for where it may go. Called before it begins, and again when they change.
+pub fn connect(b: Box, slot: u64, jail: str) needs { World } fails { Silent } {
+    let n = b.network
+    let _ = jail
+    if n.mode == "open" && n.proxy.len() == 0 && n.rules.len() == 0 { return }
+    if n.mode == "shut" {
+        lay_rules(slot, .Shut)?
+        return
+    }
+    fail silent("Names and proxies aren't there yet.")
+}
+
+pub fn end_egress(slot: u64) needs { World } { let _ = slot }

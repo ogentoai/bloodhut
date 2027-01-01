@@ -1,0 +1,411 @@
+namespace hut.server
+
+// The smaller parts of Agent37's API: keys for SSH, webhooks, saved keys, domains, people, and what everything used.
+
+pub fn ssh_keys(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    if n == 2 && a.method == "GET" {
+        let all: Vec<SshKey> = [k.clone() for k in every<SshKey>("ssh-keys") if k.home == w.home]
+        all.sort_by({ x, y => y.created.cmp(x.created) })
+        return reply(200, "{\"data\":${list([show_ssh_key(k) for k in all])}}")
+    }
+    if n == 2 && a.method == "POST" {
+        let q = wish(l.body(a, 65536)?)?
+        let why = "public_key must be one OpenSSH public key line: ssh-ed25519, ssh-rsa, ecdsa-sha2-nistp256/384/521, or an sk- key."
+        let line = (q.text("public_key", why)? ?? fail bad(why)).trim()
+        let k = read_ssh_key(w.home, line, q.text("name", "name must be a string.")? ?? "") ?? fail bad(why)
+        let mine: Vec<SshKey> = [x.clone() for x in every<SshKey>("ssh-keys") if x.home == w.home]
+        for x in mine { if x.fingerprint == k.fingerprint { fail fault(409, "ssh_key_exists", "This key is already registered in the workspace.") } }
+        if mine.len() >= 20 { fail bad("A workspace holds at most 20 SSH keys.") }
+        keep("ssh-keys", k.id, k)
+        pass_on_keys(w.home)
+        return reply(201, show_ssh_key(k))
+    }
+    if n == 3 && a.method == "DELETE" {
+        let k = find<SshKey>("ssh-keys", a.parts[2]) ?? fail fault(404, "not_found", "SSH key not found.")
+        if k.home != w.home { fail fault(404, "not_found", "SSH key not found.") }
+        Book.drop("ssh-keys", k.id)
+        pass_on_keys(w.home)
+        return reply(200, "{\"id\":\"${k.id}\",\"deleted\":true}")
+    }
+    fail fault(404, "not_found", "Resource not found.")
+}
+
+priv fn show_ssh_key(k: SshKey) -> str {
+    let j = js()
+    j.s("id", k.id)
+    j.so("name", k.name)
+    j.s("fingerprint", k.fingerprint)
+    j.s("type", k.kind)
+    j.n("created", k.created)
+    j.end()
+}
+
+/// Reads a line of an `authorized_keys` file.
+pub fn read_ssh_key(home: str, line: str, name: str) -> Option<SshKey> needs { std.sys.Random, std.sys.Clock } {
+    if line.contains("\n") || line.len() > 16_384 { return .None }
+    let parts = [p.clone() for p in line.split(" ") if p.len() > 0]
+    if parts.len() < 2 { return .None }
+    let known = ["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"]
+    let ok = false
+    for k in known { if k == parts[0] { ok = true } }
+    if !ok { return .None }
+    let blob = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .Standard) ?? return .None
+    // The key says its own kind once more at its start.
+    if blob.len() < 4 + parts[0].len() || std.text.from_utf8_lossy(blob.view_of()[4..4 + parts[0].len()]) != parts[0] { return .None }
+    let print = std.enc.base64_str(std.crypto.sha256(blob), .StandardNoPad)
+    let label = if name.len() > 0 { name.clone() } else if parts.len() > 2 { std.text.join(parts.slice(2, parts.len()), " ") } else { "" }
+    .Some(SshKey { id: hex_of(12), home: home.clone(), name: clip(label, 200), line: "${parts[0]} ${parts[1]}", fingerprint: "SHA256:$print", kind: parts[0].clone(), created: now_s() })
+}
+
+/// Every sandbox that is awake learns who may come in now.
+pub fn pass_on_keys(home: str) needs { World } {
+    let keys = keys_for(home)
+    for b in boxes() { if b.home == home && b.pid > 0 && b.status == "running" { let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'u', hut.wire.Change { ssh: .Some(keys.clone()) }, 10_000) } }
+}
+
+@derive(std.Json)
+pub struct Hook {
+    pub id: str
+    pub home: str
+    pub url: str
+    pub secret: str
+    pub created: u64
+    pub failed_at: u64 = 0
+    pub failed_status: u64 = 0
+    pub failed_error: str = ""
+    /// Which API it belongs to: "agent37" or "boat".
+    pub way: str = "agent37"
+    pub events: Vec<str> = []
+    pub on: bool = true
+    pub about: str = ""
+}
+
+pub fn webhooks(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    let mine: Vec<Hook> = [h.clone() for h in every<Hook>("hooks") if h.home == w.home && h.way == "agent37"]
+    if n == 2 && a.method == "GET" {
+        mine.sort_by({ x, y => y.created.cmp(x.created) })
+        return reply(200, "{\"data\":${list([show_hook(h, false) for h in mine])}}")
+    }
+    if n == 2 && a.method == "POST" {
+        let why = "url must be an https URL with a public hostname."
+        let url = wish(l.body(a, 65536)?)?.text("url", why)? ?? fail bad(why)
+        if !public_url(url) { fail bad(why) }
+        if mine.len() >= 5 { fail fault(409, "webhook_limit_reached", "A workspace can hold 5 webhooks. Delete one first.") }
+        let h = Hook { id: word_of(10), home: w.home.clone(), url, secret: "whsec_${std.enc.base64_str(std.sys.Random.bytes(24) ?? [], .Standard)}", created: now_s() }
+        keep("hooks", h.id, h)
+        return reply(201, show_hook(h, true))
+    }
+    if n == 3 && a.method == "DELETE" {
+        for h in mine { if h.id == a.parts[2] {
+            Book.drop("hooks", h.id)
+            return reply(200, "{\"id\":\"${h.id}\",\"deleted\":true}")
+        } }
+        fail fault(404, "not_found", "Webhook not found.")
+    }
+    fail fault(404, "not_found", "Resource not found.")
+}
+
+/// An address on the internet, without a login in it.
+pub fn public_url(url: str) -> bool {
+    if !url.starts_with("https://") || url.contains("@") || url.contains("\n") || url.contains(" ") || url.len() > 2000 { return false }
+    let rest = url[8..].clone()
+    let end = rest.len()
+    for s in ["/", "?", "#", ":"] { end = std.num.min(end, rest.find(s) ?? rest.len()) }
+    site_of(rest[..end]) is .Some(s) && !s.starts_with("*") && !s.ends_with(".localhost") && !s.ends_with(".local") && !s.ends_with(".internal")
+}
+
+priv fn show_hook(h: Hook, secret: bool) -> str {
+    let j = js()
+    j.s("id", h.id)
+    j.s("url", h.url)
+    if secret { j.s("secret", h.secret) }
+    if h.failed_at > 0 {
+        let f = js()
+        f.n("at", h.failed_at)
+        f.no("status", h.failed_status)
+        f.so("error", h.failed_error)
+        j.raw("last_failure", f.end())
+    } else { j.raw("last_failure", "null") }
+    j.n("created", h.created)
+    j.end()
+}
+
+pub fn secrets(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    if n == 2 && a.method == "GET" {
+        let all: Vec<Secret> = [s.clone() for s in every<Secret>("secrets") if s.home == w.home]
+        all.sort_by({ x, y => y.created.cmp(x.created) })
+        return reply(200, "{\"data\":${list(["{\"name\":\"${s.name}\",\"created\":${s.created},\"updated\":${s.updated}}" for s in all])}}")
+    }
+    if n != 3 { fail fault(404, "not_found", "Resource not found.") }
+    let name = a.parts[2].clone()
+    let key = "${w.home}/$name"
+    if a.method == "PUT" {
+        if name.len() == 0 || name.len() > 64 || !is_word(small(name), "_") || name.byte(0) >= '0' && name.byte(0) <= '9' { fail bad("name must be up to 64 letters, digits and underscores, and cannot start with a digit.") }
+        let why = "value must be a string of up to 64 KB."
+        let value = wish(l.body(a, 200_000)?)?.text("value", why)? ?? fail bad(why)
+        if value.len() == 0 || value.len() > 65_536 { fail bad(why) }
+        let now = now_s()
+        let old = find<Secret>("secrets", key)
+        if old is .None && [s.name.clone() for s in every<Secret>("secrets") if s.home == w.home].len() >= 100 { fail bad("A workspace can hold 100 saved keys.") }
+        let s = Secret { home: w.home.clone(), name: name.clone(), value, created: if old is .Some(o) { o.created } else { now }, updated: now }
+        keep("secrets", key, s)
+        // Whoever uses it in a rule has the new one from the next request on.
+        for b in boxes() { if b.home == w.home && b.pid > 0 && uses(b, name) { let _ = try connect(b, b.slot, b.jail) } }
+        return reply(200, "{\"name\":\"$name\",\"created\":${s.created},\"updated\":$now}")
+    }
+    if a.method == "DELETE" {
+        if find<Secret>("secrets", key) is .None { fail fault(404, "not_found", "Saved key not found.") }
+        Book.drop("secrets", key)
+        return reply(200, "{\"name\":\"$name\",\"deleted\":true}")
+    }
+    fail fault(404, "not_found", "Resource not found.")
+}
+
+priv fn uses(b: Box, name: str) -> bool {
+    for r in b.network.rules { for h in r.heads { if h.value.contains("{{$name}}") { return true } } }
+    false
+}
+
+pub fn domains(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    let mine: Vec<Domain> = [d.clone() for d in every<Domain>("domains") if d.home == w.home]
+    if n == 2 && a.method == "GET" {
+        mine.sort_by({ x, y => x.created.cmp(y.created) })
+        return reply(200, "{\"data\":${list([show_domain(d) for d in mine])}}")
+    }
+    if n == 2 && a.method == "POST" {
+        let why = "domain must be a domain name of your own, like acme-agents.com."
+        let name = small(wish(l.body(a, 65536)?)?.text("domain", why)? ?? fail bad(why))
+        if (site_of(name) ?? "") != name || name.starts_with("*") { fail bad(why) }
+        let ours = Book.set().domain
+        if name == ours || ours.ends_with(".$name") || name.ends_with(".$ours") { fail bad("$name is the domain of this server itself.") }
+        if find<Domain>("domains", name) is .Some(_) { fail fault(409, "domain_exists", "$name is already registered.") }
+        if mine.len() >= 5 { fail bad("A workspace can have up to 5 domains.") }
+        let d = Domain { home: w.home.clone(), name: name.clone(), active: false, created: now_s() }
+        keep("domains", name, d)
+        return reply(201, show_domain(d))
+    }
+    if n < 3 { fail fault(404, "not_found", "Resource not found.") }
+    let d = find<Domain>("domains", small(a.parts[2])) ?? fail fault(404, "not_found", "Domain not found.")
+    if d.home != w.home { fail fault(404, "not_found", "Domain not found.") }
+    if n == 3 && a.method == "GET" { return reply(200, show_domain(d)) }
+    if n == 3 && a.method == "DELETE" {
+        Book.drop("domains", d.name)
+        return reply(200, "{\"domain\":\"${d.name}\",\"deleted\":true}")
+    }
+    if n == 4 && a.parts[3] == "verify" && a.method == "POST" {
+        // Any name below it has to lead here. One that nobody asked for before can't be remembered by somebody in between.
+        let probe = "hut-${hex_of(6)}.${d.name}"
+        let here = shell("getent ahostsv4 ${sh("api.${Book.set().domain}")} | cut -d' ' -f1 | sort -u") ?? ""
+        let there = shell("getent ahostsv4 ${sh(probe)} | cut -d' ' -f1 | sort -u") ?? ""
+        if there.trim().len() > 0 && there.trim() == here.trim() { d.active = true }
+        keep("domains", d.name, d)
+        return reply(200, show_domain(d))
+    }
+    fail fault(404, "not_found", "Resource not found.")
+}
+
+priv fn show_domain(d: Domain) -> str needs { Book } {
+    let j = js()
+    j.s("domain", d.name)
+    j.s("status", if d.active { "active" } else { "pending" })
+    // Here a star record is enough. Nobody has to give away the whole domain.
+    j.raw("dns", "{\"type\":\"CNAME\",\"name\":\"*.${d.name}\",\"value\":\"api.${Book.set().domain}\",\"nameservers\":[]}")
+    j.n("created", d.created)
+    j.end()
+}
+
+pub fn members_(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let _ = l.body(a, 65536)?
+    if a.parts.len() == 2 && a.method == "GET" { return reply(200, "{\"members\":[{\"id\":\"owner\",\"email\":\"\",\"role\":\"admin\",\"created\":${w.key.created}}],\"invitations\":[]}") }
+    fail fault(403, "forbidden", "People get in with a key here. Make one with: bloodhut-server key new NAME")
+}
+
+/// What one sandbox used on one day.
+priv struct Used { awake: u64 = 0, cpu: u64 = 0, memory: u64 = 0, disk: u64 = 0 }
+
+priv fn Used.add(mut u: Used, o: Used) {
+    u.awake += o.awake
+    u.cpu += o.cpu
+    u.memory += o.memory
+    u.disk += o.disk
+}
+
+/// What a machine costs at Agent37, in millionths of a dollar for a second of 730 hours a month, times 1,000. So both bills can
+/// be laid side by side.
+priv fn price(seconds: u64, n: u64, monthly_micros: u64) -> u64 { seconds * n * monthly_micros / 2_628_000 }
+
+priv fn num(v: std.json.Value, k: str) -> u64 { if v.get_view(k) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+
+pub fn usage(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let now = now_s()
+    let to = a.q("to") ?? day_of(now)
+    let from = a.q("from") ?? day_of(now.saturating_sub(29 * 86_400))
+    if from.len() != 10 || to.len() != 10 || from > to { fail bad("from and to must be dates like 2027-01-31.") }
+    // What is going on right now hasn't been written down yet.
+    let lines: Vec<str> = []
+    for f in std.sys.Fs.list("${Book.home()}/usage") ?? [] {
+        if f.name[..7] < from[..7] || f.name[..7] > to[..7] { continue }
+        for x in (std.sys.Fs.read_text("${Book.home()}/usage/${f.name}") ?? "").split("\n") { if x.len() > 2 { lines.push(x.clone()) } }
+    }
+    for b in boxes() {
+        if b.home != w.home { continue }
+        let j = js()
+        j.s("home", b.home)
+        j.s("id", b.id)
+        j.n("from", std.num.max(b.since, b.created))
+        j.n("to", now)
+        j.b("awake", b.status == "running")
+        j.n("cpu", b.cpu)
+        j.n("memory", b.memory)
+        j.n("disk", b.disk)
+        lines.push(j.end())
+    }
+    let days: std.OrderedMap<str, Used> = std.OrderedMap.new()
+    let each: std.OrderedMap<str, Used> = std.OrderedMap.new()
+    for x in lines {
+        let v = std.json.Value.parse(x) ?? continue
+        if v.get_view("home") is .Some(h) && h.as_str() != .Some(w.home.clone()) { continue }
+        let id = if v.get_view("id") is .Some(i) { i.as_str() ?? "" } else { "" }
+        let on = if v.get_view("awake") is .Some(x1) { x1.as_bool() ?? false } else { false }
+        let at = num(v, "from")
+        let end = num(v, "to")
+        while at < end {
+            // Up to the end of that day.
+            let stop_ = std.num.min(end, (at / 86_400 + 1) * 86_400)
+            let day = day_of(at)
+            let s = stop_ - at
+            at = stop_
+            if day < from || day > to { continue }
+            let u = Used { awake: if on { s } else { 0 }, cpu: if on { s * num(v, "cpu") } else { 0 }, memory: if on { s * num(v, "memory") } else { 0 }, disk: s * num(v, "disk") }
+            let d = days.get_cloned(day) ?? Used {}
+            d.add(u)
+            days.insert(day, d)
+            let e = each.get_cloned(id) ?? Used {}
+            e.add(u)
+            each.insert(id.clone(), e)
+        }
+    }
+    let all = Used {}
+    let rows: Vec<str> = []
+    let d: u64 = from_day(from)
+    while day_of(d) <= to {
+        let u = days.get_cloned(day_of(d)) ?? Used {}
+        all.add(u)
+        rows.push(show_used(u, .Some(day_of(d)), ""))
+        d += 86_400
+        if rows.len() > 400 { break }
+    }
+    let boxes_: Vec<str> = []
+    each.for_each({ id, u => boxes_.push(show_used(u, .None, id)) })
+    let total = show_used(all, .None, "")
+    let _ = total
+    let sum = price(all.cpu, 1, 2_000_000) + price(all.memory, 1, 1_750_000) + price(all.disk, 1, 80_000)
+    reply(200, "{\"from\":\"$from\",\"to\":\"$to\",\"total_micros\":$sum,\"by_integration\":{\"compute\":{\"cost_micros\":$sum,\"cpu_micros\":${price(all.cpu, 1, 2_000_000)},\"memory_micros\":${price(all.memory, 1, 1_750_000)},\"disk_micros\":${price(all.disk, 1, 80_000)},\"awake_minutes\":${all.awake / 60}}},\"by_model\":[],\"days\":${list(rows)},\"instances\":${list(boxes_)}}")
+}
+
+priv fn from_day(s: str) -> u64 { if (try std.time.parse_date(s)) is .Ok(d) { (std.time.days_from_civil(d) * 86_400).to_u64() } else { 0 } }
+
+priv fn show_used(u: Used, day: Option<str>, id: str) -> str {
+    let j = js()
+    if day is .Some(d) { j.s("date", d) }
+    if id.len() > 0 { j.s("id", id) }
+    let c = price(u.cpu, 1, 2_000_000)
+    let m = price(u.memory, 1, 1_750_000)
+    let d = price(u.disk, 1, 80_000)
+    j.n("total_micros", c + m + d)
+    j.n("compute_micros", c + m + d)
+    j.n("cpu_micros", c)
+    j.n("memory_micros", m)
+    j.n("disk_micros", d)
+    j.n("awake_minutes", u.awake / 60)
+    j.end()
+}
+
+/// A copy of a sandbox from some moment.
+@derive(std.Json)
+pub struct Backup { pub id: str, pub box: str, pub kind: str, pub created: u64, pub bytes: u64, pub image: str }
+
+pub fn show_backup(b: Backup) -> str {
+    let j = js()
+    j.s("id", b.id)
+    j.s("kind", b.kind)
+    j.n("created", b.created)
+    j.n("size_bytes", b.bytes)
+    j.end()
+}
+
+pub fn backups_of(id: str) -> Vec<str> needs { Book } {
+    let all: Vec<Backup> = [b.clone() for b in every<Backup>("backups") if b.box == id]
+    all.sort_by({ x, y => y.created.cmp(x.created) })
+    [show_backup(b) for b in all]
+}
+
+/// Copies the disks of a sandbox aside. Seven by ourselves, one for each night, and one that people ask for.
+pub fn back_up(b: Box, by_itself: bool) -> str needs { World } fails { Fault } {
+    let kind = if by_itself { "automatic" } else { "manual" }
+    let old: Vec<Backup> = [x.clone() for x in every<Backup>("backups") if x.box == b.id && x.kind == kind]
+    old.sort_by({ x, y => x.created.cmp(y.created) })
+    let now = now_s()
+    if b.status != "running" && b.status != "stopped" && b.status != "sleeping" { fail bad("Only running, stopped, or sleeping instances can be backed up.") }
+    if !by_itself && old.len() > 0 && old[old.len() - 1].created + 900 > now {
+        fail fault(429, "rate_limited", "One on-demand backup per instance every 15 minutes. Retry in ${old[old.len() - 1].created + 900 - now} seconds.")
+    }
+    hold(b.id, "backup")?
+    defer Now.free(b.id)
+    let id = hex_of(10)
+    let to = "${Book.home()}/backups/${b.id}/$id"
+    if (try copy_disks(b, to)) is .Err(e) {
+        std.sys.Fs.remove_tree(to) ?? ()
+        fail fault(502, "provisioning_failed", "The backup couldn't be made: ${e.why}")
+    }
+    let bytes = std.num.parse_u64((shell("du -s -B1 ${sh("$to/${if b.mount.len() > 0 { "data" } else { "system" }}")} | cut -f1") ?? "0").trim()) ?? 0
+    let k = Backup { id: id.clone(), box: b.id.clone(), kind: kind, created: now, bytes, image: b.image.digest.clone() }
+    keep("backups", "${b.id}/$id", k)
+    let keep_ = if by_itself { 7 } else { 1 }
+    for i in 0..(old.len() + 1).saturating_sub(keep_) {
+        Book.drop("backups", "${b.id}/${old[i].id}")
+        std.sys.Fs.remove_tree("${Book.home()}/backups/${b.id}/${old[i].id}") ?? ()
+    }
+    show_backup(k)
+}
+
+pub fn restore(b: Box, backup: str) needs { World } fails { Fault } {
+    let k = find<Backup>("backups", "${b.id}/$backup") ?? fail fault(404, "not_found", "Backup not found.")
+    if b.status != "running" && b.status != "stopped" { fail bad("Only running or stopped instances can be restored. Wake or start it first.") }
+    hold(b.id, "restore")?
+    defer Now.free(b.id)
+    let id = b.id.clone()
+    let _ = turn(id, "updating", { mut x => x.reason = .None })
+    meter(b, now_s())
+    settle_down(id)
+    let from = "${Book.home()}/backups/$id/$backup"
+    let at = disks_of(id)
+    let r: Result<(), Silent> = try {
+        clone_file("$from/data", "$at/data.new")?
+        // After an update the system of then belongs to another image.
+        if k.image == b.image.digest { clone_file("$from/system", "$at/system.new")? }
+        std.sys.Fs.rename("$at/data.new", "$at/data") ?? fail silent("The backup can't be put in place.")
+        if k.image == b.image.digest { std.sys.Fs.rename("$at/system.new", "$at/system") ?? fail silent("The backup can't be put in place.") }
+    }
+    let why = if r is .Err(e) { e.why.clone() } else { "" }
+    if b.status == "stopped" {
+        let _ = turn(id, "stopped", { mut _x => {} })
+        if why.len() > 0 { fail fault(502, "provisioning_failed", why) }
+        return
+    }
+    rise(id) catch { Fault { status, code, why: w, detail } => {
+        let now = now_s()
+        let _ = turn(id, "stopped", { mut x => x.reason = .Some(Reason { code: code.clone(), message: w.clone(), detail: detail.clone(), operation: "restore", at: now }) })
+        fail Fault { status, code, why: w, detail }
+    } }
+    let _ = turn(id, "running", { mut _x => {} })
+    if why.len() > 0 { fail fault(502, "provisioning_failed", why) }
+}
+
+test "addresses for webhooks" {
+    assert public_url("https://example.com/x") && !public_url("http://example.com") && !public_url("https://10.0.0.1/") && !public_url("https://localhost/") && !public_url("https://a.internal/")
+}

@@ -1,0 +1,276 @@
+namespace hut.server
+
+/// A sandbox, as it is kept. Both APIs look at the same one.
+@derive(std.Json)
+pub struct Box {
+    pub id: str
+    /// Whose it is.
+    pub home: str
+    /// provisioning, running, stopping, stopped, starting, restarting, updating, sleeping, waking, failed
+    pub status: str
+    @std.Json(omit_empty)
+    pub reason: Option<Reason> = .None
+    /// As it was asked for, with a version if there was one.
+    pub template: str
+    pub revision: u64 = 0
+    pub image: Image
+    /// default, vm or performance. They are all the same here.
+    pub kind: str = "default"
+    pub place: str = "eu"
+    pub mount: str = ""
+    pub cpu: u64
+    /// In GB.
+    pub memory: u64
+    pub disk: u64
+    pub name: str = ""
+    /// JSON, or nothing.
+    pub metadata: str = ""
+    pub env: Map<str, str> = Map.new()
+    pub auto_sleep: bool = false
+    pub idle: u64 = 900
+    pub auto_wake: bool = true
+    /// Seconds asleep or stopped after which it goes. 0 is never.
+    pub auto_delete: u64 = 0
+    pub network: Network = Network {}
+    pub ports: Vec<Port> = []
+    pub created: u64
+    /// Since when it has the status it has.
+    pub since: u64 = 0
+    pub slept: u64 = 0
+    /// How its machine is called now, in which network it is and which process it has. Nothing if it has none.
+    pub jail: str = ""
+    pub slot: u64 = 0
+    pub pid: u64 = 0
+    /// How many machines it has had.
+    pub runs: u64 = 0
+    /// Its system comes straight from the image.
+    pub fresh: bool = true
+    /// Its memory is saved.
+    pub dozes: bool = false
+    /// How often its machine or its program began by itself again.
+    pub restarts: u64 = 0
+    /// Its own key for SSH.
+    pub ssh_key: str = ""
+    /// What only boat's API knows about it.
+    @std.Json(omit_empty)
+    pub boat: Option<Boat> = .None
+}
+
+/// Why the last thing that was asked of a sandbox went wrong.
+@derive(std.Json)
+pub struct Reason { pub code: str, pub message: str, pub detail: str = "", pub operation: str, pub at: u64 }
+
+/// What an image says about how it wants to run.
+@derive(std.Json)
+pub struct Image {
+    /// The folder below templates/ in which its disk is.
+    pub disk: str
+    pub ref_: str = ""
+    pub digest: str = ""
+    pub argv: Vec<str> = []
+    pub env: Vec<str> = []
+    pub user: str = ""
+    pub cwd: str = ""
+    pub signal: i32 = 15
+    pub port: u64 = 0
+    /// The home of its user, where the data goes if nobody says otherwise.
+    pub folder: str = "/root"
+    /// How large its disk is, in GB.
+    pub size: u64 = 10
+}
+
+@derive(std.Json)
+pub struct Port { pub port: u64, pub host: str, pub prefix: str = "", pub label: str = "", pub created: u64, pub token: str = "", pub title: str = "", pub local: bool = false }
+
+/// Where a sandbox may go.
+@derive(std.Json)
+pub struct Network {
+    /// "open", "shut" or "list"
+    pub mode: str = "open"
+    pub allow: Vec<str> = []
+    pub proxy: str = ""
+    pub rules: Vec<Rule> = []
+    /// Names on the list also open port 80, as boat does it.
+    pub web: bool = false
+    /// Only what we let through may come in, and from these addresses.
+    pub inbound: str = "open"
+    pub inbound_allow: Vec<str> = []
+    pub https_allow: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Rule { pub site: str, pub heads: Vec<Pair> = [], pub forward: str = "" }
+
+@derive(std.Json)
+pub struct Pair { pub name: str, pub value: str }
+
+@derive(std.Json)
+pub struct Boat {
+    pub subdomain: str
+    /// When it stops by itself, in milliseconds since 1970. 0 is never.
+    pub until: u64 = 0
+    pub ttl: u64 = 3600
+    pub environment: str = ""
+    pub labels: Map<str, str> = Map.new()
+    pub type_: str = "default"
+    pub created_ms: u64 = 0
+    pub ready_ms: u64 = 0
+    pub from: str = ""
+    pub creator: str = ""
+    pub stop: str = ""
+    pub stopped_ms: u64 = 0
+    pub setup: str = ""
+    pub shared: bool = true
+}
+
+pub const BOXES: str = "boxes"
+
+/// What a sandbox is doing right now. Nothing of this has to survive a restart of the server.
+pub shareable service Now {
+    /// Says what is being done with a sandbox. False if something else is going on.
+    fn hold(id: str, what: str) -> bool
+    fn free(id: str)
+    fn busy(id: str) -> str
+    /// Bytes moved, or a command ran.
+    fn touch(id: str)
+    /// When that was last, in milliseconds.
+    fn touched(id: str) -> u64
+    /// A command or a connection begins, and ends.
+    fn enter(id: str)
+    fn leave(id: str)
+    fn inside(id: str) -> u64
+    fn forget(id: str)
+    /// Adds figures about a sandbox, one for each minute.
+    fn measure(id: str, m: Mark)
+    fn measured(id: str) -> Vec<Mark>
+}
+
+/// How a sandbox was at some moment.
+@derive(Copy, std.Json)
+pub struct Mark { pub at: u64, pub cpu_ms: u64, pub memory: u64, pub disk: u64, pub system: u64 }
+
+priv struct Desk {
+    holds: Map<str, str> = Map.new()
+    touched: Map<str, u64> = Map.new()
+    inside: Map<str, u64> = Map.new()
+    marks: Map<str, Vec<Mark>> = Map.new()
+}
+
+priv fn desk() -> Shared<Mutex<Desk>> { std.sync.Shared.new_mutex<Desk>(Desk {}) }
+
+/// Two weeks of minutes.
+priv const MARKS: u64 = 20_160
+
+pub layer Now.Here: Now needs { std.sys.Clock } {
+    let book: Shared<Mutex<Desk>> = desk()
+
+    fn hold(id: str, what: str) -> bool {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            if b.holds.contains(id) { false } else {
+                b.holds.insert(id.clone(), what.clone())
+                true
+            }
+        })
+    }
+    fn free(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.holds.remove(id) } }) }
+    fn busy(id: str) -> str { std.sync.Shared.with_mutex(book, { b => b.holds.lookup(id) ?? "" }) }
+    fn touch(id: str) {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(book, { mut b => b.touched.insert(id.clone(), now) })
+    }
+    fn touched(id: str) -> u64 { std.sync.Shared.with_mutex(book, { b => b.touched.lookup(id) ?? 0 }) }
+    fn enter(id: str) {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(book, { mut b =>
+            b.inside.insert(id.clone(), (b.inside.lookup(id) ?? 0) + 1)
+            b.touched.insert(id.clone(), now)
+        })
+    }
+    fn leave(id: str) {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(book, { mut b =>
+            b.inside.insert(id.clone(), (b.inside.lookup(id) ?? 1).saturating_sub(1))
+            b.touched.insert(id.clone(), now)
+        })
+    }
+    fn inside(id: str) -> u64 { std.sync.Shared.with_mutex(book, { b => b.inside.lookup(id) ?? 0 }) }
+    fn forget(id: str) {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            let _ = b.touched.remove(id)
+            let _ = b.inside.remove(id)
+            let _ = b.marks.remove(id)
+        })
+    }
+    fn measure(id: str, m: Mark) {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            if !b.marks.contains(id) { b.marks.insert(id.clone(), []) }
+            let _ = b.marks.modify(id, { mut v =>
+                v.push(m)
+                if v.len() > MARKS + 500 { v = v.slice(500, v.len()) }
+            })
+        })
+    }
+    fn measured(id: str) -> Vec<Mark> { std.sync.Shared.with_mutex(book, { b => b.marks.lookup(id) ?? [] }) }
+}
+
+pub fn box(id: str) -> Option<Box> needs { Book } { find<Box>(BOXES, id) }
+
+pub fn boxes() -> Vec<Box> needs { Book } { every<Box>(BOXES) }
+
+/// Changes a sandbox. Others may do that at the same moment, so the change is made on the newest version, and made again if
+/// somebody was faster. Gives the sandbox as it is then, or nothing if it is gone.
+pub fn amend(id: str, change: (mut Box) -> () from { change }) -> Option<Box> needs { Book } {
+    while true {
+        let text = Book.get(BOXES, id)?
+        let .Ok(b) = try std.json.decode<Box>(text) else { return .None }
+        change(mut b)
+        if Book.swap(BOXES, id, text, std.json.encode(b)) { return .Some(b) }
+    }
+    .None
+}
+
+/// Gives a sandbox another status, and tells those who want to know.
+pub fn turn(id: str, status: str, change: (mut Box) -> () from { change }) -> Option<Box> needs { Book, std.sys.Clock, Post } {
+    let now = now_s()
+    let old = ""
+    let b = amend(id, { mut b =>
+        old = b.status.clone()
+        b.status = status.clone()
+        if old != status { b.since = now }
+        change(mut b)
+    })
+    if b is .Some(x) && old != status { Post.changed(x, old) }
+    b
+}
+
+/// Passes on what happens, to people who asked for it.
+pub shareable service Post {
+    fn changed(b: Box, old: str)
+    fn write(l: Letter)
+    fn next() -> Option<Letter>
+}
+
+/// Something that somebody's own server wants to hear.
+pub struct Letter { pub hook: str, pub id: str, pub body: str, pub at: u64, pub heads: Vec<str> = [] }
+
+/// Work that nobody waits for. One thing after the other, each only once.
+pub shareable service Work {
+    fn add(what: str)
+    fn next() -> Option<str>
+}
+
+priv fn heap() -> Shared<Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
+
+pub layer Work.Here: Work {
+    let todo: Shared<Mutex<Vec<str>>> = heap()
+
+    fn add(what: str) { std.sync.Shared.with_mutex(todo, { mut t => if !t.contains(what) { t.push(what.clone()) } }) }
+    fn next() -> Option<str> { std.sync.Shared.with_mutex(todo, { mut t => if t.is_empty() { Option<str>.None } else { Option.Some(t.remove(0) ?? "") } }) }
+}
+
+/// Every sandbox that is awake, and how much memory they have together in GB.
+pub fn awake() -> u64 needs { Book } {
+    let n: u64 = 0
+    for b in boxes() { if b.pid > 0 || b.status == "provisioning" || b.status == "starting" || b.status == "waking" { n += b.memory } }
+    n
+}
