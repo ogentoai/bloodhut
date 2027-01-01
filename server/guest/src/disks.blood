@@ -97,11 +97,11 @@ pub fn furnish(g: hut.wire.Go) needs { Sys } fails { Trouble } {
     for d in ["dev", "proc", "sys", "tmp", "etc", "root", ".hut"] { folder("$ROOT/$d", if d == "tmp" { 0o1777 } else if d == "root" { 0o700 } else { 0o755 }) }
     if !mount("hut", "$ROOT/.hut", "tmpfs", 2, "mode=755,size=32m") { fail trouble("There is no memory for the tools.") }
     for d in ["bin", "etc", "ca", "empty"] { folder("$ROOT/.hut/$d", 0o755) }
-    folder("$ROOT/.hut/run", 0o700)
+    folder("$ROOT/.hut/run", 0o755)
     let _ = mount("$TOOLS/bin", "$ROOT/.hut/bin", "", BIND, "")
     name_it(g.name)
     resolve(g.dns, g.fresh)
-    let_in(g.ssh, g.ssh_key, g.env)
+    let_in(g.ssh, g.ssh_key, environment(g, Person {}, []))
     trust(g.ca)
 }
 
@@ -134,13 +134,14 @@ pub fn resolve(dns: Vec<str>, always: bool) needs { Sys } {
 
 /// Who may come in over SSH. The server of it is ours and starts for every visitor.
 pub fn let_in(keys: str, own: str, env: Vec<str>) needs { Sys } {
-    let _ = put("$ROOT/.hut/run/keys", keys, 0o600)
+    let _ = put("$ROOT/.hut/run/keys", keys, 0o644)
     if own.len() > 0 { let _ = put("$ROOT/.hut/run/host_key", own, 0o600) }
+    // All on one line, because sshd only looks at the first. The home is a matter of who comes in.
     let extra = ""
     for e in env {
         // What sshd can't read in its settings is left out.
-        if e.contains("\n") || e.contains("\"") || e.contains("\\") || e.len() > 2000 { continue }
-        extra.push("SetEnv \"$e\"\n")
+        if e.starts_with("HOME=") || e.contains("\n") || e.contains("\"") || e.contains("\\") || e.len() > 4000 { continue }
+        extra.push("${if extra.len() == 0 { "SetEnv" } else { "" }} \"$e\"")
     }
     let _ = put("$ROOT/.hut/etc/sshd_config", "HostKey /.hut/run/host_key\nAuthorizedKeysFile /.hut/run/keys\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nStrictModes no\nUsePAM no\nAllowTcpForwarding yes\nAllowAgentForwarding yes\nX11Forwarding no\nPrintMotd no\nAcceptEnv LANG LC_* TERM COLORTERM\nPidFile none\nUseDNS no\nClientAliveInterval 60\nSubsystem sftp internal-sftp\n$extra", 0o600)
 }

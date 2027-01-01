@@ -389,6 +389,12 @@ mkfs.ext4 -q -F -m 0 -N $$inodes -E lazy_itable_init=1,lazy_journal_init=1 -d ro
 umount root; docker container prune -f > /dev/null; docker image prune -f > /dev/null; docker builder prune -f --max-used-space 30gb > /dev/null 2>&1 || true
 "
 
+/// Gives a builder an empty folder to work in.
+priv fn sweep_up(b: Box) needs { World } fails { Fault } {
+    let e = run_in(b, hut.wire.Exec { argv: ["sh", "-c", "umount /data/work/root 2> /dev/null; rm -rf /data/work && mkdir -p /data/work"], user: "root" }, [], 60_000, { _k, _d => true })?
+    if e.code != 0 { fail fault(502, "image_ingest_failed", "The builder can't empty its folder: ${clip(e.err.text(), 300)}") }
+}
+
 /// Makes one image in a builder. Gives the number of the new version and the digest of the image.
 priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
     let at = build_at(b.id)
@@ -411,6 +417,7 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
     let box1 = create(box_, from) catch { Fault { why, .. } => fail fault(503, "try_again", "The builder couldn't begin: $why") }
     defer { let _ = try delete(box1.id) }
     let talk = talk_of(Book.home(), box1.jail)
+    sweep_up(box1)?
     try {
         send_text(talk, "/data/work/make.sh", MAKE)?
         for k in b.secrets.keys_view() { send_text(talk, "/data/work/secrets/$k", b.secrets.lookup(k) ?? "")? }
@@ -450,7 +457,9 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
         // Somebody else's commands ran in there, so only this one file is taken, and only if it is a real file.
         let _ = shell("set -e; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; mv disk system; rm disk.zst")?
         let image = image_from(facts, std.text.from_utf8_lossy(passwd), disk, if b.ref_.len() > 0 { b.ref_.clone() } else { "" })?
-        // The next build may use what this one made.
+        // The next build may use the layers that this one made, and nothing else of it: no files, and above all no passwords.
+        let clean = try sweep_up(box1)
+        if clean is .Err(f) { fail silent(f.why) }
         let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 20 }, 30_000)?
         let _ = shell("mkdir -p ${sh("${Book.home()}/cache")}")?
         let copied = try clone_file("${disks_of(box1.id)}/data", "$cache.new")

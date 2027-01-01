@@ -295,7 +295,7 @@ priv fn change(mut h: Home, c_: hut.wire.Change) needs { Sys } {
         g.dns = d.clone()
         resolve(d, false)
     }
-    let_in(g.ssh, "", g.env)
+    let_in(g.ssh, "", environment(g, Person {}, []))
     h.go = .Some(g)
 }
 
