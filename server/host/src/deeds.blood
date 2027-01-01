@@ -95,17 +95,51 @@ priv fn failed(id: str, f: Fault, operation: str, status: str) needs { Book, std
     let _ = turn(id, status, { mut b => b.reason = .Some(Reason { code: f.code.clone(), message: f.why.clone(), detail: f.detail.clone(), operation: operation.clone(), at: now }) })
 }
 
+/// Waits for its turn to ask for room. Two who come at the same moment would both get the last of it otherwise. Whoever calls this
+/// says `Now.free(ROOM)` after they are counted.
+priv fn queue_for_room() needs { Now, std.sys.Clock } { while !Now.hold(ROOM, "room") { std.sys.Clock.sleep(std.time.nanos(500_000)) } }
+
+priv const ROOM: str = "@room"
+
+/// Takes the room for a sandbox that is about to run, and says so in its status, in one go.
+priv fn claim(id: str, status: str, memory: u64, already: u64) needs { World } fails { Fault } {
+    queue_for_room()
+    defer Now.free(ROOM)
+    room_for(memory, already)?
+    let _ = turn(id, status, { mut x => x.reason = .None })
+}
+
+priv fn claim_more(id: str, memory: u64, already: u64) needs { World } fails { Fault } {
+    queue_for_room()
+    defer Now.free(ROOM)
+    room_for(memory, already)?
+    let _ = amend(id, { mut x => x.memory = memory })
+}
+
 /// Makes a new sandbox. `from` is a folder with disks to copy, and maybe a memory. Without it the image of the sandbox is used.
 pub fn create(move b: Box, from: str) -> Box needs { World } fails { Fault } {
-    room_for(b.memory, 0)?
     let id = b.id.clone()
+    announce(move b)?
+    complete(id, from)?
+}
+
+/// Writes a new sandbox down, if there is room for it. It is there from now on, and has no machine yet.
+pub fn announce(move b: Box) needs { World } fails { Fault } {
     b.status = "provisioning"
     b.since = now_s()
     b.ssh_key = new_ssh_key()
-    keep(BOXES, id, b)
-    let _ = Now.hold(id, "create")
-    defer Now.free(id)
+    queue_for_room()
+    defer Now.free(ROOM)
+    room_for(b.memory, 0)?
+    keep(BOXES, b.id, b)
+    let _ = Now.hold(b.id, "create")
     Post.changed(b, "")
+}
+
+/// Gives a new sandbox its disks and its machine.
+pub fn complete(id: str, from: str) -> Box needs { World } fails { Fault } {
+    defer Now.free(id)
+    let .Some(b) = box(id) else { fail fault(404, "not_found", "Instance not found.") }
     try {
         let at = disks_of(id)
         std.sys.Fs.make_dir_all(at) ?? fail silent("There is no room for its disks.")
@@ -139,6 +173,7 @@ pub fn create(move b: Box, from: str) -> Box needs { World } fails { Fault } {
             fail f
         } }
     }
+    dress(id)
     Now.touch(id)
     let .Some(now) = turn(id, "running", { mut _x => {} }) else { fail fault(404, "not_found", "Instance not found.") }
     // The next one of this size begins faster.
@@ -208,16 +243,23 @@ pub fn start(id: str) needs { World } fails { Fault } {
         "stopped" | "failed" => {}
         _ => fail later("The instance is ${b.status}. Retry in a few seconds.")
     }
-    room_for(b.memory, 0)?
     hold(id, "start")?
     defer Now.free(id)
-    let _ = turn(id, "starting", { mut x => x.reason = .None })
+    claim(id, "starting", b.memory, 0)?
     meter(b, now_s())
+    lift(id, b.status)?
+}
+
+/// Gives a sandbox that is starting its machine. `was` is the status that it gets back if that doesn't work.
+pub fn lift(id: str, was: str) needs { World } fails { Fault } {
+    // Somebody may have asked for a larger disk while it was stopped.
+    if box(id) is .Some(b) { let _ = try stretch(b) }
     rise(id) catch { Fault { status, code, why, detail } => {
         let f = Fault { status, code, why, detail }
-        failed(id, f, "start", if b.status == "failed" { "failed" } else { "stopped" })
+        failed(id, f, "start", if was == "failed" { "failed" } else { "stopped" })
         fail f
     } }
+    dress(id)
     Now.touch(id)
     let _ = turn(id, "running", { mut _x => {} })
 }
@@ -272,11 +314,10 @@ pub fn wake(id: str, asked: bool) needs { World } fails { Fault } {
             "waking" | "provisioning" | "starting" | "restarting" | "updating" => {}
             "sleeping" => {
                 if !asked && !b.auto_wake { fail fault(409, "auto_wake_disabled", "The instance is asleep and doesn't wake on requests.") }
-                room_for(b.memory, 0)?
                 if Now.hold(id, "wake") {
                     defer Now.free(id)
                     if box(id) is .Some(x) && x.status != "sleeping" { continue }
-                    let _ = turn(id, "waking", { mut _x => {} })
+                    claim(id, "waking", b.memory, 0)?
                     meter(b, now_s())
                     rouse(id) catch { Fault { status, code, why, detail } => {
                         let f = Fault { status, code, why, detail }
@@ -303,9 +344,9 @@ pub fn restart(id: str) needs { World } fails { Fault } {
         if b.status == "stopped" || b.status == "failed" { fail bad("Only running or sleeping instances can be restarted.") }
         fail later("The instance is ${b.status}. Retry in a few seconds.")
     }
-    if b.status == "sleeping" { room_for(b.memory, 0)? }
     hold(id, "restart")?
     defer Now.free(id)
+    if b.status == "sleeping" { claim(id, "restarting", b.memory, 0)? }
     again(b, "restarting", "restart", { mut _x => {} })?
 }
 
@@ -335,9 +376,9 @@ pub fn resize(id: str, cpu: u64, memory: u64, disk: u64) needs { World } fails {
     if b.status != "running" { fail bad("Only running instances can be resized. Start or wake it first.") }
     if disk < b.disk { fail bad("Disk cannot shrink. Keep it at least the current disk size.") }
     if cpu == b.cpu && memory == b.memory && disk == b.disk { fail bad("The instance already has this size.") }
-    if memory > b.memory { room_for(memory, b.memory)? }
     hold(id, "resize")?
     defer Now.free(id)
+    if memory > b.memory { claim_more(id, memory, b.memory)? }
     meter(b, now_s())
     if disk > b.disk {
         // The disk grows while everything runs on.

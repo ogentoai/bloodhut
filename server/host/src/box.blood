@@ -104,24 +104,52 @@ pub struct Rule { pub site: str, pub heads: Vec<Pair> = [], pub forward: str = "
 @derive(std.Json)
 pub struct Pair { pub name: str, pub value: str }
 
+/// What a sandbox has on top when it was made through boat's API. Moments are in milliseconds since 1970, and 0 is never.
 @derive(std.Json)
 pub struct Boat {
     pub subdomain: str
-    /// When it stops by itself, in milliseconds since 1970. 0 is never.
+    /// When it stops by itself.
     pub until: u64 = 0
+    /// How long it runs before that, in seconds. 0 is for ever.
     pub ttl: u64 = 3600
-    pub environment: str = ""
     pub labels: Map<str, str> = Map.new()
     pub type_: str = "default"
     pub created_ms: u64 = 0
-    pub ready_ms: u64 = 0
+    pub updated_ms: u64 = 0
+    /// The saved snapshot that it began from, and the key that made it.
     pub from: str = ""
-    pub creator: str = ""
-    pub stop: str = ""
-    pub stopped_ms: u64 = 0
-    pub setup: str = ""
+    pub by: str = ""
+    pub environment: str = ""
+    pub version: u64 = 0
+    pub no_env: bool = false
     pub shared: bool = true
+    /// Without snapshots its disk goes when it stops.
+    pub snapshots: bool = true
+    pub erased: bool = false
+    pub monitoring: bool = true
+    /// The last stop that somebody asked for.
+    @std.Json(omit_empty)
+    pub stop: Option<Stop> = .None
+    pub stopped_ms: u64 = 0
+    /// A script for after its start, and how that went.
+    pub script: str = ""
+    pub setup: str = ""
+    pub setup_error: str = ""
+    pub setup_pid: u64 = 0
+    /// Who may come in over SSH, and through which port of this server.
+    pub keys: Vec<str> = []
+    pub ssh: u64 = 0
+    pub wakes: Vec<Wake> = []
+    /// It has a policy of its own, and since when. Without one it follows its environment.
+    pub own_policy: bool = false
+    pub policy_ms: u64 = 0
 }
+
+@derive(std.Json)
+pub struct Stop { pub id: str, pub status: str, pub asked: u64, pub tried: u64 = 0, pub ended: u64 = 0, pub why: str = "", pub forced: bool = false }
+
+@derive(std.Json)
+pub struct Wake { pub from: u64, pub to: u64 = 0, pub stop: str = "", pub asked: u64 = 0 }
 
 pub const BOXES: str = "boxes"
 
@@ -229,6 +257,25 @@ pub fn amend(id: str, change: (mut Box) -> () from { change }) -> Option<Box> ne
     .None
 }
 
+/// Keeps the times of a sandbox of boat: when it was awake, and when it has to stop.
+priv fn clocked(b: Boat, up: bool, was: bool) -> Boat needs { std.sys.Clock } {
+    let now = now_ms()
+    let x = b.clone()
+    if up {
+        x.wakes.push(Wake { from: now })
+        if x.wakes.len() > 500 { x.wakes = x.wakes.slice(100, x.wakes.len()) }
+        x.until = if x.ttl > 0 { now + x.ttl * 1000 } else { 0 }
+    } else if was && x.wakes.len() > 0 {
+        let i = x.wakes.len() - 1
+        x.wakes[i].to = now
+        if x.stop is .Some(s) && s.ended == 0 {
+            x.wakes[i].stop = s.id.clone()
+            x.wakes[i].asked = s.asked
+        }
+    }
+    x
+}
+
 /// Gives a sandbox another status, and tells those who want to know.
 pub fn turn(id: str, status: str, change: (mut Box) -> () from { change }) -> Option<Box> needs { Book, std.sys.Clock, Post } {
     let now = now_s()
@@ -238,6 +285,7 @@ pub fn turn(id: str, status: str, change: (mut Box) -> () from { change }) -> Op
         b.status = status.clone()
         if old != status { b.since = now }
         change(mut b)
+        if old != status && b.boat is .Some(x) { b.boat = .Some(clocked(x, status == "running", old == "running")) }
     })
     if b is .Some(x) && old != status { Post.changed(x, old) }
     b
@@ -251,7 +299,7 @@ pub shareable service Post {
 }
 
 /// Something that somebody's own server wants to hear.
-pub struct Letter { pub hook: str, pub id: str, pub body: str, pub at: u64, pub heads: Vec<str> = [] }
+pub struct Letter { pub hook: str, pub id: str, pub body: str, pub at: u64, pub kind: str = "" }
 
 /// Work that nobody waits for. One thing after the other, each only once.
 pub shareable service Work {

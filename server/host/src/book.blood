@@ -36,6 +36,8 @@ pub struct Setting {
     /// The first two numbers of the addresses between this server and its machines.
     pub net: str = "10.213"
     pub warm: u64 = 2
+    /// The first of a thousand ports for SSH to sandboxes of boat.
+    pub ssh: u64 = 24000
 }
 
 priv struct Shelf { kinds: Map<str, std.OrderedMap<str, str>> = Map.new() }

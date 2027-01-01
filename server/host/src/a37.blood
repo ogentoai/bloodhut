@@ -411,6 +411,7 @@ pub fn add_port(mut b: Box, q: Wish) -> Port needs { std.sys.Clock, std.sys.Rand
 
 priv fn instance(mut l: Line, a: Ask, w: Who, id: str) -> Reply needs { World, Names } fails { Fault } {
     let b = must(id, w.home)?
+    if b.boat is .Some(_) { fail fault(404, "not_found", "Instance not found.") }
     let n = a.parts.len()
     let m = a.method.clone()
     let nothing = fault(404, "not_found", "Resource not found.")

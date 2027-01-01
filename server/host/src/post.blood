@@ -11,7 +11,19 @@ pub layer Post.Here: Post needs { Book, std.sys.Random, std.sys.Clock } {
     let letters: Shared<Mutex<Vec<Letter>>> = bag()
 
     fn changed(b: Box, old: str) {
-        if b.home == "system" || b.boat is .Some(_) { return }
+        if b.home == "system" { return }
+        if b.boat is .Some(_) {
+            let kind = match b.status {
+                "running" => "sandbox.ready"
+                "failed" => "sandbox.error"
+                "stopped" => "sandbox.archived"
+                _ => return
+            }
+            let id = "evt_${hex_of(16)}"
+            let text = "{\"id\":\"$id\",\"type\":\"$kind\",\"createdAt\":\"${iso(now_ms())}\",\"data\":{\"sandbox\":{\"id\":\"${outer(b.id)}\",\"name\":${std.json.encode(b.name)}},\"previousState\":\"${state_of(old)}\",\"state\":\"${state_of(b.status)}\"}}"
+            for h in every<Hook>("hooks") { if h.home == b.home && h.way == "boat" && h.events.contains(kind) { write_down(letters, Letter { hook: h.id.clone(), id: id.clone(), body: text.clone(), at: now_s(), kind: kind.clone() }) } }
+            return
+        }
         let body = ""
         for h in every<Hook>("hooks") {
             if h.home != b.home || h.way != "agent37" { continue }
@@ -60,10 +72,12 @@ pub fn deliver() needs { World } {
         }
         let status: u64 = 0
         let why = ""
+        let turns: u64 = 0
         for wait in [0u64, 1000, 5000] {
+            turns += 1
             std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
             let .Some(h) = find<Hook>("hooks", l.hook) else { break }
-            let (s, w) = send_letter(h, l)
+            let (s, w) = send_letter(h, l, turns)
             status = s
             why = w
             if s >= 200 && s < 300 { break }
@@ -76,7 +90,7 @@ pub fn deliver() needs { World } {
 }
 
 /// Sends one letter, once. Gives the status, or a word for what went wrong.
-priv fn send_letter(h: Hook, l: Letter) -> (u64, str) needs { World } {
+priv fn send_letter(h: Hook, l: Letter, turn_: u64) -> (u64, str) needs { World } {
     let rest = h.url[8..].clone()
     let end = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
     let host = rest[..end].clone()
@@ -87,13 +101,11 @@ priv fn send_letter(h: Hook, l: Letter) -> (u64, str) needs { World } {
     if !is_public(found) { return (0, "connection_failed") }
     let now = now_s()
     let args: Vec<str> = ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "5", "--proto", "=https", "--resolve", "$name:$port:$found", "-X", "POST", "-H", "Content-Type: application/json", "-H", "User-Agent: Bloodhut/$VERSION"]
-    if l.heads.len() > 0 { for x in l.heads {
+    let heads: Vec<str> = if h.way == "boat" { ["X-Ascii-Event: ${l.kind}", "X-Ascii-Delivery: ${l.id}", "X-Ascii-Timestamp: $now", "X-Ascii-Signature: v1=${signed(h.secret, "${l.id}.$now.${l.body}")}", "X-Ascii-Attempt: $turn_"] } else { ["webhook-id: ${l.id}", "webhook-timestamp: $now", "webhook-signature: ${signature(h.secret, l.id, now, l.body)}"] }
+    for x in heads {
         args.push("-H")
         args.push(x.clone())
-    } } else { for x in ["webhook-id: ${l.id}", "webhook-timestamp: $now", "webhook-signature: ${signature(h.secret, l.id, now, l.body)}"] {
-        args.push("-H")
-        args.push(x.clone())
-    } }
+    }
     args.push("--data-raw")
     args.push(l.body.clone())
     args.push(h.url.clone())

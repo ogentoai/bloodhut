@@ -40,17 +40,27 @@ pub fn blank(gb: u64, to: str) needs { Book, Os, std.sys.Fs, std.sys.Process, st
 
 /// What a machine is told at its start.
 priv fn go_for(b: Box) -> hut.wire.Go needs { Book, std.sys.Clock } {
-    let env = b.image.env.clone()
-    // So that a program can find out where it is, the way it does at Agent37.
-    env.push("AGENT37_INSTANCE_ID=${b.id}")
-    env.push("AGENT37_GATEWAY_PORT=${if b.image.port > 0 { b.image.port } else { 3737 }}")
-    if b.image.ref_.len() > 0 { env.push("AGENT37_RUNTIME_IMAGE_REF=${b.image.ref_}") }
-    if b.boat is .Some(x) { env.push("BOAT_SANDBOX_ID=${b.id}") }
-    for k in b.env.keys_view() { env.push("$k=${opened(b.home, b.env.lookup(k) ?? "")}") }
+    let keys = if b.boat is .Some(x) { "${std.text.join(x.keys, "\n")}\n" } else { keys_for(b.home) }
     hut.wire.Go {
-        name: if b.boat is .Some(_) { "boat" } else { b.id.clone() }, now_us: (std.sys.Clock.wall().ns / 1000).to_u64(), env, argv: b.image.argv.clone(), user: b.image.user.clone(), cwd: b.image.cwd.clone(), mount: b.mount.clone()
-        dns: ["1.1.1.1", "8.8.8.8"], stop_signal: b.image.signal, fresh: b.fresh, ssh: keys_for(b.home), ssh_key: b.ssh_key.clone(), ca: if b.network.rules.len() > 0 { Book.get("marks", "ca") ?? "" } else { "" }
+        name: if b.boat is .Some(_) { "boat" } else { b.id.clone() }, now_us: (std.sys.Clock.wall().ns / 1000).to_u64(), env: env_for(b), argv: b.image.argv.clone(), user: b.image.user.clone(), cwd: b.image.cwd.clone(), mount: b.mount.clone()
+        dns: ["1.1.1.1", "8.8.8.8"], stop_signal: b.image.signal, fresh: b.fresh, ssh: keys, ssh_key: b.ssh_key.clone(), ca: if b.network.rules.len() > 0 { Book.get("marks", "ca") ?? "" } else { "" }
     }
+}
+
+/// What every program and command of a sandbox finds in its environment. What its owner says comes last, and wins.
+pub fn env_for(b: Box) -> Vec<str> needs { Book } {
+    let env = b.image.env.clone()
+    if b.boat is .Some(x) {
+        env.push("BOAT_SANDBOX_ID=${outer(b.id)}")
+        for e in shared_env(x) { env.push(e.clone()) }
+    } else {
+        // So that a program can find out where it is, the way it does at Agent37.
+        env.push("AGENT37_INSTANCE_ID=${b.id}")
+        env.push("AGENT37_GATEWAY_PORT=${if b.image.port > 0 { b.image.port } else { 3737 }}")
+        if b.image.ref_.len() > 0 { env.push("AGENT37_RUNTIME_IMAGE_REF=${b.image.ref_}") }
+    }
+    for k in b.env.keys_view() { env.push("$k=${opened(b.home, b.env.lookup(k) ?? "")}") }
+    env
 }
 
 /// Who may come into the sandboxes of this workspace over SSH.

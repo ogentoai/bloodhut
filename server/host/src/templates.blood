@@ -313,6 +313,21 @@ pub fn import_image(home: str, name: str, ref_: str, logins: Map<str, str>, abou
     if ref_.len() > 255 || ref_.contains(" ") || ref_.contains("'") || ref_.contains("\n") || ref_.starts_with("-") || ref_.len() < 3 { fail bad("image_ref is not a valid image reference.") }
     let b = Build { id: "tb_${hex_of(10)}", home: home.clone(), name: name.clone(), size: 0, port, about: about.clone(), status: "building", token: "", created: now_s(), started: now_s(), ref_: ref_.clone(), logins: logins.clone(), entrypoint: entrypoint.clone(), system: home == "system" }
     std.sys.Fs.make_dir_all(build_at(b.id)) ?? fail fault(500, "internal_error", "There is no room for the image.")
+    wait_for_build(b)?
+}
+
+/// Builds a folder of this server that has a Dockerfile in it. Only its owner can ask for that.
+pub fn build_folder(name: str, folder: str, about: str, port: u64) -> Template needs { World } fails { Fault } {
+    let b = Build { id: "tb_${hex_of(10)}", home: "system", name: name.clone(), size: 0, port, about: about.clone(), status: "building", token: "", created: now_s(), started: now_s(), system: true }
+    std.sys.Fs.make_dir_all(build_at(b.id)) ?? fail fault(500, "internal_error", "There is no room for the image.")
+    let _ = shell("[ -f ${sh(folder)}/Dockerfile ] || { echo 'There is no Dockerfile in this folder.' >&2; exit 1; }; tar czf ${sh(build_at(b.id))}/context -C ${sh(folder)} .") catch { Silent { why } => fail bad(why) }
+    wait_for_build(b)?
+}
+
+/// Hands a build to the builder, and waits until it is a template.
+priv fn wait_for_build(b: Build) -> Template needs { World } fails { Fault } {
+    let home = b.home.clone()
+    let name = b.name.clone()
     keep("builds", b.id, b)
     let until = now_ms() + 2_700_000
     while now_ms() < until {

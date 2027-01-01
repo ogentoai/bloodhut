@@ -19,7 +19,10 @@ pub fn care() needs { World } {
                         continue
                     }
                     if b.auto_sleep && is_idle(b) { Work.add("sleep ${b.id}") }
-                    if b.boat is .Some(x) && x.until > 0 && x.until <= now_ms() { Work.add("until ${b.id}") }
+                    if b.boat is .Some(x) {
+                        if x.until > 0 && x.until <= now_ms() { Work.add("until ${b.id}") }
+                        if x.setup == "running" && turns % 2 == 0 { Work.add("setup ${b.id}") }
+                    }
                 }
                 "sleeping" | "stopped" => if b.auto_delete > 0 && std.num.max(b.since, b.created) + b.auto_delete <= now { Work.add("delete ${b.id}") }
                 _ => {}
@@ -85,6 +88,14 @@ pub fn chores() needs { World } {
                 "backup" => if box(w[1]) is .Some(b) { let _ = back_up(b, true)? }
                 "again" => again_after_crash(w[1])?
                 "mend" => mend(w[1])?
+                "raise" => raise_boat(w[1], w[2], w[3] == "once")?
+                "lift" => {
+                    defer Now.free(w[1])
+                    lift(w[1], "stopped")?
+                }
+                "archive" => archive(w[1])?
+                "until" => time_is_up(w[1])?
+                "setup" => look_at_setup(w[1])
                 _ => {}
             }
         } catch { Fault { why, detail, .. } => note("$job: $why $detail") }

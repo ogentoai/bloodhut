@@ -67,9 +67,10 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                 // Templates for everybody on this server.
                 let q = wish(l.body(a, 65_536)?)?
                 let name = q.text("name", "name must be a string.")? ?? fail bad("name is required.")
-                let ref_ = q.text("image_ref", "image_ref must be a string.")? ?? fail bad("image_ref is required.")
                 let port = q.whole("default_port", 1, 65_535, "default_port must be a port.")? ?? 0
-                let t = import_image("system", name, ref_, Map.new(), q.text("description", "description must be a string.")? ?? "", port, q.texts("entrypoint", "entrypoint must be a list of strings.")? ?? [])?
+                let about = q.text("description", "description must be a string.")? ?? ""
+                let folder = q.text("folder", "folder must be a string.")?
+                let t = if folder is .Some(f) { build_folder(name, f, about, port)? } else { import_image("system", name, q.text("image_ref", "image_ref must be a string.")? ?? fail bad("image_ref or folder is required."), Map.new(), about, port, q.texts("entrypoint", "entrypoint must be a list of strings.")? ?? [])? }
                 for other in q.texts("aliases", "aliases must be a list of strings.")? ?? [] { keep(TEMPLATES, "system/$other", Template { home: "system", name: other.clone(), alias: name.clone(), created: t.created, updated: t.updated }) }
                 reply(201, show_template(t, true, "system", .None))
             }
@@ -105,7 +106,9 @@ pub fn errand(words: Vec<str>, set: Setting) -> u8 needs { std.sys.Fs, std.sys.P
         "template add" => {
             let j = js()
             j.s("name", if words.len() > 2 { words[2].clone() } else { "" })
-            j.s("image_ref", if words.len() > 3 { words[3].clone() } else { "" })
+            let from = if words.len() > 3 { words[3].clone() } else { "" }
+            // A folder with a Dockerfile, or the name of an image.
+            if std.sys.Fs.exists("$from/Dockerfile") ?? false { j.s("folder", std.sys.Fs.resolve(from) ?? from) } else { j.s("image_ref", from) }
             if words.len() > 4 { j.raw("aliases", quoted(words.slice(4, words.len()))) }
             for x in ["-d", j.end(), "$at/templates"] { args.push(x.clone()) }
         }

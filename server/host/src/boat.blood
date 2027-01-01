@@ -1,0 +1,1051 @@
+namespace hut.server
+
+// boat.dev's API, below /api/v1. Its shapes come from boat's own OpenAPI description. A sandbox of boat is the same kind of box: it has one
+// disk, Ubuntu with systemd on it, a user who is called `user`, and a clock that stops it.
+
+/// The template that boat's sandboxes begin with.
+pub const BOAT_IMAGE: str = "boat-ubuntu"
+pub const BOAT_HOME: str = "/home/user"
+/// So many billable seconds boat sells for a dollar. Its figures stay comparable this way, though nobody pays here.
+pub const PER_DOLLAR: u64 = 100_000
+
+/// An answer that went well, to be filled in further.
+pub fn fine(kind: str) -> Js {
+    let j = js()
+    j.b("ok", true)
+    if kind.len() > 0 { j.s("type", kind) }
+    j
+}
+
+/// The same fault in the words of boat. What is in `detail` is JSON already, if it begins like that.
+pub fn oops(f: Fault, id: str) -> Reply {
+    let status = f.status
+    let code = f.code.clone()
+    let why = f.why.clone()
+    let detail = if f.detail.starts_with("{") { f.detail.clone() } else { "" }
+    match f.code {
+        "instance_limit_reached" => {
+            status = 429
+            code = "limit_reached"
+        }
+        "try_again" => {
+            code = "sandbox_starting"
+            if detail.len() == 0 { detail = "{\"retryable\":true,\"retryAfter\":2}" }
+        }
+        "upstream_unreachable" => {
+            status = 504
+            code = "sandbox_unresponsive"
+            if detail.len() == 0 { detail = "{\"retryable\":false}" }
+        }
+        "invalid_api_key" => code = "unauthorized"
+        "provisioning_failed" => status = 500
+        _ => {}
+    }
+    let e = js()
+    e.s("code", code)
+    e.s("message", why)
+    e.n("status", status)
+    if detail.len() > 0 { e.raw("details", detail) }
+    let j = js()
+    j.b("ok", false)
+    j.s("type", "sandbox.error")
+    j.n("status", status)
+    j.s("code", code)
+    j.s("message", why)
+    if detail.contains("\"retryable\":true") { j.b("retryable", true) }
+    j.raw("error", e.end())
+    j.s("requestId", id)
+    Reply { heads: if status == 429 || detail.contains("\"retryable\":true") { [("Retry-After", "2")] } else { [] }, ..reply(status, j.end()) }
+}
+
+pub fn no(status: u64, code: str, why: str) -> Fault { fault(status, code, why) }
+
+/// Names have an underscore outside, and a hyphen where Linux wants none.
+pub fn inner(id: str) -> str { if id.starts_with("bx_") { "bx-${id[3..]}" } else { id.clone() } }
+
+pub fn outer(id: str) -> str { if id.starts_with("bx-") { "bx_${id[3..]}" } else { id.clone() } }
+
+/// Letters and digits that people don't confuse with each other.
+pub fn boat_word(n: u64) -> str needs { std.sys.Random } {
+    let out = ""
+    while out.len() < n { for b in std.sys.Random.bytes(n * 2) ?? [] {
+        // 248 is the last multiple of 31 that fits.
+        if b >= 248 || out.len() >= n { continue }
+        let i = (b % 31).to_u64()
+        out.push("23456789abcdefghjkmnpqrstuvwxyz"[i..i + 1])
+    } }
+    out
+}
+
+priv const FIRST: str = "amber ashen autumn bold brave brisk bright calm civic clear cobalt coral crisp dapper dawn deep dusky eager early fabled fair fleet fresh frosty gentle gilded glad golden grand green happy hazel humble ivory jolly keen kind lively lucky lunar mellow merry misty modern mossy neat nimble noble ocean olive opal patient plain polar proud quick quiet rapid rosy royal rustic sandy silent silver"
+priv const SECOND: str = "acorn alder anchor apple arrow aspen badger bamboo barley basil beacon birch bramble breeze brook canyon cedar cherry cliff clover comet copper cricket crow delta dune eagle ember falcon fern field finch fjord flint forest fox garden glade grove harbor hawk heron hill island ivy juniper lagoon lantern lark leaf lemon lily linden lotus maple marsh meadow mesa moon moss mountain oak orchid otter"
+
+/// Three words that nobody has yet, for the addresses of a sandbox.
+priv fn three_words() -> str needs { Book, std.sys.Random } {
+    let a = FIRST.split(" ")
+    let b = SECOND.split(" ")
+    while true {
+        let r = std.sys.Random.bytes(3) ?? [1, 2, 3]
+        let s = "${a[r[0].to_u64() % a.len()]}-${b[r[1].to_u64() % b.len()]}-${b[r[2].to_u64() % b.len()]}"
+        if !slug_taken(s, "") { return s }
+    }
+    ""
+}
+
+pub fn slug_taken(s: str, but: str) -> bool needs { Book } {
+    let mark = "\"subdomain\":\"$s\""
+    for text in Book.all(BOXES) { if text.contains(mark) && !text.contains("\"id\":\"$but\"") { return true } }
+    false
+}
+
+/// What a size has: processors, memory and disk in GB, and how much it costs next to the usual one, in thousandths.
+pub fn size_of_boat(t: str) -> Option<(u64, u64, u64, u64)> {
+    match t {
+        "small" => .Some((2, 4, 51, 500))
+        "default" => .Some((4, 8, 51, 1000))
+        "large" => .Some((8, 16, 111, 2000))
+        "xlarge" => .Some((16, 32, 251, 5556))
+        _ => .None
+    }
+}
+
+priv fn multiplier(t: str) -> str {
+    match t {
+        "small" => "0.5"
+        "large" => "2"
+        "xlarge" => "5.555555555555555"
+        _ => "1"
+    }
+}
+
+pub fn state_of(status: str) -> str {
+    match status {
+        "running" => "ready"
+        "stopping" | "deleting" => "archiving"
+        "stopped" | "sleeping" => "archived"
+        "failed" => "error"
+        _ => "provisioning"
+    }
+}
+
+/// A moment, or null if it never was.
+pub fn when(ms: u64) -> str { if ms == 0 { "null" } else { "\"${iso(ms)}\"" } }
+
+pub fn boat_of(b: Box) -> Boat { if b.boat is .Some(x) { x.clone() } else { Boat { subdomain: b.id.clone() } } }
+
+/// The same answer, or the same fault with a word of boat for it.
+pub fn coded<T: std.Clone>(r: Result<T, Fault>, code: str) -> T fails { Fault } {
+    match r {
+        .Ok(v) => v.clone()
+        .Err(f) => fail no(400, code, f.why)
+    }
+}
+
+/// The address of a port that somebody hosts.
+pub fn hosted_url(p: Port) -> str needs { Book } { "${url_of(p.host)}${if p.token.len() > 0 { "?_token=${p.token}" } else { "" }}" }
+
+pub fn show_hosted(p: Port, whole: bool) -> str needs { Book } {
+    let j = js()
+    j.n("port", p.port)
+    j.s("url", hosted_url(p))
+    j.b("isProtected", p.token.len() > 0)
+    j.s("access", if p.token.len() > 0 { "private" } else { "public" })
+    j.b("localhost", p.local)
+    if whole {
+        j.so("title", p.title)
+        j.s("createdAt", iso(p.created * 1000))
+    }
+    j.end()
+}
+
+pub fn show_policy(b: Box, include: str) -> str {
+    let x = boat_of(b)
+    let n = b.network
+    let limits = n.mode != "open" || n.inbound != "open" || n.https_allow.len() > 0
+    let j = js()
+    j.s("mode", if n.mode == "shut" { "deny" } else if n.mode == "list" { "allow" } else { "open" })
+    j.raw("allow", quoted(n.allow))
+    j.s("status", if !limits { "none" } else if b.status == "running" { "enforced" } else { "pending" })
+    j.s("inbound", if n.inbound == "open" { "open" } else { "boat-only" })
+    if include.contains("inboundAllow") { j.raw("inboundAllow", quoted(n.inbound_allow)) }
+    if include.contains("httpsAllow") { j.raw("httpsAllow", quoted(n.https_allow)) }
+    if limits && b.status != "running" { j.s("pendingReason", "host") }
+    j.raw("apiBound", if b.status == "running" { "false" } else { "null" })
+    j.s("source", if x.own_policy { "sandbox" } else if x.policy_ms > 0 { "environment" } else { "default" })
+    j.raw("updatedAt", when(x.policy_ms))
+    j.end()
+}
+
+pub fn show_stop(s: Option<Stop>, kept: bool) -> str {
+    let .Some(x) = s else { return "null" }
+    let j = js()
+    j.s("id", x.id)
+    j.s("status", x.status)
+    j.raw("requestedAt", when(if x.ended > 0 && !kept { 0 } else { x.asked }))
+    j.raw("lastAttemptAt", when(x.tried))
+    j.so("error", x.why)
+    j.raw("endedAt", when(x.ended))
+    j.b("forced", x.forced)
+    j.end()
+}
+
+/// A sandbox as boat shows it. `include` has the names of the fields that somebody asks for on top.
+pub fn show_boat(b: Box, include: str) -> str needs { Book, std.sys.Clock } {
+    let x = boat_of(b)
+    let state = state_of(b.status)
+    let up = b.status == "running"
+    let why = if b.reason is .Some(r) { r.message.clone() } else { "" }
+    let closed = b.network.inbound != "open"
+    let (cpu, memory) = (b.cpu, b.memory)
+    let j = js()
+    j.s("id", outer(b.id))
+    j.s("name", b.name)
+    j.s("state", state)
+    j.so("error", if state == "error" { why } else { "" })
+    j.raw("dataExpiredAt", if x.erased { when(x.stopped_ms) } else { "null" })
+    j.raw("stoppedAt", when(if state == "archived" { x.stopped_ms } else { 0 }))
+    j.raw("labels", label_map(x.labels))
+    j.s("health", if state == "error" { "degraded" } else { "ok" })
+    j.so("healthReason", if state == "error" { why } else { "" })
+    if include.contains("healthCode") { j.raw("healthCode", if state == "error" { "\"unreachable\"" } else { "null" }) }
+    j.raw("degradedSince", when(if state == "error" { b.since * 1000 } else { 0 }))
+    j.b("hydrated", true)
+    j.raw("hydratedAt", "null")
+    j.raw("hydration", "null")
+    j.s("type", x.type_)
+    j.n("vcpu", cpu)
+    j.n("memoryGB", memory)
+    j.raw("billingMultiplier", multiplier(x.type_))
+    j.s("machineProvider", "baremetal")
+    j.raw("url", if up && !closed { std.json.encode(url_of(x.subdomain)) } else { "null" })
+    j.raw("ip", "null")
+    j.raw("sshEndpoint", if up && x.ssh > 0 && (!closed || b.network.inbound_allow.len() > 0) { std.json.encode("${ssh_host()}:${x.ssh}") } else { "null" })
+    j.raw("createdAt", when(x.created_ms))
+    j.raw("updatedAt", when(std.num.max(x.updated_ms, b.since * 1000)))
+    j.raw("archiveAfter", when(if up { x.until } else { 0 }))
+    j.no("ttlSeconds", x.ttl)
+    j.b("desktopAvailable", false)
+    j.raw("desktopUrl", "null")
+    j.b("snapshots", x.snapshots)
+    j.b("monitoring", x.monitoring)
+    j.raw("network", show_policy(b, ""))
+    let saved = if x.erased || !x.snapshots { 0 } else if x.stopped_ms > 0 { x.stopped_ms } else { 0 }
+    j.b("snapshotAvailable", saved > 0)
+    j.raw("snapshotCompletedAt", when(saved))
+    j.raw("snapshotVerifiedAt", when(saved))
+    j.raw("team", "null")
+    j.s("createdBy", b.home)
+    j.s("createdById", b.home)
+    j.s("access", "owner")
+    j.b("holdsCreatorLogins", false)
+    j.raw("visibility", "null")
+    if include.contains("keyLocked") { j.b("keyLocked", false) }
+    if include.contains("environmentId") { j.so("environmentId", x.environment) }
+    if include.contains("cost") {
+        let s = billable(b, month_start(now_ms()), now_ms())
+        j.raw("cost", "{\"since\":\"${iso(month_start(now_ms()))}\",\"seconds\":$s,\"dollars\":${dollars(s)}}")
+    }
+    j.b("wipePendingUntilRestart", false)
+    j.s("subdomain", x.subdomain)
+    j.raw("lastSnapshotAttemptAt", when(saved))
+    j.raw("lastSnapshotStatus", if saved > 0 { "\"completed\"" } else { "null" })
+    j.raw("lastReboot", "null")
+    j.so("setupStatus", x.setup)
+    j.so("setupError", x.setup_error)
+    let e = environment_by(x.environment)
+    j.so("environment", if e is .Some(y) { y.name.clone() } else { "" })
+    j.no("environmentVersion", x.version)
+    j.raw("stop", show_stop(x.stop, false))
+    if include.contains("createdByApiKey") { j.raw("createdByApiKey", if x.by.len() > 0 { "{\"id\":${std.json.encode(x.by)},\"name\":null}" } else { "null" }) }
+    if include.contains("awakeSince") { j.raw("awakeSince", when(if up && x.wakes.len() > 0 { x.wakes[x.wakes.len() - 1].from } else { 0 })) }
+    if include.contains("dataExpiresAt") { j.raw("dataExpiresAt", "null") }
+    if include.contains("variables") {
+        let names_: Vec<str> = b.env.keys()
+        names_.sort()
+        j.raw("variables", quoted(names_))
+    }
+    if include.contains("ipv6") { j.raw("ipv6", "null") }
+    if include.contains("madePrivate") { j.b("madePrivate", !x.shared) }
+    j.end()
+}
+
+pub fn label_map(m: Map<str, str>) -> str {
+    let j = js()
+    let keys: Vec<str> = m.keys()
+    keys.sort()
+    for k in keys { j.s(k, m.lookup(k) ?? "") }
+    j.end()
+}
+
+/// Where SSH for boat's sandboxes comes in.
+pub fn ssh_host() -> str needs { Book } {
+    let d = Book.set().domain
+    "ssh.${d[..d.find(":") ?? d.len()]}"
+}
+
+/// The first moment of this month.
+pub fn month_start(ms: u64) -> u64 { from_day("${day_of(ms / 1000)[..8]}01") * 1000 }
+
+/// So many seconds a sandbox ran between two moments, times what its size counts for.
+pub fn billable(b: Box, from: u64, to: u64) -> u64 needs { std.sys.Clock } {
+    let x = boat_of(b)
+    let all: u64 = 0
+    for w in x.wakes { all += std.num.min(if w.to > 0 { w.to } else { now_ms() }, to).saturating_sub(std.num.max(w.from, from)) }
+    let m = if size_of_boat(x.type_) is .Some(s) { s.3 } else { 1000 }
+    all * m / 1_000_000
+}
+
+/// Seconds as dollars, with six digits after the point.
+pub fn dollars(seconds: u64) -> str {
+    let micro = seconds * 1_000_000 / PER_DOLLAR
+    let rest = "${micro % 1_000_000}"
+    while rest.len() < 6 { rest = "0$rest" }
+    "${micro / 1_000_000}.$rest"
+}
+
+/// The sandbox of this name, if it is one of theirs.
+pub fn mine(w: Who, id: str) -> Box needs { Book } fails { Fault } {
+    let .Some(b) = box(inner(id)) else { fail no(404, "not_found", "Sandbox not found.") }
+    if b.home != w.home || b.boat is .None || b.status == "deleting" { fail no(404, "not_found", "Sandbox not found.") }
+    if w.key.only.len() > 0 && !w.key.only.contains(outer(b.id)) { fail no(403, "api_key_sandbox_forbidden", "This API key can't use this sandbox.") }
+    b
+}
+
+pub fn ttl_of(v: Option<view std.json.Value>, usual: u64) -> u64 fails { Fault } {
+    let .Some(x) = v else { return usual }
+    if x.is_null() || x.as_str() == .Some("infinite") { return 0 }
+    let n = x.as_u64() ?? 0
+    if n == 0 || n > 2_592_000 { fail no(400, "invalid_ttl", "ttlSeconds must be null or an integer between 1 and 2592000.") }
+    n
+}
+
+pub fn labels_of(v: std.json.Value) -> Map<str, str> fails { Fault } {
+    let out: Map<str, str> = Map.new()
+    if v.is_null() { return out }
+    if !v.is_object() || v.len() > 20 { fail no(400, "invalid_labels", "labels must be an object with at most 20 labels.") }
+    for m in members(v) {
+        let first = if m.0.len() > 0 { small(m.0[..1]) } else { "" }
+        let t = m.1.as_str() ?? fail no(400, "invalid_labels", "The value of the label \"${clip(m.0, 63)}\" must be a string.")
+        if !is_word(first, "") || m.0.len() > 63 || !is_word(small(m.0), "._/-") || t.len() > 256 { fail no(400, "invalid_labels", "\"${clip(m.0, 63)}\" is not a valid label. Keys have at most 63 letters, digits, dots, slashes, hyphens or underscores, and values at most 256 bytes.") }
+        out.insert(m.0.clone(), t)
+    }
+    out
+}
+
+pub fn env_name(k: str) -> bool { k.len() > 0 && k.len() <= 128 && is_word(small(k), "_") && !(k.byte(0) >= '0' && k.byte(0) <= '9') }
+
+pub fn env_of(v: std.json.Value) -> Map<str, str> fails { Fault } {
+    let out: Map<str, str> = Map.new()
+    if v.is_null() { return out }
+    if !v.is_object() || v.len() > 100 { fail no(400, "invalid_env", "env must be an object with at most 100 variables.") }
+    for m in members(v) {
+        let t = m.1.as_str() ?? fail no(400, "invalid_env", "The value of ${clip(m.0, 128)} must be a string.")
+        if !env_name(m.0) || t.contains("\0") { fail no(400, "invalid_env", "\"${clip(m.0, 128)}\" is not a valid name for a variable.") }
+        out.insert(m.0.clone(), t)
+    }
+    out
+}
+
+/// Reads a policy and lays it over the one that is there. What isn't named stays.
+pub fn policy_of(v: std.json.Value, now: Network, later_: bool) -> Network needs { Book } fails { Fault } {
+    if !v.is_object() { fail no(400, "invalid_network_policy", "network must be an object.") }
+    let n = now.clone()
+    n.web = true
+    let q = Wish { v: v.clone() }
+    let bad_ = "invalid_network_policy"
+    let mode = q.text("mode", "mode must be open, deny or allow.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+    let list_ = q.texts("allow", "allow must be a list of domains and addresses.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+    if mode is .Some(m) {
+        n.allow = []
+        match m {
+            "open" | "environment" => n.mode = "open"
+            "deny" => n.mode = "shut"
+            "allow" => n.mode = "list"
+            _ => fail no(400, bad_, "mode must be open, deny or allow.")
+        }
+    }
+    if list_ is .Some(es) {
+        if es.len() > 0 && n.mode != "list" { fail no(400, bad_, "A list goes with mode allow.") }
+        if es.len() > 100 { fail no(400, bad_, "A list has at most 100 entries.") }
+        n.allow = []
+        for e in es {
+            // Addresses of the newer kind are kept as they are. Sandboxes here only have the older kind, so nothing ever goes there.
+            let x = if e.contains(":") && !e.contains("/") || e.contains("::") { small(e) } else { entry_of(e) catch { Fault { .. } => fail no(400, bad_, "\"${clip(e, 80)}\" is not a domain, an address or a range of addresses.") } }
+            let ours = Book.set().domain
+            if is_listed([x.clone()], "api.$ours", false) { fail no(400, bad_, "\"$x\" covers the API itself. Sandboxes reach that anyway.") }
+            if !n.allow.contains(x) { n.allow.push(x) }
+        }
+    }
+    if n.mode == "list" && n.allow.len() == 0 { fail no(400, bad_, "Mode allow needs at least one entry. To block everything, use deny.") }
+    let inbound = q.text("inbound", "inbound must be open or boat-only.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+    if inbound is .Some(i) {
+        if i != "open" && i != "boat-only" { fail no(400, bad_, "inbound must be open or boat-only.") }
+        n.inbound = if i == "open" { "open" } else { "listed" }
+        if i == "open" { n.inbound_allow = [] }
+    }
+    for w in [("inboundAllow", false), ("inboundAllowAdd", true), ("httpsAllow", false), ("httpsAllowAdd", true)] {
+        let t = q.texts(w.0, "${w.0} must be a list of addresses.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+        let .Some(es) = t else { continue }
+        if w.1 && !later_ { fail no(400, bad_, "${w.0} is only for a sandbox that is there already.") }
+        let inb = w.0.starts_with("inbound")
+        if inb && es.len() > 0 && n.inbound == "open" { fail no(400, bad_, "${w.0} goes with inbound boat-only.") }
+        let all: Vec<str> = if w.1 { if inb { n.inbound_allow.clone() } else { n.https_allow.clone() } } else { [] }
+        for e in es {
+            let x = if e.contains(":") { small(e) } else { addresses_of(e) ?? fail no(400, bad_, "\"${clip(e, 80)}\" is not an address or a range of addresses.") }
+            if !e.contains(":") && (!is_public(x[..x.find("/") ?? x.len()]) || x.ends_with("/0")) { fail no(400, bad_, "\"${clip(e, 80)}\" is not a public address.") }
+            let short = if x.ends_with("/32") { x[..x.len() - 3].clone() } else { x }
+            if !all.contains(short) { all.push(short) }
+        }
+        if all.len() > 50 { fail no(400, bad_, "${w.0} has at most 50 entries.") }
+        if inb { n.inbound_allow = all } else { n.https_allow = all }
+    }
+    n
+}
+
+/// A port that somebody wants to host. Gives what it is now, and a new one only if there is none.
+pub fn host_port(mut b: Box, q: Wish) -> Port needs { std.sys.Random, std.sys.Clock } fails { Fault } {
+    let bad_ = "invalid_port"
+    let n = q.whole("port", 1, 65_535, "port must be an integer between 1 and 65535.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+    let port = n ?? fail no(400, bad_, "port must be an integer between 1 and 65535.")
+    let public = q.flag("public", "public must be a boolean.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+    let local = q.flag("localhost", "localhost must be a boolean.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+    let title = q.text("title", "title must be a string.") catch { Fault { why, .. } => fail no(400, bad_, why) }
+    let host = "${boat_of(b).subdomain}-$port"
+    for i in 0..b.ports.len() {
+        if b.ports[i].port != port { continue }
+        if public ?? false { b.ports[i].token = "" } else if b.ports[i].token.len() == 0 { b.ports[i].token = hex_of(16) }
+        b.ports[i].local = local ?? false
+        if title is .Some(t) { b.ports[i].title = clip(t, 200) }
+        return b.ports[i].clone()
+    }
+    if b.ports.len() >= 50 { fail no(400, "too_many_ports", "A sandbox can host at most 50 ports.") }
+    let p = Port { port, host, token: if public ?? false { "" } else { hex_of(16) }, title: clip(title ?? "", 200), local: local ?? false, created: now_s() }
+    b.ports.push(p.clone())
+    p
+}
+
+/// A port of this server that leads to the SSH of a sandbox, from those that nobody has.
+pub fn ssh_port() -> u64 needs { Book } {
+    let used: Set<u64> = Set.new()
+    for b in boxes() { if b.boat is .Some(x) { let _ = used.insert(x.ssh) } }
+    let first = Book.set().ssh
+    for n in first..first + 1000 { if !used.contains(n) { return n } }
+    0
+}
+
+/// Reads a request for a new sandbox. Also gives what its first files are, as JSON.
+priv fn new_boat(q: Wish, w: Who) -> (Box, str, str) needs { World } fails { Fault } {
+    let ask_ = "invalid_request"
+    let from = q.text("from", "from must be the name of a saved snapshot.") catch { Fault { why, .. } => fail no(400, ask_, why) }
+    let kind = q.text("type", "type must be small, default, large or xlarge.") catch { Fault { why, .. } => fail no(400, ask_, why) }
+    let now = now_ms()
+    let x = Boat { subdomain: three_words(), created_ms: now, updated_ms: now, by: w.key.id.clone(), ssh: ssh_port() }
+    let (image, source) = if from is .Some(name) {
+        let s = saved_by(w.home, name)?
+        x.from = name.clone()
+        x.type_ = s.type_.clone()
+        (s.image.clone(), image_at(s.image.disk))
+    } else {
+        let t = find<Template>(TEMPLATES, "${w.home}/$BOAT_IMAGE") ?? (find<Template>(TEMPLATES, "system/$BOAT_IMAGE") ?? fail no(503, "service_unavailable", "This server has no image for boat's sandboxes yet. Its owner makes it with: bloodhut-server template add $BOAT_IMAGE IMAGE"))
+        ((t.newest() ?? fail no(503, "service_unavailable", "This server has no image for boat's sandboxes yet.")).image.clone(), "")
+    }
+    if kind is .Some(k) { x.type_ = k }
+    let size = size_of_boat(x.type_) ?? fail no(400, ask_, "type must be small, default, large or xlarge.")
+    x.ttl = ttl_of(q.v.get_view("ttlSeconds"), 3600)?
+    if q.get("labels") is .Some(v) { x.labels = labels_of(v)? }
+    x.no_env = q.flag("noEnv", "noEnv must be a boolean.") catch { Fault { why, .. } => fail no(400, ask_, why) } ?? false
+    x.snapshots = q.flag("snapshots", "snapshots must be a boolean.") catch { Fault { why, .. } => fail no(400, ask_, why) } ?? true
+    x.monitoring = q.flag("monitoring", "monitoring must be a boolean.") catch { Fault { why, .. } => fail no(400, ask_, why) } ?? true
+    let script = q.text("setupScript", "setupScript must be a string.") catch { Fault { why, .. } => fail no(400, ask_, why) }
+    if script is .Some(s) && s.trim().len() > 0 {
+        if s.len() > 65_536 { fail no(400, ask_, "setupScript has at most 64 KB.") }
+        x.script = s.clone()
+        x.setup = "pending"
+    }
+    let wanted = q.text("environment", "environment must be a string.") catch { Fault { why, .. } => fail no(400, ask_, why) }
+    let env = environment_for(w.home, wanted)?
+    let net = Network { web: true }
+    if env is .Some(e) {
+        x.environment = e.id.clone()
+        if e.newest() is .Some(v) {
+            x.version = v.n
+            if v.network is .Some(p) {
+                net = p.clone()
+                x.policy_ms = now
+            }
+        }
+    }
+    if q.get("network") is .Some(v) {
+        net = policy_of(v, net, false)?
+        x.own_policy = true
+        x.policy_ms = now
+    }
+    let name = q.text("name", "name must be a string.") catch { Fault { why, .. } => fail no(400, "invalid_name", why) }
+    if name is .Some(n) && (n.trim().len() == 0 || n.len() > 480) { fail no(400, "invalid_name", "name has 1 to 120 characters.") }
+    let b = Box {
+        id: "bx-${boat_word(8)}", home: w.home.clone(), status: "provisioning", template: if from is .Some(f) { f.clone() } else { BOAT_IMAGE }, image, kind: "vm", place: Book.set().place, mount: "", cpu: std.num.min(size.0, strength().cpus), memory: size.1, disk: size.2
+        created: now / 1000, name: name ?? (from ?? x.subdomain.clone()), network: net, boat: .Some(x.clone())
+    }
+    if q.get("env") is .Some(v) { b.env = env_of(v)? }
+    if q.get("hostedPorts") is .Some(v) {
+        if !v.is_array() || v.len() > 50 { fail no(400, "invalid_hosted_ports", "hostedPorts must be a list of at most 50 ports.") }
+        let seen: Set<u64> = Set.new()
+        for p in items(v) {
+            let made = host_port(mut b, Wish { v: p.clone() }) catch { Fault { why, .. } => fail no(400, "invalid_hosted_ports", why) }
+            if !seen.insert(made.port) { fail no(400, "invalid_hosted_ports", "Port ${made.port} is in hostedPorts twice.") }
+        }
+    }
+    let files = ""
+    if q.get("files") is .Some(v) {
+        if !v.is_array() || v.len() > 32 { fail no(400, "invalid_files", "files must be a list of at most 32 files.") }
+        for f in items(v) {
+            let p = if f.get_view("path") is .Some(s) { s.as_str() ?? "" } else { "" }
+            if p.len() == 0 || !(if f.get_view("content") is .Some(c) { c.as_str() is .Some(_) } else { false }) { fail no(400, "invalid_files", "Every file has a path and a content.") }
+            let _ = boat_path(p)?
+        }
+        files = std.json.Value.encode(v)
+    }
+    (b, source, files)
+}
+
+/// A path as boat takes it: in the home of `user`, or in /tmp.
+pub fn boat_path(p: str) -> str fails { Fault } {
+    let at = std.path.normalize(if p.starts_with("/") { p.clone() } else if p == "~" || p == "" { BOAT_HOME } else if p.starts_with("~/") { "$BOAT_HOME/${p[2..]}" } else { "$BOAT_HOME/$p" })
+    if at == BOAT_HOME || at == "/tmp" || at.starts_with("$BOAT_HOME/") || at.starts_with("/tmp/") { return at }
+    fail no(400, "invalid_path", "The path must be in $BOAT_HOME or /tmp.")
+}
+
+priv fn create_boat(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let body = l.body(a, 100 << 20)?
+    let q = boat_wish(body)?
+    let once = a.head("idempotency-key")
+    let key = "boat/${w.home}/$once"
+    let mark = digest(std.text.from_utf8_lossy(body))
+    if once.len() > 255 { fail no(400, "invalid_idempotency_key", "Idempotency-Key has at most 255 characters.") }
+    if once.len() > 0 && find<Once>("once", key) is .Some(o) && o.at + 86_400 > now_s() && box(o.id) is .Some(b) && b.status != "failed" {
+        if o.mark != mark { fail no(409, "idempotency_key_reused", "This Idempotency-Key was used with another request.") }
+        return reply(202, created_boat(b, [b.clone()], false))
+    }
+    let count = q.whole("count", 1, 1000, "count must be an integer between 1 and 1000.") catch { Fault { why, .. } => fail no(400, "invalid_count", why) } ?? 1
+    if count > 1 {
+        if !q.has("from") { fail no(400, "count_needs_from", "count needs from: the name of a saved snapshot.") }
+        if q.has("hostedPorts") { fail no(400, "count_with_hosted_ports", "hostedPorts can't be used together with count.") }
+        if coded(try q.flag("failFast", "failFast must be a boolean."), "invalid_request")? ?? false { fail no(400, "count_with_fail_fast", "failFast can't be used together with count.") }
+    }
+    let all: Vec<Box> = []
+    for _ in 0..count {
+        let (b, from, files) = new_boat(q, w)?
+        if files.len() > 0 {
+            std.sys.Fs.make_dir_all("${Book.home()}/first") ?? ()
+            std.sys.Fs.write("${Book.home()}/first/${b.id}", std.bytes.of_str(files)) ?? fail no(500, "create_failed", "There is no room for the files.")
+        }
+        announce(b.clone())?
+        if once.len() > 0 { keep("once", key, Once { id: b.id.clone(), mark: mark.clone(), at: now_s() }) }
+        Work.add("raise ${b.id} ${if from.len() > 0 { from } else { "-" }} keep")
+        all.push(b)
+    }
+    reply(202, created_boat(all[0], all, q.has("hostedPorts")))
+}
+
+priv fn created_boat(b: Box, all: Vec<Box>, hosted: bool) -> str needs { Book, std.sys.Clock } {
+    let j = fine("sandbox.created")
+    j.s("status", if b.status == "running" { "ready" } else { "provisioning" })
+    j.no("ttlSeconds", boat_of(b).ttl)
+    j.raw("sandbox", show_boat(b, ""))
+    if all.len() > 1 { j.raw("sandboxes", list([show_boat(x, "") for x in all])) }
+    if hosted { j.raw("hostedPorts", list([show_hosted(p, false) for p in b.ports])) }
+    j.end()
+}
+
+/// The body of a request. Errors are in boat's words.
+pub fn boat_wish(body: [u8]) -> Wish fails { Fault } { wish(body) catch { Fault { why, .. } => fail no(400, "invalid_json", why) } }
+
+/// Everything that has to be on the disk of a sandbox before somebody uses it. It runs already, but nobody knows that yet.
+pub fn dress(id: str) needs { World } {
+    let .Some(b) = box(id) else { return }
+    let .Some(x) = b.boat else { return }
+    let talk = talk_of(Book.home(), b.jail)
+    if !x.no_env && environment_by(x.environment) is .Some(e) && e.passes_secrets() && e.version(x.version) is .Some(v) { for f in v.files { let _ = try put_file(talk, f.path, std.bytes.of_str(f.contents)) } }
+    let at = "${Book.home()}/first/$id"
+    let text = std.sys.Fs.read_text(at) ?? return
+    std.sys.Fs.remove(at) ?? ()
+    let v = std.json.Value.parse(text) ?? return
+    for f in items(v) {
+        let path = if f.get_view("path") is .Some(s) { s.as_str() ?? "" } else { "" }
+        let content = if f.get_view("content") is .Some(s) { s.as_str() ?? "" } else { "" }
+        let coded = if f.get_view("encoding") is .Some(s) { s.as_str() == .Some("base64") } else { false }
+        let data = if coded { std.enc.base64_decode_vec(std.bytes.of_str(content), .Standard) ?? [] } else { std.bytes.of_str(content) }
+        if (try put_file(talk, path, data)) is .Err(e) { note("$id: $path couldn't be written at its start: ${e.why}") }
+    }
+}
+
+/// Writes a file as the user of the sandbox.
+pub fn put_file(talk: str, path: str, data: [u8]) needs { World } fails { Silent } {
+    let at = boat_path(path) catch { Fault { why, .. } => fail silent(why) }
+    let c = ask(talk, 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "write", path: at, user: "user" })))?
+    defer c.close()
+    if data.len() > 0 { let _ = c.say('i', data) }
+    let _ = c.say('j', [])
+    let f = c.next(60_000) ?? fail silent("The machine hung up.")
+    if f.kind == 'n' { fail silent(std.text.from_utf8_lossy(f.body)) }
+}
+
+/// Gives a new sandbox its machine, and begins its script. This happens after its maker got their answer.
+pub fn raise_boat(id: str, from: str, once: bool) needs { World } fails { Fault } {
+    defer { if once { std.sys.Fs.remove_tree(from) ?? () } }
+    let _ = complete(id, if from == "-" { "" } else { from })?
+    begin_setup(id)
+}
+
+/// Starts the script of a sandbox in the background. How it ends is looked up later.
+pub fn begin_setup(id: str) needs { World } {
+    let .Some(b) = box(id) else { return }
+    let x = boat_of(b)
+    if x.setup != "pending" { return }
+    let r: Result<u64, Fault> = try { begin_apart(b, x.script, BOAT_HOME, "user", [], [])? }
+    let _ = amend(id, { mut y => if y.boat is .Some(z) {
+        let n = z.clone()
+        match r {
+            .Ok(pid) => {
+                n.setup = "running"
+                n.setup_pid = pid
+            }
+            .Err(f) => {
+                n.setup = "failed"
+                n.setup_error = f.why.clone()
+            }
+        }
+        y.boat = .Some(n)
+    } })
+}
+
+/// Has the script of a sandbox ended by now?
+pub fn look_at_setup(id: str) needs { World } {
+    let .Some(b) = box(id) else { return }
+    let x = boat_of(b)
+    if x.setup != "running" || b.status != "running" { return }
+    let .Ok(s) = try look_apart(b, x.setup_pid) else { return }
+    if s.running { return }
+    let why = if s.code == 0 { "" } else { "exit code ${s.code}: ${clip(tail_of(b, x.setup_pid, true, 2000), 2000)}" }
+    let _ = amend(id, { mut y => if y.boat is .Some(z) { y.boat = .Some(Boat { setup: if s.code == 0 { "done" } else { "failed" }, setup_error: why.clone(), ..z.clone() }) } })
+}
+
+/// Stops a sandbox: first its own last command, then everything, and then it is saved as it is.
+pub fn archive(id: str) needs { World } fails { Fault } {
+    defer Now.free(id)
+    let .Some(b) = box(id) else { return }
+    let x = boat_of(b)
+    let forced = if x.stop is .Some(s) { s.forced } else { false }
+    if b.pid > 0 && !forced { let _ = try run_in(b, hut.wire.Exec { argv: ["sh", "-c", "[ -x ~/.boat/pre-stop ] && exec timeout 60 ~/.boat/pre-stop"], user: "user", cwd: BOAT_HOME }, [], 65_000, { _k, _d => true }) }
+    meter(b, now_s())
+    settle_down(id)
+    forget(id)
+    if !x.snapshots { for f in ["system", "data"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () } }
+    let now = now_ms()
+    let _ = turn(id, "stopped", { mut y => if y.boat is .Some(z) {
+        let n = Boat { stopped_ms: now, until: 0, erased: !z.snapshots, ..z.clone() }
+        if z.stop is .Some(s) && s.ended == 0 { n.stop = .Some(Stop { status: "completed", tried: now, ended: now, ..s.clone() }) }
+        y.boat = .Some(n)
+    } })
+}
+
+/// Its time is over.
+pub fn time_is_up(id: str) needs { World } fails { Fault } {
+    let .Some(b) = box(id) else { return }
+    let x = boat_of(b)
+    if b.status != "running" || x.until == 0 || x.until > now_ms() || !Now.hold(id, "stop") { return }
+    let _ = turn(id, "stopping", { mut _y => {} })
+    archive(id)?
+}
+
+priv fn acted(kind: str, b: Box, more: str) -> str needs { Book, std.sys.Clock } {
+    let j = fine(kind)
+    j.s("id", outer(b.id))
+    j.s("status", state_of(b.status))
+    j.raw("sandbox", show_boat(b, ""))
+    if more.len() > 0 {
+        let x = boat_of(b)
+        j.b("forced", if x.stop is .Some(s) { s.forced } else { false })
+        j.raw("operation", show_stop(x.stop, true))
+        if x.stop is .Some(s) { j.s("statusUrl", "/api/v1/sandboxes/${outer(b.id)}/stops/${s.id}") } else { j.raw("statusUrl", "null") }
+    }
+    j.end()
+}
+
+priv fn stop_boat(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
+    if b.status == "stopped" { return reply(200, acted("sandbox.stopped", b, "stop")) }
+    if b.status == "stopping" { return reply(202, acted("sandbox.stopping", b, "stop")) }
+    if b.status != "running" && b.status != "failed" { fail no(409, "sandbox_starting", "The sandbox is still starting.") }
+    let force = q.flag("force", "force must be a boolean.")? ?? false
+    hold(b.id, "stop")?
+    let s = Stop { id: "stop_${hex_of(8)}", status: "pending", asked: now_ms(), forced: force }
+    let now = turn(b.id, "stopping", { mut y => if y.boat is .Some(z) { y.boat = .Some(Boat { stop: .Some(s.clone()), ..z.clone() }) } }) ?? b.clone()
+    keep("stops", "${b.id}/${s.id}", s)
+    Work.add("archive ${b.id}")
+    reply(202, acted("sandbox.stopping", now, "stop"))
+}
+
+priv fn resume_boat(b: Box, q: Wish, w: Who) -> Reply needs { World } fails { Fault } {
+    let changes = q.has("type") || q.has("environment") || q.has("noEnv") || q.has("env")
+    if b.status == "running" || b.status == "provisioning" || b.status == "starting" {
+        if changes { fail no(409, "sandbox_running_stop_first", "Stop the sandbox first, and then resume it with the change.") }
+        return reply(202, acted("sandbox.resuming", b, ""))
+    }
+    if b.status == "stopping" { fail Fault { detail: "{\"retryable\":true,\"retryAfter\":2}", ..no(409, "sandbox_stopping", "The sandbox is still stopping.") } }
+    let x = boat_of(b)
+    if x.erased { fail no(409, "snapshots_disabled", "This sandbox was made without snapshots, so its disk went when it stopped.") }
+    let y = x.clone()
+    y.ttl = ttl_of(q.v.get_view("ttlSeconds"), x.ttl)?
+    let size = (b.cpu, b.memory, b.disk)
+    if q.text("type", "type must be a string.")? is .Some(t) {
+        let s = size_of_boat(t) ?? fail no(400, "invalid_request", "type must be small, default, large or xlarge.")
+        y.type_ = t
+        size = (std.num.min(s.0, strength().cpus), s.1, std.num.max(s.2, b.disk))
+    }
+    let env: Option<Map<str, str>> = if q.get("env") is .Some(v) { .Some(env_of(v)?) } else { .None }
+    if q.flag("noEnv", "noEnv must be a boolean.")? ?? false { y.no_env = true }
+    if q.text("environment", "environment must be a string.")? is .Some(n) { if environment_for(w.home, .Some(n))? is .Some(e) {
+        y.environment = e.id.clone()
+        y.version = if e.newest() is .Some(v) { v.n } else { 0 }
+    } }
+    hold(b.id, "resume")?
+    let _ = amend(b.id, { mut z =>
+        z.boat = .Some(y.clone())
+        z.cpu = size.0
+        z.memory = size.1
+        z.disk = size.2
+        if env is .Some(e) { z.env = e.clone() }
+    })
+    claim(b.id, "starting", size.1, 0) catch { Fault { status, code, why, detail } => {
+        Now.free(b.id)
+        fail Fault { status, code, why, detail }
+    } }
+    if y.stop is .Some(s) && s.ended == 0 { let _ = amend(b.id, { mut z => z.boat = .Some(Boat { stop: .Some(Stop { status: "superseded", ended: now_ms(), ..s.clone() }), ..y.clone() }) }) }
+    Work.add("lift ${b.id}")
+    reply(202, acted("sandbox.resuming", box(b.id) ?? b, ""))
+}
+
+priv fn fork_boat(b: Box, q: Wish, w: Who, a: Ask) -> Reply needs { World } fails { Fault } {
+    let once = a.head("idempotency-key")
+    let key = "boat/${w.home}/$once"
+    if once.len() > 0 && find<Once>("once", key) is .Some(o) && o.at + 86_400 > now_s() && box(o.id) is .Some(o_) { return reply(202, acted("sandbox.forking", o_, "")) }
+    let x = boat_of(b)
+    if x.erased { fail no(409, "snapshots_disabled", "This sandbox was made without snapshots, so its disk went when it stopped.") }
+    if b.status != "running" && b.status != "stopped" { fail no(409, "sandbox_starting", "The sandbox can be forked when it runs or is stopped.") }
+    let now = now_ms()
+    let y = Boat { subdomain: three_words(), created_ms: now, updated_ms: now, by: w.key.id.clone(), ssh: ssh_port(), type_: x.type_.clone(), environment: x.environment.clone(), version: x.version, no_env: x.no_env || (q.flag("noEnv", "noEnv must be a boolean.")? ?? false), monitoring: q.flag("monitoring", "monitoring must be a boolean.")? ?? x.monitoring, own_policy: x.own_policy, policy_ms: x.policy_ms, keys: x.keys.clone() }
+    y.ttl = ttl_of(q.v.get_view("ttlSeconds"), 3600)?
+    if q.get("labels") is .Some(v) { y.labels = labels_of(v)? }
+    let c = Box { id: "bx-${boat_word(8)}", name: b.name.clone(), env: if y.no_env && !x.no_env { Map.new() } else { b.env.clone() }, ports: [], created: now / 1000, jail: "", pid: 0, slot: 0, runs: 0, restarts: 0, slept: 0, reason: .None, dozes: false, fresh: false, ..b.clone() }
+    if q.text("type", "type must be a string.")? is .Some(t) {
+        let s = size_of_boat(t) ?? fail no(400, "invalid_request", "type must be small, default, large or xlarge.")
+        y.type_ = t
+        c.cpu = std.num.min(s.0, strength().cpus)
+        c.memory = s.1
+        c.disk = std.num.max(s.2, b.disk)
+    }
+    if q.get("env") is .Some(v) { c.env = env_of(v)? }
+    if q.text("environment", "environment must be a string.")? is .Some(n) { if environment_for(w.home, .Some(n))? is .Some(e) {
+        y.environment = e.id.clone()
+        y.version = if e.newest() is .Some(v) { v.n } else { 0 }
+    } }
+    if q.get("network") is .Some(v) {
+        c.network = policy_of(v, b.network, false)?
+        y.own_policy = true
+        y.policy_ms = now
+    }
+    c.boat = .Some(y)
+    hold(b.id, "fork")?
+    let to = "${Book.home()}/disks/.copy-${c.id}"
+    let r = try copy_disks(b, to)
+    Now.free(b.id)
+    if r is .Err(e) { fail no(409, "fork_failed", "The disk couldn't be copied: ${e.why}") }
+    announce(c.clone()) catch { Fault { status, code, why, detail } => {
+        std.sys.Fs.remove_tree(to) ?? ()
+        fail Fault { status, code, why, detail }
+    } }
+    if once.len() > 0 { keep("once", key, Once { id: c.id.clone(), mark: "", at: now_s() }) }
+    Work.add("raise ${c.id} $to once")
+    reply(202, acted("sandbox.forking", c, ""))
+}
+
+priv fn change_boat(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
+    let x = boat_of(b)
+    let name = q.text("name", "name must be a string.")?
+    if name is .Some(n) && n.trim().len() == 0 { fail no(400, "invalid_name", "name can't be empty.") }
+    if q.keys().len() == 0 { fail no(400, "no_changes", "Send at least one of name, labels, ttlSeconds and subdomain.") }
+    if q.v.get_view("labels") is .Some(v) { x.labels = labels_of(v.to_owned())? }
+    if q.says("ttlSeconds") {
+        let ttl = ttl_of(q.v.get_view("ttlSeconds"), 0)?
+        let until = if ttl == 0 { 0 } else { now_ms() + ttl * 1000 }
+        let later_only = q.flag("extendOnly", "extendOnly must be a boolean.")? ?? false
+        if !later_only || x.until > 0 && (until == 0 || until > x.until) {
+            x.ttl = ttl
+            x.until = until
+        }
+    }
+    let ports = b.ports.clone()
+    if q.text("subdomain", "subdomain must be a string.")? is .Some(s) && s != x.subdomain {
+        let parts = s.split("-")
+        if s.len() < 3 || s.len() > 40 || !is_word(s, "-") || s.starts_with("-") || s.ends_with("-") || s.contains("--") || s.ends_with("-desktop") || parts.len() > 1 && is_number(parts[parts.len() - 1]) { fail no(400, "invalid_subdomain", "A subdomain has 3 to 40 small letters, digits and single hyphens, and doesn't end in -desktop or a number.") }
+        if slug_taken(s, b.id) || box(s) is .Some(_) || s == "api" || s == "sandbox" || s == "boat" || s == "ssh" || s == "www" { fail no(409, "subdomain_taken", "Another sandbox uses this name.") }
+        x.subdomain = s.clone()
+        for i in 0..ports.len() { ports[i].host = "$s-${ports[i].port}" }
+    }
+    x.updated_ms = now_ms()
+    let now = amend(b.id, { mut y =>
+        if name is .Some(n) { y.name = clip(n, 120) }
+        if y.boat is .Some(z) { y.boat = .Some(Boat { labels: x.labels.clone(), ttl: x.ttl, until: x.until, subdomain: x.subdomain.clone(), updated_ms: x.updated_ms, ..z.clone() }) }
+        y.ports = ports.clone()
+    }) ?? b.clone()
+    let j = fine("sandbox.updated")
+    j.raw("sandbox", show_boat(now, ""))
+    reply(200, j.end())
+}
+
+/// Something is gone for good.
+pub fn deleted_op(kind: str, target: str) -> str needs { Book, std.sys.Random, std.sys.Clock } {
+    let now = now_ms()
+    let j = js()
+    let id = "bdop_${hex_of(16)}"
+    j.s("id", id)
+    j.s("kind", kind)
+    j.s("targetId", target)
+    j.s("reason", "explicit")
+    j.s("status", "completed")
+    j.s("stage", "completed")
+    j.raw("expectedBy", "null")
+    j.n("attemptCount", 1)
+    j.s("requestedAt", iso(now))
+    j.s("completedAt", iso(now))
+    let text = j.end()
+    Book.put("deletions", id, text)
+    text
+}
+
+priv fn delete_boat(b: Box, a: Ask) -> Reply needs { World } fails { Fault } {
+    if a.head("x-ascii-confirm-delete") != outer(b.id) { fail no(409, "delete_not_confirmed", "Send the id of the sandbox in the header X-Ascii-Confirm-Delete to delete it for good.") }
+    delete(b.id)?
+    let j = fine("sandbox.deleting")
+    j.raw("operation", deleted_op("sandbox", outer(b.id)))
+    reply(202, j.end())
+}
+
+/// The sandboxes that somebody asks for, and only so many at once.
+priv fn list_boats(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let known: Vec<str> = ["org", "teamId", "limit", "cursor", "sort", "orderBy", "state", "createdById", "createdByApiKeyId", "ci", "type", "environment", "environmentId", "network", "snapshots", "q", "name", "namePrefix", "stoppedBefore", "dataExpired", "from", "day", "tz", "label", "include"]
+    for n in a.names() { if !known.contains(n) { fail no(400, "invalid_query", "Unknown query parameter \"${clip(n, 60)}\".") } }
+    let limit = page_limit(a, 100, 200)?
+    let skip = page_start(a)
+    let want_labels: Vec<(str, str)> = []
+    for p in a.query.split("&") {
+        let cut = p.find("=") ?? continue
+        if decoded(p[..cut], true) != "label" { continue }
+        let v = decoded(p[cut + 1..], true)
+        let at = v.find("=") ?? fail no(400, "invalid_query", "label is written as key=value.")
+        let k = v[..at].clone()
+        let t = v[at + 1..].clone()
+        want_labels.push((k, t))
+    }
+    let keep_: Vec<Box> = []
+    let counts: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    for b in boxes() {
+        if b.home != w.home || b.status == "deleting" { continue }
+        let .Some(x) = b.boat else { continue }
+        if w.key.only.len() > 0 && !w.key.only.contains(outer(b.id)) { continue }
+        let ok = true
+        for p in want_labels { if (x.labels.lookup(p.0) ?? "\u{1}") != p.1 { ok = false } }
+        let mode = if b.network.mode == "shut" { "deny" } else if b.network.mode == "list" { "allow" } else { "open" }
+        let env = if environment_by(x.environment) is .Some(e) { e.name.clone() } else { "" }
+        for f in [("type", x.type_.clone()), ("environment", env), ("environmentId", x.environment.clone()), ("network", mode), ("createdByApiKeyId", if x.by.len() > 0 { x.by.clone() } else { "none" }), ("createdById", b.home.clone())] { if a.q(f.0) is .Some(v) && !v.split(",").contains(f.1) { ok = false } }
+        if a.q("name") is .Some(v) && b.name != v { ok = false }
+        if a.q("namePrefix") is .Some(v) && !b.name.starts_with(v) { ok = false }
+        if a.q("from") is .Some(v) && x.from != v { ok = false }
+        if a.q("ci") == .Some("true") { ok = false }
+        if a.q("dataExpired") is .Some(v) && (v == "true") != x.erased { ok = false }
+        if a.q("q") is .Some(v) { if !small("${b.name} ${outer(b.id)} ${x.subdomain}").contains(small(v)) { ok = false } }
+        if a.q("stoppedBefore") is .Some(v) && !(x.stopped_ms > 0 && b.status == "stopped" && iso(x.stopped_ms) < v) { ok = false }
+        if !ok { continue }
+        let state = state_of(b.status)
+        counts.insert(state.clone(), (counts.get_cloned(state) ?? 0) + 1)
+        if a.q("state") is .Some(v) {
+            let any = false
+            let only_not = true
+            let out_ = false
+            for s in v.split(",") { if s.starts_with("!") { if s[1..] == state { out_ = true } } else {
+                only_not = false
+                if s == state { any = true }
+            } }
+            if out_ || !any && !only_not { continue }
+        }
+        keep_.push(b.clone())
+    }
+    let by = a.q("orderBy") ?? "createdAt"
+    keep_.sort_by({ p, q => order_of(p, by).cmp(order_of(q, by)) })
+    if (a.q("sort") ?? "desc") != "asc" { keep_.reverse() }
+    let include = a.q("include") ?? ""
+    let from = std.num.min(skip, keep_.len())
+    let to = std.num.min(from + limit, keep_.len())
+    let j = fine("sandbox.list")
+    j.raw("sandboxes", list([show_boat(b, include) for b in keep_.slice(from, to)]))
+    j.raw("pageInfo", page_info(to, keep_.len(), limit))
+    if include.contains("counts") {
+        let c = js()
+        let total: u64 = 0
+        counts.for_each({ k, n =>
+            c.n(k, n)
+            total += n
+        })
+        j.raw("counts", "{\"total\":$total,\"states\":${c.end()}}")
+    }
+    reply(200, j.end())
+}
+
+/// A text that sorts as this field does, and then by the id.
+priv fn order_of(b: Box, by: str) -> str {
+    let x = boat_of(b)
+    let n = match by {
+        "name" => small(b.name)
+        "state" => state_of(b.status)
+        "type" => "${if size_of_boat(x.type_) is .Some(s) { s.3 + 10_000 } else { 0 }}"
+        "archiveAfter" => "${x.until + 10_000_000_000_000}"
+        "awakeSince" => "${if x.wakes.len() > 0 { x.wakes[x.wakes.len() - 1].from } else { 0 } + 10_000_000_000_000}"
+        _ => "${x.created_ms + 10_000_000_000_000}"
+    }
+    "$n ${b.id}"
+}
+
+pub fn page_limit(a: Ask, usual: u64, most: u64) -> u64 fails { Fault } {
+    let .Some(t) = a.q("limit") else { return usual }
+    let n = std.num.parse_u64(t) ?? 0
+    if n == 0 || n > most { fail no(400, "invalid_query", "limit must be between 1 and $most.") }
+    n
+}
+
+pub fn page_start(a: Ask) -> u64 { let c = a.q("cursor") ?? "" ; if c.starts_with("c") { std.num.parse_u64(c[1..]) ?? 0 } else { 0 } }
+
+pub fn page_info(to: u64, all: u64, limit: u64) -> str {
+    let j = js()
+    if to < all { j.s("nextCursor", "c$to") } else { j.raw("nextCursor", "null") }
+    j.b("hasMore", to < all)
+    j.n("limit", limit)
+    j.end()
+}
+
+/// Everything below /api/v1. Nothing if the answer was given piece by piece.
+pub fn boat(mut l: Line, a: Ask) -> Option<Reply> needs { World, Names } {
+    let id = "req_${hex_of(13)}"
+    let shown = a.head("authorization")
+    // A file that somebody got a link for. The link itself is the key.
+    if a.parts.len() == 4 && a.parts[2] == "file-links" { return file_link(mut l, a, id) }
+    let key = if shown.starts_with("Bearer ") { shown[7..].trim() } else { "" }
+    let .Some(w) = who(key, "") else { return .Some(oops(no(401, "unauthorized", "Unauthorized"), id)) }
+    if !let_through(w.key.from, visitor(a)) { return .Some(oops(no(403, "ip_not_allowed", "This API key can't be used from ${visitor(a)}."), id)) }
+    let r: Result<Option<Reply>, Fault> = try { boat_route(mut l, a, w)? }
+    match r {
+        .Ok(x) => x.clone()
+        .Err(f) => .Some(oops(f, id))
+    }
+}
+
+/// Only what somebody asked this key for when they made it.
+priv fn may_do(w: Who, action: str) fails { Fault } { if w.key.may.len() > 0 && !w.key.may.contains(action) { fail no(403, "api_key_action_forbidden", "This API key has no right to $action.") } }
+
+priv fn boat_route(mut l: Line, a: Ask, w: Who) -> Option<Reply> needs { World, Names } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    let what = if n > 2 { a.parts[2].clone() } else { "" }
+    let reads = m == "GET" || m == "HEAD"
+    if what != "sandboxes" {
+        may_do(w, if what == "api-keys" && !reads { "admin" } else if reads { "account.read" } else { "account.write" })?
+        return .Some(boat_rest(mut l, a, w)?)
+    }
+    if n == 3 {
+        if m == "GET" {
+            may_do(w, "sandbox.read")?
+            return .Some(list_boats(a, w)?)
+        }
+        if m == "POST" {
+            may_do(w, "sandbox.create")?
+            return .Some(create_boat(mut l, a, w)?)
+        }
+        fail no(405, "method_not_allowed", "This address doesn't know ${clip(m, 20)}.")
+    }
+    if n == 4 && (a.parts[3] == "activity" || a.parts[3] == "costs") {
+        may_do(w, "account.read")?
+        return .Some(boat_rest(mut l, a, w)?)
+    }
+    let b = mine(w, a.parts[3])?
+    if n == 4 {
+        match m {
+            "GET" => {
+                may_do(w, "sandbox.read")?
+                let j = fine("sandbox.info")
+                j.raw("sandbox", show_boat(b, a.q("include") ?? ""))
+                return .Some(reply(200, j.end()))
+            }
+            "PATCH" => {
+                may_do(w, "sandbox.write")?
+                return .Some(change_boat(b, boat_wish(l.body(a, 1 << 20)?)?)?)
+            }
+            "DELETE" => {
+                may_do(w, "sandbox.delete")?
+                return .Some(delete_boat(b, a)?)
+            }
+            _ => fail no(405, "method_not_allowed", "This address doesn't know ${clip(m, 20)}.")
+        }
+    }
+    let deed = a.parts[4].clone()
+    if n == 5 && m == "POST" {
+        match deed {
+            "stop" => {
+                may_do(w, "sandbox.stop")?
+                return .Some(stop_boat(b, boat_wish(l.body(a, 65_536)?)?)?)
+            }
+            "resume" => {
+                may_do(w, "sandbox.create")?
+                return .Some(resume_boat(b, boat_wish(l.body(a, 1 << 20)?)?, w)?)
+            }
+            "fork" => {
+                may_do(w, "sandbox.create")?
+                return .Some(fork_boat(b, boat_wish(l.body(a, 1 << 20)?)?, w, a)?)
+            }
+            "recover" => {
+                may_do(w, "sandbox.write")?
+                if b.status == "failed" { start(b.id)? } else if b.status == "running" { Work.add("again ${b.id}") }
+                let j = fine("sandbox.recovering")
+                j.s("status", "recovering")
+                j.s("message", "The sandbox begins again if it doesn't answer. Its disk is kept.")
+                return .Some(reply(200, j.end()))
+            }
+            "share" | "unshare" => {
+                may_do(w, "sandbox.write")?
+                let j = js()
+                j.raw("sandbox", show_boat(b, ""))
+                if deed == "share" { j.b("restartRequired", false) }
+                j.s("message", "Everybody with a key of this workspace can use this sandbox.")
+                return .Some(reply(200, j.end()))
+            }
+            _ => {}
+        }
+    }
+    if n == 6 && deed == "stops" && m == "GET" {
+        may_do(w, "sandbox.read")?
+        let x = boat_of(b)
+        let s = if x.stop is .Some(y) && y.id == a.parts[5] { y } else { find<Stop>("stops", "${b.id}/${a.parts[5]}") ?? fail no(404, "not_found", "There is no such stop.") }
+        let j = fine("stop.status")
+        j.s("id", outer(b.id))
+        j.raw("stop", show_stop(.Some(s), true))
+        return .Some(reply(200, j.end()))
+    }
+    boat_inside(mut l, a, w, b)?
+}
+
+test "small things of boat" {
+    assert inner("bx_2345abcd") == "bx-2345abcd" && outer("bx-2345abcd") == "bx_2345abcd"
+    assert boat_path("a/../b")? == "/home/user/b" && boat_path("/tmp/x")? == "/tmp/x" && (try boat_path("../../etc/passwd")) is .Err(_) && (try boat_path("/etc")) is .Err(_) && (try boat_path("/home/username")) is .Err(_)
+    assert dollars(100_000) == "1.000000" && dollars(1) == "0.000010"
+    assert ttl_of(.None, 3600)? == 3600 && labels_of(std.json.Value.parse("{\"a\":\"b\"}")?)?.len() == 1
+    assert (try labels_of(std.json.Value.parse("{\"-a\":\"b\"}")?)) is .Err(_)
+    assert month_start(1_798_842_831_007) == 1_798_761_600_000
+}

@@ -4,10 +4,16 @@
     KEY=sk_live_… DOMAIN=hut.test PORT=7474 python3 all.py [names of tests]
 
 Needs a template called `node` with Node.js in it (bloodhut-server template add node node:24-trixie-slim), and only Python itself."""
-import base64, concurrent.futures as cf, hashlib, http.client, json, os, socket, struct, sys, time, traceback
+import base64, concurrent.futures as cf, hashlib, http.client, json, os, socket, struct, sys, threading, time, traceback
 
 KEY = os.environ['KEY']; DOMAIN = os.environ.get('DOMAIN', 'hut.test'); PORT = int(os.environ.get('PORT', '7474'))
-MINE = []
+LOCAL = threading.local()
+
+
+def mine():
+    """The sandboxes of the test that runs in this thread."""
+    if not hasattr(LOCAL, "mine"): LOCAL.mine = []
+    return LOCAL.mine
 
 
 class Bad(Exception):
@@ -44,7 +50,7 @@ def ok(r, status=200):
 
 def make(**more):
     b = ok(ask('POST', '/v1/instances', {'template': 'node', 'resources': {'cpu': 1, 'memory': 1, 'disk': 4}, **more}), 201)
-    MINE.append(b['id'])
+    mine().append(b['id'])
     is_(b['status'], 'running')
     return b['id']
 
@@ -218,17 +224,17 @@ def test_ssh():
 
 def test_copies():
     i = make(type='vm'); out(i, 'echo mine > /root/file; echo sys > /etc/mark'); sh(i, 'echo $$ > /tmp/pid; exec sleep 1000', background=True); time.sleep(0.2)
-    f = ok(ask('POST', f'/v1/instances/{i}/fork', {'name': 'copy'}), 201)['id']; MINE.append(f)
+    f = ok(ask('POST', f'/v1/instances/{i}/fork', {'name': 'copy'}), 201)['id']; mine().append(f)
     is_(out(f, 'cat /root/file /etc/mark; echo changed > /root/file; hostname'), f'mine\nsys\n{f}\n')
     is_(out(i, 'cat /root/file'), 'mine\n')
-    g = ok(ask('POST', f'/v1/instances/{i}/fork', {'mode': 'full'}), 201)['id']; MINE.append(g)
+    g = ok(ask('POST', f'/v1/instances/{i}/fork', {'mode': 'full'}), 201)['id']; mine().append(g)
     is_(out(g, 'kill -0 $(cat /tmp/pid) && echo alive; hostname'), f'alive\n{g}\n')
     is_(out(i, 'kill -0 $(cat /tmp/pid) && echo alive'), 'alive\n')
     name = 'snap-' + i
     t = ok(ask('POST', f'/v1/instances/{i}/snapshot', {'name': name})); is_((t['name'], t['revision'], t['mode']), (name, 1, 'filesystem'))
     j = make(template=name); is_(out(j, 'cat /root/file /etc/mark'), 'mine\nsys\n')
     t = ok(ask('POST', f'/v1/instances/{i}/snapshot', {'name': name, 'mode': 'full'})); is_((t['revision'], t['mode']), (2, 'full'))
-    k = ok(ask('POST', '/v1/instances', {'template': name}), 201)['id']; MINE.append(k)
+    k = ok(ask('POST', '/v1/instances', {'template': name}), 201)['id']; mine().append(k)
     is_(out(k, 'kill -0 $(cat /tmp/pid) && echo alive'), 'alive\n')
     is_(len(ok(ask('GET', f'/v1/templates/{name}'))['revisions']), 2)
     ok(ask('DELETE', f'/v1/templates/{name}'))
@@ -362,18 +368,25 @@ def test_program():
     ok(ask('DELETE', f'/v1/templates/{name}'))
 
 
-if __name__ == '__main__':
-    tests = {k[5:]: v for k, v in list(globals().items()) if k.startswith('test_')}
-    want = sys.argv[1:] or list(tests); bad = 0; t0 = time.time()
+def go(tests, want, away, many):
+    """Runs tests at the same time. Each has sandboxes of its own, and they go as soon as it is over."""
+    want = want or list(tests); bad = 0; t0 = time.time()
 
     def run(name):
-        t = time.time()
-        try: tests[name](); return name, None, time.time() - t
+        t = time.time(); LOCAL.mine = []; why = None
+        try: tests[name]()
         except Exception as e:
             line = [f.lineno for f in traceback.extract_tb(e.__traceback__) if f.name.startswith('test_')][-1:]
-            return name, (f'line {line}: {e}' if isinstance(e, Bad) else traceback.format_exc()), time.time() - t
-    with cf.ThreadPoolExecutor(5) as pool:
+            why = f'line {line}: {e}' if isinstance(e, Bad) else traceback.format_exc()
+        took = time.time() - t
+        for i in mine(): away(i)
+        return name, why, took
+    with cf.ThreadPoolExecutor(many) as pool:
         for name, why, took in pool.map(run, want):
-            print(f'{"ok    " if why is None else "FAILED"} {name:10} {took:5.1f} s' + (f'\n       {why}' if why else ''), flush=True); bad += why is not None
-    with cf.ThreadPoolExecutor(8) as pool: list(pool.map(lambda i: ask('DELETE', f'/v1/instances/{i}'), MINE))
-    print(f'{len(want) - bad} of {len(want)} in {time.time() - t0:.1f} s'); sys.exit(bad > 0)
+            print(f'{"ok    " if why is None else "FAILED"} {name:12} {took:5.1f} s' + (f'\n       {why}' if why else ''), flush=True); bad += why is not None
+    print(f'{len(want) - bad} of {len(want)} in {time.time() - t0:.1f} s')
+    return bad
+
+
+if __name__ == '__main__':
+    sys.exit(go({k[5:]: v for k, v in list(globals().items()) if k.startswith('test_')}, sys.argv[1:], lambda i: ask('DELETE', f'/v1/instances/{i}'), 5) > 0)

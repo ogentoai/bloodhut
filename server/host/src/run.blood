@@ -33,10 +33,13 @@ pub struct Ended { pub code: i64, pub signal: i64, pub out: Said, pub err: Said,
 
 /// Runs a command in a sandbox that is awake, and waits for it this long. What it says also goes to `each`, which says false when
 /// nobody listens any more.
-pub fn run_in(b: Box, e: hut.wire.Exec, input: [u8], wait_ms: u64, each: (u8, [u8]) -> bool from { each }) -> Ended needs { World } fails { Fault } {
+pub fn run_in(b: Box, e: hut.wire.Exec, input: [u8], wait_ms: u64, each: (u8, [u8]) -> bool from { each }) -> Ended needs { World } fails { Fault } { run_long(b, e, input, wait_ms, HALF, each)? }
+
+/// The same, for who wants to hear more of it: twice `half` of each kind.
+pub fn run_long(b: Box, e: hut.wire.Exec, input: [u8], wait_ms: u64, half: u64, each: (u8, [u8]) -> bool from { each }) -> Ended needs { World } fails { Fault } {
     let c = ask(talk_of(Book.home(), b.jail), 'x', std.bytes.of_str(std.json.encode(e))) catch { Silent { why } => fail fault(502, "upstream_unreachable", why) }
     defer c.close()
-    let r = Ended { code: -1, signal: 0, out: said(HALF), err: said(HALF), pid: 0 }
+    let r = Ended { code: -1, signal: 0, out: said(half), err: said(half), pid: 0 }
     if e.input {
         if input.len() > 0 { let _ = c.say('i', input) }
         let _ = c.say('j', [])

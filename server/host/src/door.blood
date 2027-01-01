@@ -116,7 +116,7 @@ priv fn help_once(move l: Line) -> Option<Line> needs { World, Names, Pumps } {
         return .None
     }
     let label = label_of(a.host) ?? ""
-    if label.len() > 0 && label != "api" && label != "sandbox" && label != "www" { return visit(move l, a, label) }
+    if label.len() > 0 && label != "api" && label != "sandbox" && label != "boat" && label != "www" { return visit(move l, a, label) }
     let r = front(mut l, a)
     // What they still sent along is read, so that the next question begins where it begins.
     if l.unread && !a.chunked && a.size <= 1 << 20 { let _ = try l.body(a, 1 << 20) }
@@ -131,6 +131,7 @@ priv fn front(mut l: Line, a: Ask) -> Option<Reply> needs { World, Names } {
     let first = if a.parts.len() > 0 { a.parts[0].clone() } else { "" }
     match first {
         "v1" => .Some(agent37(mut l, a))
+        "api" => boat(mut l, a)
         "admin" => .Some(admin(mut l, a))
         "health" => .Some(reply(200, "{\"ok\":true}"))
         "" => .Some(reply(200, "{\"name\":\"bloodhut\",\"version\":\"$VERSION\"}"))

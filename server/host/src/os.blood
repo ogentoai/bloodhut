@@ -7,6 +7,7 @@ pub shareable extern service Os {
     fn share_blocks(to: i32, what: u64, ...from: u64) -> i32 = "ioctl"
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
     fn connect(fd: i32, address: [u8]) -> i32 = "connect"
+    fn peer(fd: i32, @ptr mut address: [u8], @ptr mut size: [u32]) -> i32 = "getpeername"
     fn ask_socket(fd: i32, level: i32, name: i32, @ptr mut value: [u8], @ptr mut size: [u32]) -> i32 = "getsockopt"
 }
 

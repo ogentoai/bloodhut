@@ -61,7 +61,7 @@ pub fn read_ssh_key(home: str, line: str, name: str) -> Option<SshKey> needs { s
 /// Every sandbox that is awake learns who may come in now.
 pub fn pass_on_keys(home: str) needs { World } {
     let keys = keys_for(home)
-    for b in boxes() { if b.home == home && b.pid > 0 && b.status == "running" { let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'u', hut.wire.Change { ssh: .Some(keys.clone()) }, 10_000) } }
+    for b in boxes() { if b.home == home && b.boat is .None && b.pid > 0 && b.status == "running" { let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'u', hut.wire.Change { ssh: .Some(keys.clone()) }, 10_000) } }
 }
 
 @derive(std.Json)
@@ -79,6 +79,7 @@ pub struct Hook {
     pub events: Vec<str> = []
     pub on: bool = true
     pub about: str = ""
+    pub updated: u64 = 0
 }
 
 pub fn webhooks(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
