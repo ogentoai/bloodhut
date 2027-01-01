@@ -1,0 +1,217 @@
+namespace hut.agent
+
+/// Where the agent has the sandbox's own system. The sandbox itself sees this as /.
+pub const ROOT: str = "/mnt"
+/// Our tools, from the first disk. The sandbox sees them in /.hut/bin.
+pub const TOOLS: str = "/tools"
+
+priv const BIND: u64 = 4096
+priv const REC: u64 = 16384
+priv const MOVE: u64 = 8192
+priv const PRIVATE: u64 = 1 << 18
+
+/// What every machine has before it is saved as a seed: the folders of Linux itself, our tools, and a network that is the same
+/// everywhere.
+pub fn wake_up() needs { Sys } {
+    let _ = Sys.umask(0)
+    for d in ["/dev", "/proc", "/sys", "/run", TOOLS, ROOT] { folder(d, 0o755) }
+    let _ = mount("dev", "/dev", "devtmpfs", 2, "mode=755")
+    let _ = mount("proc", "/proc", "proc", 2 | 4 | 8, "")
+    let _ = mount("sys", "/sys", "sysfs", 2 | 4 | 8, "")
+    for d in ["/dev/pts", "/dev/shm", "/dev/mqueue"] { folder(d, 0o755) }
+    let _ = mount("devpts", "/dev/pts", "devpts", 2 | 8, "gid=5,mode=620,ptmxmode=666")
+    let _ = mount("shm", "/dev/shm", "tmpfs", 2 | 4, "mode=1777")
+    let _ = mount("mqueue", "/dev/mqueue", "mqueue", 2 | 4 | 8, "")
+    let _ = mount("cgroup", "/sys/fs/cgroup", "cgroup2", 2 | 4 | 8, "nsdelegate,memory_recursiveprot")
+    let _ = mount("bpf", "/sys/fs/bpf", "bpf", 2 | 4 | 8, "mode=700")
+    let _ = mount("run", "/run", "tmpfs", 2 | 4, "mode=755")
+    provide { std.mem.Arena } {
+        for l in [("/proc/self/fd", "/dev/fd"), ("fd/0", "/dev/stdin"), ("fd/1", "/dev/stdout"), ("fd/2", "/dev/stderr"), ("/proc/kcore", "/dev/core")] { let _ = Sys.symlink(c(l.0), c(l.1)) }
+        for d in ["/dev/kvm", "/dev/net/tun", "/dev/fuse"] { let _ = Sys.chmod(c(d), 0o666) }
+    }
+    let _ = mount("/dev/vda", TOOLS, "squashfs", 1, "")
+    for s in [
+        // Docker and k3s expect this of a server. The rest keeps a small machine quick when its memory runs short.
+        ("/proc/sys/net/ipv4/ip_forward", "1"), ("/proc/sys/fs/inotify/max_user_watches", "1048576"), ("/proc/sys/fs/inotify/max_user_instances", "1024")
+        ("/proc/sys/vm/max_map_count", "262144"), ("/proc/sys/vm/overcommit_memory", "1"), ("/proc/sys/vm/watermark_scale_factor", "100")
+        ("/proc/sys/net/ipv4/ping_group_range", "0 2147483647"), ("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0"), ("/proc/sys/net/core/somaxconn", "4096")
+        ("/proc/sys/kernel/panic", "1"), ("/proc/sys/kernel/printk", "3 4 1 3"), ("/proc/sys/kernel/core_pattern", "core")
+    ] { let _ = put(s.0, s.1, 0o644) }
+    let box = "$TOOLS/bin/busybox"
+    for a in ["link set lo up", "addr add 172.30.0.2/30 dev eth0", "link set eth0 up", "route add default via 172.30.0.1"] {
+        let all: Vec<str> = [box.clone(), "ip"]
+        for x in a.split(" ") { all.push(x.clone()) }
+        let _ = run(all)
+    }
+}
+
+/// Runs one of our own programs and waits for it. Gives how it ended.
+pub fn run(argv: Vec<str>) -> i32 needs { Sys } {
+    let pid = Sys.fork()
+    if pid == 0 {
+        calm()
+        let all = arguments(argv[0], argv, ["PATH=$TOOLS/bin"]) catch { _e => {
+            Sys.exit(126)
+            return 126
+        } }
+        let _ = Sys.exec(all.0, all.1, all.2)
+        Sys.exit(127)
+    }
+    let status: [i32; 1] = [0]
+    let _ = Sys.wait(pid, mut status, 0)
+    status[0] >> 8 & 255
+}
+
+/// Undoes what the agent did with signals, for a program that begins.
+pub fn calm() needs { Sys } {
+    for s in 1..32u64 { let _ = Sys.signal(s.to_i32(), 0) }
+    let _ = Sys.sigprocmask(2, [0; 16], 0)
+}
+
+/// How many bytes this disk has.
+priv fn size_of(disk: str) -> u64 needs { Sys } {
+    let n: u64 = 0
+    for ch in std.bytes.of_str(text_of("/sys/block/$disk/size").trim()) { if ch >= '0' && ch <= '9' { n = n * 10 + (ch - '0').to_u64() } }
+    n * 512
+}
+
+/// Mounts the two disks and prepares what every sandbox finds in its system.
+pub fn furnish(g: hut.wire.Go) needs { Sys } fails { Trouble } {
+    if !mount("/dev/vdb", ROOT, "ext4", 0, "") { fail trouble("The disk of this sandbox can't be read.") }
+    let who = person(g.user, ROOT) ?? Person {}
+    if g.mount.len() > 1 {
+        folders("$ROOT${g.mount}", 0o755)
+        if !mount("/dev/vdc", "$ROOT${g.mount}", "ext4", 2, "") { fail trouble("The data of this sandbox can't be read.") }
+        // A new disk belongs to whoever the image runs as.
+        let new = open("$ROOT${g.mount}/.hut-new", 0, 0)
+        if new >= 0 {
+            let _ = Sys.close(new)
+            provide { std.mem.Arena } {
+                let _ = Sys.unlink(c("$ROOT${g.mount}/.hut-new"))
+                let _ = Sys.rmdir(c("$ROOT${g.mount}/lost+found"))
+                let _ = Sys.chown(c("$ROOT${g.mount}"), who.uid, who.gid)
+            }
+        }
+    }
+    for d in ["dev", "proc", "sys", "tmp", "etc", "root", ".hut"] { folder("$ROOT/$d", if d == "tmp" { 0o1777 } else if d == "root" { 0o700 } else { 0o755 }) }
+    if !mount("hut", "$ROOT/.hut", "tmpfs", 2, "mode=755,size=32m") { fail trouble("There is no memory for the tools.") }
+    for d in ["bin", "etc", "ca", "empty"] { folder("$ROOT/.hut/$d", 0o755) }
+    folder("$ROOT/.hut/run", 0o700)
+    let _ = mount("$TOOLS/bin", "$ROOT/.hut/bin", "", BIND, "")
+    name_it(g.name)
+    resolve(g.dns, g.fresh)
+    let_in(g.ssh, g.ssh_key, g.env)
+    trust(g.ca)
+}
+
+/// The name of the machine, and how it finds itself.
+pub fn name_it(name: str) needs { Sys } {
+    let _ = Sys.sethostname(std.bytes.of_str(name))
+    let _ = put("$ROOT/etc/hostname", "$name\n", 0o644)
+    let out = ""
+    let local = false
+    // Only our own line changes. What somebody added stays.
+    for line in text_of("$ROOT/etc/hosts").split("\n") {
+        if line.len() == 0 || line.ends_with("# hut") { continue }
+        if line.contains("localhost") { local = true }
+        out.push("$line\n")
+    }
+    let head = if local { "" } else { "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n" }
+    let _ = put("$ROOT/etc/hosts", "$head${out}172.30.0.2 $name # hut\n", 0o644)
+}
+
+pub fn resolve(dns: Vec<str>, always: bool) needs { Sys } {
+    let at = "$ROOT/etc/resolv.conf"
+    let now = text_of(at)
+    // Somebody who wrote their own keeps it. A link to a place that only exists while something runs is replaced.
+    if !always && now.trim().len() > 0 && !now.starts_with("# hut") { return }
+    provide { std.mem.Arena } { let _ = Sys.unlink(c(at)) }
+    let out = "# hut\n"
+    for d in dns { out.push("nameserver $d\n") }
+    let _ = put(at, "${out}options timeout:2 attempts:3\n", 0o644)
+}
+
+/// Who may come in over SSH. The server of it is ours and starts for every visitor.
+pub fn let_in(keys: str, own: str, env: Vec<str>) needs { Sys } {
+    let _ = put("$ROOT/.hut/run/keys", keys, 0o600)
+    if own.len() > 0 { let _ = put("$ROOT/.hut/run/host_key", own, 0o600) }
+    let extra = ""
+    for e in env {
+        // What sshd can't read in its settings is left out.
+        if e.contains("\n") || e.contains("\"") || e.contains("\\") || e.len() > 2000 { continue }
+        extra.push("SetEnv \"$e\"\n")
+    }
+    let _ = put("$ROOT/.hut/etc/sshd_config", "HostKey /.hut/run/host_key\nAuthorizedKeysFile /.hut/run/keys\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nStrictModes no\nUsePAM no\nAllowTcpForwarding yes\nAllowAgentForwarding yes\nX11Forwarding no\nPrintMotd no\nAcceptEnv LANG LC_* TERM COLORTERM\nPidFile none\nUseDNS no\nClientAliveInterval 60\nSubsystem sftp internal-sftp\n$extra", 0o600)
+}
+
+/// A certificate of ours beside those that the image trusts already, in one file, for programs that take the name of a file.
+priv fn trust(ca: str) needs { Sys } {
+    if ca.len() == 0 { return }
+    let all = ""
+    for p in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/etc/ssl/ca-bundle.pem"] {
+        if all.len() == 0 { all = text_of("$ROOT$p") }
+    }
+    if all.len() == 0 { all = text_of("$TOOLS/etc/ca.pem") }
+    let _ = put("$ROOT/.hut/ca/hut-ca.crt", ca, 0o644)
+    let _ = put("$ROOT/.hut/ca/ca-bundle.crt", "$all\n$ca", 0o644)
+    // Where Agent37 has them, for scripts that name them.
+    folder("$ROOT/.agent37", 0o755)
+    folder("$ROOT/.agent37/bin", 0o755)
+    let _ = put("$ROOT/.agent37/bin/agent37-ca.crt", ca, 0o644)
+    let _ = put("$ROOT/.agent37/bin/ca-bundle.crt", "$all\n$ca", 0o644)
+    // And where the system itself looks, if it has a tool that makes its list again.
+    folder("$ROOT/usr/local/share/ca-certificates", 0o755)
+}
+
+/// Makes ROOT the only thing that this process and its children see. It has to be the first of its own namespaces.
+pub fn move_in() -> bool needs { Sys } {
+    let _ = mount("none", "/", "", REC | PRIVATE, "")
+    let ok = mount("/dev", "$ROOT/dev", "", BIND | REC, "")
+    // A view of the processes of its own.
+    ok = ok && mount("proc", "$ROOT/proc", "proc", 2 | 4 | 8, "")
+    ok = ok && mount("sys", "$ROOT/sys", "sysfs", 2 | 4 | 8, "")
+    let _ = mount("/sys/fs/cgroup", "$ROOT/sys/fs/cgroup", "", BIND, "")
+    let _ = mount("bpf", "$ROOT/sys/fs/bpf", "bpf", 2 | 4 | 8, "mode=700")
+    provide { std.mem.Arena } {
+        ok = ok && Sys.chdir(c(ROOT)) == 0
+        ok = ok && mount(".", "/", "", MOVE, "")
+        ok = ok && Sys.chroot(c"." ) == 0 && Sys.chdir(c"/") == 0
+    }
+    ok
+}
+
+/// The disks grew on the server. The file systems follow while they are in use.
+pub fn grow(data: bool) needs { Sys } {
+    let _ = run(["$TOOLS/bin/resize2fs", "/dev/vdb"])
+    if data { let _ = run(["$TOOLS/bin/resize2fs", "/dev/vdc"]) }
+}
+
+/// Writes everything down and holds the file systems still, or lets them go on.
+pub fn hold(still: bool, data: str) needs { Sys } {
+    let places: Vec<str> = if data.len() > 1 { ["$ROOT$data", ROOT] } else { [ROOT] }
+    if !still { places.reverse() }
+    for p in places {
+        let fd = open(p, 0, 0)
+        if fd < 0 { continue }
+        let _ = Sys.ask(fd, if still { 0xc004_5877 } else { 0xc004_5878 }, 0)
+        let _ = Sys.close(fd)
+    }
+}
+
+pub fn let_go(data: str) needs { Sys } {
+    Sys.sync()
+    provide { std.mem.Arena } {
+        for p in ["/.hut/bin", "/.hut", if data.len() > 1 { data.clone() } else { "/.hut" }, ""] {
+            // Detached if something still holds it. Everything is written by then.
+            if Sys.umount(c("$ROOT$p"), 0) != 0 { let _ = Sys.umount(c("$ROOT$p"), 2) }
+        }
+    }
+    Sys.sync()
+}
+
+/// Used and all bytes of a file system.
+pub fn room(at: str) -> (u64, u64) needs { Sys } {
+    let s: [u64; 16] = [0; 16]
+    provide { std.mem.Arena } { if Sys.statfs(c(at), mut s) != 0 { return (0, 0) } }
+    (s[2].saturating_sub(s[3]) * s[1], s[2] * s[1])
+}

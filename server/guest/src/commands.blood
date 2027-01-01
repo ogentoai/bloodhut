@@ -1,0 +1,221 @@
+namespace hut.agent
+
+/// Steps into the sandbox: its system and its processes. What this process starts from here on lives there.
+pub fn enter(h: Home) needs { Sys } fails { Trouble } {
+    if h.first <= 0 {
+        // The program isn't there now. Its system is, so a command gets one of its own, and can find out why.
+        if Sys.unshare(0x2002_0000) != 0 { fail trouble("There is no room for another view of the system.") }
+        return
+    }
+    // Opened before the first step, because /proc is gone after that.
+    let pids = open("/proc/${h.first}/ns/pid", 0, 0)
+    let system = open("/proc/${h.first}/ns/mnt", 0, 0)
+    let ok = pids >= 0 && system >= 0 && Sys.setns(pids, 0x2000_0000) == 0 && Sys.setns(system, 0x2_0000) == 0
+    if pids >= 0 { let _ = Sys.close(pids) }
+    if system >= 0 { let _ = Sys.close(system) }
+    if !ok { fail trouble("The sandbox is beginning again. Try once more in a moment.") }
+}
+
+/// The folder a command begins in: what it asks for, or else the folder of the image.
+priv fn begin_in(dir: str, p: Person, image: str) -> bool needs { Sys } {
+    let to = if dir.starts_with("~/") || dir == "~" { "${p.home}${dir[1..]}" } else if dir.len() == 0 { image.clone() } else if !dir.starts_with("/") { "${p.home}/$dir" } else { dir.clone() }
+    provide { std.mem.Arena } {
+        if to.len() > 0 && Sys.chdir(c(to)) == 0 { return true }
+        if dir.len() > 0 { return false }
+        Sys.chdir(c"/") == 0
+    }
+}
+
+/// Runs a command and carries what goes in and out.
+pub fn command(conn: i32, mut box: hut.wire.Inbox, e: hut.wire.Exec, h: Home) needs { Sys } fails { Trouble } {
+    let .Some(g) = h.go.clone() else { fail trouble("This machine has no sandbox yet.") }
+    if e.argv.len() == 0 { fail trouble("There is no command.") }
+    enter(h)?
+    let alone = h.first <= 0
+    let word = pipes()?
+    let input = pipes()?
+    let out = pipes()?
+    let err = pipes()?
+    let screen = e.rows > 0 && e.cols > 0
+    let master: i32 = -1
+    let terminal = ""
+    if screen {
+        // A terminal of the sandbox itself, so that its name means something in there.
+        master = open("/dev/ptmx", 2, 0)
+        let unlock: [u8; 4] = [0; 4]
+        let _ = Sys.ask_with(master, 0x4004_5431, unlock)
+        let number: [u8; 4] = [0; 4]
+        if Sys.ask_for(master, 0x8004_5430, mut number) != 0 { fail trouble("There is no terminal free in this sandbox.") }
+        terminal = "/dev/pts/${number[0].to_u64() + (number[1].to_u64() << 8)}"
+        resize(master, e.rows, e.cols)
+    }
+    let pid = Sys.fork()
+    if pid < 0 { fail trouble("The sandbox has no room for another process.") }
+    if pid == 0 {
+        if alone && !move_in() { Sys.exit(125) }
+        let _ = Sys.setsid()
+        let none = open("/dev/null", 2, 0)
+        if screen {
+            let slave = open(terminal, 2, 0)
+            let _ = Sys.ask(slave, 0x540e, 0)
+            for i in 0..3u64 { let _ = Sys.dup2(slave, i.to_i32()) }
+        } else {
+            let _ = Sys.dup2(if e.input { input[0] } else { none }, 0)
+            let _ = Sys.dup2(if e.apart { none } else { out[1] }, 1)
+            let _ = Sys.dup2(if e.apart { none } else { err[1] }, 2)
+        }
+        let .Some(p) = person(if e.user.len() > 0 { e.user.clone() } else { g.user.clone() }, "") else {
+            let _ = send(word[1], "!There is no such user in this sandbox.")
+            Sys.exit(126)
+            return
+        }
+        let env = environment(g, p, if screen { ["TERM=xterm-256color"] } else { [] })
+        for x in e.env { env.push(x.clone()) }
+        calm()
+        let _ = Sys.umask(0o022)
+        if !wear(p) { Sys.exit(126) }
+        if !begin_in(e.cwd, p, g.cwd) {
+            let _ = send(word[1], std.bytes.of_str("!There is no folder ${e.cwd} in this sandbox."))
+            Sys.exit(126)
+        }
+        // Its number as the sandbox counts. The pipe closes when the program begins.
+        let _ = send(word[1], std.bytes.of_str("${Sys.pid()}"))
+        become(e.argv, last_wins(env))
+        let _ = send(2, std.bytes.of_str("${e.argv[0]}: not found\n"))
+        Sys.exit(127)
+    }
+    for fd in [word[1], input[0], out[1], err[1]] { let _ = Sys.close(fd) }
+    let first = std.bytes.Bytes.new()
+    let buf: [u8; 1024] = [0; 1024]
+    while true {
+        let n = Sys.read(word[0], mut buf)
+        if n <= 0 { break }
+        first.push_bytes(buf[..n.to_u64()])
+    }
+    let _ = Sys.close(word[0])
+    let said = std.text.from_utf8_lossy(first.view_of())
+    if said.starts_with("!") { fail trouble(said[1..].clone()) }
+    let _ = say(conn, 'p', first.view_of())
+    if e.apart { return }
+    if screen {
+        for fd in [input[1], out[0], err[0]] { let _ = Sys.close(fd) }
+        carry(conn, mut box, e, pid, master, master, -1)
+        return
+    }
+    if !e.input { let _ = Sys.close(input[1]) }
+    carry(conn, mut box, e, pid, if e.input { input[1] } else { -1 }, out[0], err[0])
+}
+
+priv fn last_wins(env: Vec<str>) -> Vec<str> {
+    let m = std.OrderedMap.new<str, str>()
+    for e in env {
+        let at = e.find("=") ?? continue
+        m.insert(e[..at].clone(), e.clone())
+    }
+    let out: Vec<str> = []
+    m.for_each({ _k, v => out.push(v.clone()) })
+    out
+}
+
+priv fn resize(fd: i32, rows: u16, cols: u16) needs { Sys } {
+    let size = std.bytes.Bytes.new()
+    size.push_u16_le(rows)
+    size.push_u16_le(cols)
+    size.push_u32_le(0)
+    let _ = Sys.ask_with(fd, 0x5414, size.view_of())
+}
+
+/// Carries between the server and a program, until the program ended and everything it said has been passed on.
+priv fn carry(conn: i32, mut box: hut.wire.Inbox, e: hut.wire.Exec, pid: i32, feed_to: i32, out: i32, err: i32) needs { Sys } {
+    let input = feed_to
+    let outs: [i32; 2] = [out, err]
+    for fd in [conn, input, out, err] { if fd >= 0 { let _ = Sys.fcntl(fd, 4, NONBLOCK) } }
+    let send_out = std.bytes.Bytes.new()
+    let feed = std.bytes.Bytes.new()
+    let over = false
+    let line = true
+    let ended = false
+    let status: [i32; 1] = [0]
+    // A terminal is one thing for both ways.
+    let both = input == out
+    let buf: [u8; 65536] = [0; 65536]
+    let mask: [u64; 16] = [0; 16]
+    mask[0] = 1 << 16
+    let _ = Sys.sigprocmask(0, mask, 0)
+    let news = Sys.signalfd(-1, mask, CLOEXEC | NONBLOCK)
+    while true {
+        while line && feed.len() < 1 << 20 && box.next() is .Some(f) {
+            match f.kind {
+                'i' => feed.push_bytes(f.body)
+                'j' => over = true
+                'w' => {
+                    let size = std.json.decode_bytes<hut.wire.Size>(f.body) ?? hut.wire.Size { rows: 0, cols: 0 }
+                    if both && input >= 0 && size.rows > 0 { resize(input, size.rows, size.cols) }
+                }
+                'k' => {
+                    let sig = (std.num.parse_i64(std.text.from_utf8_lossy(f.body)) ?? 15).to_i32()
+                    if Sys.kill(-pid, sig) != 0 { let _ = Sys.kill(pid, sig) }
+                }
+                _ => {}
+            }
+        }
+        if (over || !line) && feed.len() == 0 && input >= 0 {
+            if both {
+                // The end of what somebody types is a key of its own.
+                if over { feed.push_byte(4) }
+                over = false
+            } else {
+                let _ = Sys.close(input)
+                input = -1
+            }
+        }
+        if !ended && Sys.wait(pid, mut status, 1) == pid { ended = true }
+        if ended && outs[0] < 0 && outs[1] < 0 && send_out.len() == 0 { break }
+        let quiet = send_out.len() == 0
+        let want: [u64; 5] = [
+            ask(if line { conn } else { -1 }, IN | 0x2000 | (if quiet { 0 } else { OUT }))
+            ask(if feed.len() > 0 { input } else { -1 }, OUT)
+            ask(if quiet || !line { outs[0] } else { -1 }, IN)
+            ask(if quiet || !line { outs[1] } else { -1 }, IN)
+            ask(if ended { -1 } else { news }, IN)
+        ]
+        let _ = Sys.poll(mut want, 5, -1)
+        if want[4] >> 48 != 0 { let _ = Sys.read(news, mut buf) }
+        if want[0] >> 48 & IN != 0 {
+            let n = Sys.read(conn, mut buf)
+            if n > 0 { box.add(buf[..n.to_u64()]) }
+            if n == 0 { line = false }
+        }
+        if want[0] >> 48 & (0x10 | 0x8) != 0 || box.broken { line = false }
+        if !line {
+            send_out.clear()
+            // The server has gone. Most commands go with it.
+            if !e.keep {
+                if !ended && Sys.kill(-pid, KILL) != 0 { let _ = Sys.kill(pid, KILL) }
+                return
+            }
+        }
+        if want[0] >> 48 & OUT != 0 && line {
+            let n = Sys.write(conn, send_out.view_of())
+            if n > 0 { send_out.consume(n.to_u64()) }
+        }
+        if want[1] >> 48 != 0 {
+            let n = Sys.write(input, feed.view_of())
+            // It closed its input, so the rest has nowhere to go.
+            if n > 0 { feed.consume(n.to_u64()) } else { feed.clear() }
+        }
+        for i in 0..2u64 {
+            if want[2 + i] >> 48 == 0 { continue }
+            let n = Sys.read(outs[i], mut buf)
+            if n > 0 {
+                if line { hut.wire.push(mut send_out, if i == 0 { 'o' } else { 'e' }, buf[..n.to_u64()]) }
+                continue
+            }
+            let _ = Sys.close(outs[i])
+            outs[i] = -1
+            if both { input = -1 }
+        }
+    }
+    let sig = status[0] & 127
+    let _ = say_json(conn, 'x', hut.wire.Exit { code: if sig == 0 { (status[0] >> 8 & 255).to_i64() } else { (128 + sig).to_i64() }, signal: sig.to_i64() })
+}

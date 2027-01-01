@@ -1,0 +1,108 @@
+namespace hut.server
+
+/// Everything that has to be there tomorrow: one small JSON file for each thing, and the same in memory. Files are written whole
+/// under another name and then renamed, so there is never half a file.
+pub shareable service Book {
+    fn get(kind: str, id: str) -> Option<str>
+    fn put(kind: str, id: str, text: str)
+    fn drop(kind: str, id: str)
+    fn ids(kind: str) -> Vec<str>
+    fn all(kind: str) -> Vec<str>
+    /// The folder of this server.
+    fn home() -> str
+    /// The settings it was started with.
+    fn set() -> Setting
+}
+
+/// How the server was started.
+pub struct Setting {
+    /// The folder where everything is.
+    pub data: str = "/var/lib/bloodhut"
+    /// The kernel, the agent, the tools and Firecracker.
+    pub kit: str = "/opt/bloodhut"
+    pub port: u16 = 7474
+    /// The name that all addresses of sandboxes are below. Nothing means that they have none.
+    pub domain: str = ""
+    /// What its addresses begin with.
+    pub scheme: str = "https"
+    /// What it answers when somebody asks where a sandbox is.
+    pub place: str = "eu"
+    /// How much memory all sandboxes that are awake may have together, in GB. 0 is what this server has.
+    pub memory: u64 = 0
+    /// Also take visitors from outside, and not only from the program in front.
+    pub public: bool = false
+    /// The first two numbers of the addresses between this server and its machines.
+    pub net: str = "10.213"
+    pub warm: u64 = 2
+}
+
+priv struct Shelf { kinds: Map<str, std.OrderedMap<str, str>> = Map.new() }
+
+/// The name of a file for this thing. What isn't safe in a name is written out.
+priv fn file_of(data: str, kind: str, id: str) -> str { "$data/state/$kind/${encoded(id)}.json" }
+
+pub layer Book.Kept(move setting: Setting): Book needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let first: Shelf = read_all(setting)?
+    let shelf: Shared<Mutex<Shelf>> = shared(first)
+
+    fn get(kind: str, id: str) -> Option<str> { std.sync.Shared.with_mutex(shelf, { s => if s.kinds.get_view(kind) is .Some(k) { k.get_cloned(id) } else { .None } }) }
+    fn put(kind: str, id: str, text: str) {
+        std.sync.Shared.with_mutex(shelf, { mut s =>
+            if !s.kinds.contains(kind) { s.kinds.insert(kind.clone(), std.OrderedMap.new<str, str>()) }
+            let _ = s.kinds.modify(kind, { mut k => k.insert(id.clone(), text.clone()) })
+        })
+        let at = file_of(setting.data, kind, id)
+        let ok = try std.sys.Fs.write_atomic(at, std.bytes.of_str(text))
+        if ok is .Err(_) {
+            // The folder of a kind is made when the first of it comes.
+            std.sys.Fs.make_dir_all("${setting.data}/state/$kind") ?? ()
+            let again = try std.sys.Fs.write_atomic(at, std.bytes.of_str(text))
+            if again is .Err(e) { std.sys.Stdio.eprintln("$at can't be written: ${std.sys.IoKind.message(e.kind)}") }
+        }
+    }
+    fn drop(kind: str, id: str) {
+        std.sync.Shared.with_mutex(shelf, { mut s => { let _ = s.kinds.modify(kind, { mut k => { let _ = k.remove(id) } }) } })
+        std.sys.Fs.remove(file_of(setting.data, kind, id)) ?? ()
+    }
+    fn ids(kind: str) -> Vec<str> { std.sync.Shared.with_mutex(shelf, { s => if s.kinds.get_view(kind) is .Some(k) { k.keys() } else { [] } }) }
+    fn all(kind: str) -> Vec<str> { std.sync.Shared.with_mutex(shelf, { s => if s.kinds.get_view(kind) is .Some(k) { k.values() } else { [] } }) }
+    fn home() -> str { setting.data.clone() }
+    fn set() -> Setting { setting.clone() }
+}
+
+priv fn shared(s: Shelf) -> Shared<Mutex<Shelf>> { std.sync.Shared.new_mutex<Shelf>(s.clone()) }
+
+priv fn read_all(setting: Setting) -> Shelf needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = setting.data.clone()
+    let s = Shelf {}
+    std.sys.Fs.make_dir_all("$data/state")?
+    for d in std.sys.Fs.list("$data/state")? {
+        if !(d.kind is .Dir) { continue }
+        let k = std.OrderedMap.new<str, str>()
+        let found: Vec<(str, str)> = []
+        for f in std.sys.Fs.list("$data/state/${d.name}")? {
+            if !f.name.ends_with(".json") { continue }
+            let text = std.sys.Fs.read_text("$data/state/${d.name}/${f.name}") ?? continue
+            // A file without anything in it is from a moment in which the power went.
+            if text.len() < 2 { continue }
+            found.push((decoded(f.name[..f.name.len() - 5], false), text))
+        }
+        found.sort_by({ a, b => a.0.cmp(b.0) })
+        for f in found { k.insert(f.0.clone(), f.1.clone()) }
+        s.kinds.insert(d.name.clone(), k)
+    }
+    s
+}
+
+pub fn find<T: std.Json>(kind: str, id: str) -> Option<T> needs { Book } {
+    let text = Book.get(kind, id)?
+    (try std.json.decode<T>(text)).ok()
+}
+
+pub fn keep<T: std.Json>(kind: str, id: str, v: T) needs { Book } { Book.put(kind, id, std.json.encode(v)) }
+
+pub fn every<T: std.Json + std.Clone>(kind: str) -> Vec<T> needs { Book } {
+    let out: Vec<T> = []
+    for text in Book.all(kind) { if (try std.json.decode<T>(text)) is .Ok(v) { out.push(v) } }
+    out
+}

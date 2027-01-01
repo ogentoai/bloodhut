@@ -1,0 +1,285 @@
+namespace hut.server
+
+/// No head of a request or answer is longer.
+pub const HEAD: u64 = 64 * 1024
+
+/// What a visitor asks.
+pub struct Ask {
+    pub method: str
+    /// As it was sent, without what comes after the question mark.
+    pub path: str
+    pub query: str
+    /// The parts of the path, decoded.
+    pub parts: Vec<str>
+    /// Names in small letters, in the order they came.
+    pub heads: Vec<(str, str)>
+    /// The name that was asked for, in small letters and without a port.
+    pub host: str
+    pub size: u64
+    pub chunked: bool
+    pub stay: bool
+}
+
+pub fn Ask.head(a: Ask, name: str) -> str {
+    for h in a.heads { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+/// A value from behind the question mark.
+pub fn Ask.q(a: Ask, name: str) -> Option<str> {
+    for p in a.query.split("&") {
+        let at = p.find("=") ?? p.len()
+        if decoded(p[..at], true) == name { return .Some(if at < p.len() { decoded(p[at + 1..], true) } else { "" }) }
+    }
+    .None
+}
+
+pub fn Ask.names(a: Ask) -> Vec<str> { [decoded(p[..p.find("=") ?? p.len()], true) for p in a.query.split("&") if p.len() > 0] }
+
+pub fn decoded(s: str, form: bool) -> str {
+    let out = ""
+    if form { std.enc.push_percent_decode_form_lossy(mut out, s) } else { std.enc.push_percent_decode_lossy(mut out, s) }
+    out
+}
+
+pub fn encoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+/// A connection with somebody, and what they sent but nobody read yet.
+pub struct Line {
+    pub fd: std.os.Fd
+    pub input: std.bytes.Bytes
+    pub ear: std.sys.Poller
+}
+
+pub fn Line.open(move fd: std.os.Fd) -> Option<Line> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(ear) = (try std.sys.Poll.open()).ok() else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let ok: Option<()> = (try std.sys.Poll.register_fd(mut ear, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
+    if ok is .None {
+        std.sys.Poll.close(mut ear) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(Line { fd: move fd, input: std.bytes.Bytes.with_capacity(8192), ear })
+}
+
+pub fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll } {
+    let Line { fd, ear, .. } = move l
+    std.sys.Poll.close(mut ear) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits for more, this long at most. False if they left or stayed silent.
+pub fn Line.more(mut l: Line, wait_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    if (std.sys.Poll.wait(mut l.ear, mut events, .Some(wait_ms * 1_000_000)) ?? 0) == 0 { return false }
+    (std.sys.Net.recv_upto(l.fd, mut l.input, 262_144) ?? 0) > 0
+}
+
+/// The next request, or nothing if they left or make no sense.
+pub fn Line.hear(mut l: Line, wait_ms: u64) -> Option<Ask> needs { std.sys.Net, std.sys.Poll } {
+    let end: u64 = 0
+    while true {
+        end = std.bytes.find(l.input, 0, l.input.len(), b"\r\n\r\n")
+        if end < l.input.len() { break }
+        if l.input.len() > HEAD || !l.more(wait_ms) { return .None }
+    }
+    let a = read_head(l.input.view_range(0, end))?
+    l.input.consume(end + 4)
+    if a.head("expect") == "100-continue" { std.sys.Net.send(l.fd, "HTTP/1.1 100 Continue\r\n\r\n") ?? return .None }
+    .Some(a)
+}
+
+priv fn read_head(raw: [u8]) -> Option<Ask> {
+    let lines = std.text.from_utf8_lossy(raw).split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") || !words[1].starts_with("/") { return .None }
+    let mark = words[1].find("?") ?? words[1].len()
+    let path = words[1][..mark].clone()
+    let a = Ask { method: words[0].clone(), path, query: if mark < words[1].len() { words[1][mark + 1..].clone() } else { "" }, parts: [], heads: [], host: "", size: 0, chunked: false, stay: words[2] == "HTTP/1.1" }
+    a.parts = [decoded(p, false) for p in a.path.split("/") if p.len() > 0]
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") ?? return .None
+        let name = small(lines[i][..at])
+        // A space before the colon, or a line that goes on, is how somebody hides one request in another.
+        if name.trim() != name || name.len() == 0 { return .None }
+        let v = lines[i][at + 1..].trim()
+        match name {
+            "content-length" => {
+                let n = std.num.parse_u64(v) ?? return .None
+                if a.head("content-length").len() > 0 && a.size != n { return .None }
+                a.size = n
+            }
+            "transfer-encoding" => {
+                if small(v) != "chunked" { return .None }
+                a.chunked = true
+            }
+            "connection" => {
+                let low = small(v)
+                if low.contains("close") { a.stay = false }
+            }
+            "host" => {
+                let low = small(v)
+                a.host = low[..low.find(":") ?? low.len()].clone()
+            }
+            _ => {}
+        }
+        a.heads.push((name, v))
+    }
+    if a.chunked && a.head("content-length").len() > 0 { return .None }
+    .Some(a)
+}
+
+/// The whole body, if it isn't longer than this.
+pub fn Line.body(mut l: Line, a: Ask, most: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let out = std.bytes.Bytes.new()
+    l.pour(a, most, { piece =>
+        out.push_bytes(piece)
+        true
+    })?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Gives the body piece by piece to `into`, which says false if it can't take more.
+pub fn Line.pour(mut l: Line, a: Ask, most: u64, into: ([u8]) -> bool from { into }) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let total: u64 = 0
+    if !a.chunked {
+        if a.size > most { fail fault(413, "invalid_request", "The body is larger than ${most} bytes.") }
+        while total < a.size {
+            if l.input.len() == 0 && !l.more(60_000) { fail bad("The body ended early.") }
+            let n = std.num.min(l.input.len(), a.size - total)
+            if !into(l.input.view_range(0, n)) { fail fault(500, "internal_error", "The body couldn't be kept.") }
+            l.input.consume(n)
+            total += n
+        }
+        return total
+    }
+    while true {
+        let end: u64 = 0
+        while true {
+            end = std.bytes.find(l.input, 0, l.input.len(), b"\r\n")
+            if end < l.input.len() { break }
+            if l.input.len() > 4096 || !l.more(60_000) { fail bad("The body ended early.") }
+        }
+        let n: u64 = 0
+        let digits: u64 = 0
+        for ch in l.input.view_range(0, end) {
+            let v = std.enc.hex_nibble(ch) ?? break
+            n = n * 16 + v.to_u64()
+            digits += 1
+            if digits > 12 { fail bad("The body makes no sense.") }
+        }
+        if digits == 0 { fail bad("The body makes no sense.") }
+        l.input.consume(end + 2)
+        if n == 0 {
+            // What may come after the last piece is of no use to us.
+            while true {
+                let e = std.bytes.find(l.input, 0, l.input.len(), b"\r\n")
+                if e < l.input.len() {
+                    l.input.consume(e + 2)
+                    if e == 0 { return total }
+                    continue
+                }
+                if l.input.len() > HEAD || !l.more(60_000) { fail bad("The body ended early.") }
+            }
+        }
+        if total + n > most { fail fault(413, "invalid_request", "The body is larger than ${most} bytes.") }
+        let left = n
+        while left > 0 {
+            if l.input.len() == 0 && !l.more(60_000) { fail bad("The body ended early.") }
+            let k = std.num.min(l.input.len(), left)
+            if !into(l.input.view_range(0, k)) { fail fault(500, "internal_error", "The body couldn't be kept.") }
+            l.input.consume(k)
+            left -= k
+            total += k
+        }
+        while l.input.len() < 2 { if !l.more(60_000) { fail bad("The body ended early.") } }
+        l.input.consume(2)
+    }
+    total
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        302 => "Found"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        413 => "Payload Too Large"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => "Status"
+    }
+}
+
+/// An answer that is ready.
+pub struct Reply {
+    pub status: u64
+    pub kind: str = "application/json"
+    pub body: Vec<u8> = []
+    pub heads: Vec<(str, str)> = []
+}
+
+pub fn reply(status: u64, json: str) -> Reply { Reply { status, body: std.bytes.of_str(json) } }
+
+pub fn Line.answer(mut l: Line, a: Ask, r: Reply) -> bool needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + 256)
+    out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\n")
+    if r.status != 204 && r.status != 304 { out.push_str("Content-Type: ${r.kind}\r\nContent-Length: ${r.body.len()}\r\n") }
+    for h in r.heads { out.push_str("${h.0}: ${h.1}\r\n") }
+    if !a.stay { out.push_str("Connection: close\r\n") }
+    out.push_str("\r\n")
+    if a.method != "HEAD" && r.status != 204 && r.status != 304 { out.push_bytes(r.body) }
+    (try std.sys.Net.send(l.fd, out)).is_ok()
+}
+
+/// Begins an answer of which the length isn't known.
+pub fn Line.begin(mut l: Line, a: Ask, status: u64, kind: str, heads: Vec<(str, str)>) -> bool needs { std.sys.Net } {
+    let out = "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n"
+    for h in heads { out.push("${h.0}: ${h.1}\r\n") }
+    if !a.stay { out.push("Connection: close\r\n") }
+    out.push("\r\n")
+    (try std.sys.Net.send(l.fd, std.bytes.of_str(out))).is_ok()
+}
+
+pub fn Line.piece(mut l: Line, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.len() == 0 { return true }
+    let out = std.bytes.Bytes.with_capacity(data.len() + 20)
+    out.push_hex(data.len(), 1, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    (try std.sys.Net.send(l.fd, out)).is_ok()
+}
+
+pub fn Line.end(mut l: Line) -> bool needs { std.sys.Net } { (try std.sys.Net.send(l.fd, "0\r\n\r\n")).is_ok() }
+
+test "heads" {
+    let a = read_head(b"GET /v1/a%20b/c?x=1&y=a%2Bb+c HTTP/1.1\r\nHost: API.Example.com:80\r\nX-Key: k\r\nContent-Length: 5") ?? return
+    assert a.parts == ["v1", "a b", "c"] && a.host == "api.example.com" && a.head("x-key") == "k" && a.size == 5 && a.stay
+    assert a.q("y") == .Some("a+b c") && a.q("z") is .None && a.names() == ["x", "y"]
+    assert read_head(b"GET / HTTP/1.1\r\nContent-Length : 5") is .None
+    assert read_head(b"GET / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6") is .None
+    assert read_head(b"GET / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked") is .None
+    assert read_head(b"GET http://x/ HTTP/1.1") is .None
+}

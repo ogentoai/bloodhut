@@ -1,0 +1,97 @@
+namespace hut.agent
+
+/// An address of this machine, as connect wants it.
+priv fn address(way: u64, port: u16) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    if way == 1 {
+        // ::1
+        a.push_u16_le(10)
+        a.push_u16_be(port)
+        a.push_u32_be(0)
+        a.push_u64_be(0)
+        a.push_u64_be(1)
+        a.push_u32_be(0)
+        return a
+    }
+    a.push_u16_le(2)
+    a.push_u16_be(port)
+    a.push_u32_be(if way == 0 { 0x7f00_0001 } else { 0xac1e_0002 })
+    a.push_u64_le(0)
+    a
+}
+
+/// Connects to a port of the sandbox: on localhost, in either form, or on its address.
+pub fn door(conn: i32, mut box: hut.wire.Inbox, port: u16) needs { Sys } fails { Trouble } {
+    for way in 0..3u64 {
+        let fd = Sys.socket(if way == 1 { 10 } else { 2 }, 1 | CLOEXEC, 0)
+        if fd < 0 { continue }
+        if Sys.connect(fd, address(way, port).view_of()) != 0 {
+            let _ = Sys.close(fd)
+            continue
+        }
+        // Small pieces go at once. Who types or plays notices that.
+        let _ = Sys.set_option(fd, 6, 1, [1, 0, 0, 0])
+        let _ = say(conn, 'd', b"")
+        between(conn, fd, box.rest())
+        return
+    }
+    fail trouble("Nothing listens on port $port.")
+}
+
+/// Carries bytes both ways until one side ends and the other got everything.
+priv fn between(a: i32, b: i32, first: Vec<u8>) needs { Sys } {
+    let fds: [i32; 2] = [a, b]
+    // What goes to each side, and how much of it has gone.
+    let bags = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    bags[1].push_bytes(first)
+    let open_: [bool; 2] = [true, true]
+    for fd in fds { let _ = Sys.fcntl(fd, 4, NONBLOCK) }
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        for i in 0..2u64 {
+            // This side said its last word, and the other has heard it.
+            if !open_[i] && bags[1 - i].len() == 0 { return }
+        }
+        let want: [u64; 2] = [0, 0]
+        for i in 0..2u64 {
+            let events = (if open_[i] && bags[1 - i].len() < 262_144 { IN } else { 0 }) | (if bags[i].len() > 0 { OUT } else { 0 })
+            want[i] = ask(if events == 0 { -1 } else { fds[i] }, events)
+        }
+        if Sys.poll(mut want, 2, -1) <= 0 { return }
+        for i in 0..2u64 {
+            let now = want[i] >> 48
+            if now & OUT != 0 {
+                let n = Sys.write(fds[i], bags[i].view_of())
+                if n <= 0 { return }
+                bags[i].consume(n.to_u64())
+            }
+            if now & IN != 0 {
+                let n = Sys.read(fds[i], mut buf)
+                if n <= 0 { open_[i] = false } else { bags[1 - i].push_bytes(buf[..n.to_u64()]) }
+            } else if now & (0x8 | 0x10) != 0 {
+                if open_[i] { open_[i] = false } else { return }
+            }
+        }
+    }
+}
+
+/// Hands the connection to our SSH server, which then lives in the sandbox.
+pub fn ssh(conn: i32, h: Home) needs { Sys } fails { Trouble } {
+    enter(h)?
+    let _ = say(conn, 'd', b"")
+    let pid = Sys.fork()
+    if pid == 0 {
+        if h.first <= 0 && !move_in() { Sys.exit(125) }
+        let _ = Sys.setsid()
+        let none = open("/dev/null", 2, 0)
+        let _ = Sys.dup2(conn, 0)
+        let _ = Sys.dup2(conn, 1)
+        let _ = Sys.dup2(none, 2)
+        calm()
+        become(["/.hut/bin/sshd", "-i", "-f", "/.hut/etc/sshd_config"], ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+        Sys.exit(127)
+    }
+    let _ = Sys.close(conn)
+    let status: [i32; 1] = [0]
+    let _ = Sys.wait(pid, mut status, 0)
+}

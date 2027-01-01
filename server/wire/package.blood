@@ -1,0 +1,6 @@
+/// What the server and the agent inside a machine say to each other.
+Package {
+    name: "hut.wire"
+    src: "src"
+    caps: []
+}

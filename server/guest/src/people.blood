@@ -1,0 +1,78 @@
+namespace hut.agent
+
+/// Who runs something.
+pub struct Person {
+    pub name: str = "root"
+    pub uid: u32 = 0
+    pub gid: u32 = 0
+    pub groups: Vec<u32> = [0]
+    pub home: str = "/root"
+}
+
+priv fn number(s: str) -> Option<u32> {
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > 0xffff_fffe { .None } else { .Some(n.to_u32()) }
+}
+
+/// Finds a person the way Docker reads USER in an image: nothing, a name, a number, and maybe a group after a colon. `root` is the
+/// folder in which the image is mounted.
+pub fn person(who: str, root: str) -> Option<Person> needs { Sys } { found(who, text_of("$root/etc/passwd"), text_of("$root/etc/group")) }
+
+priv fn found(who: str, passwd: str, group: str) -> Option<Person> {
+    let parts = who.split(":")
+    let name = if parts[0].len() == 0 { "root" } else { parts[0].clone() }
+    let p = Person { name: name.clone(), home: "/", groups: [] }
+    let known = false
+    for line in passwd.split("\n") {
+        let f = line.split(":")
+        if f.len() < 6 || f[0] != name && f[2] != name || known { continue }
+        known = true
+        p = Person { name: f[0].clone(), uid: number(f[2]) ?? 0, gid: number(f[3]) ?? 0, home: if f[5].len() > 0 { f[5].clone() } else { "/" }, groups: [] }
+    }
+    if !known {
+        if name == "root" || name == "0" { p = Person { groups: [] } } else {
+            p.uid = number(name) ?? return .None
+        }
+    }
+    if parts.len() > 1 && parts[1].len() > 0 {
+        let gid: Option<u32> = number(parts[1])
+        for line in group.split("\n") {
+            let f = line.split(":")
+            if f.len() >= 3 && f[0] == parts[1] { gid = number(f[2]) }
+        }
+        p.gid = gid ?? return .None
+        p.groups = [p.gid]
+        return .Some(p)
+    }
+    p.groups.push(p.gid)
+    for line in group.split("\n") {
+        let f = line.split(":")
+        if f.len() < 4 { continue }
+        for member in f[3].split(",") {
+            if member == p.name && number(f[2]) is .Some(g) && !p.groups.contains(g) { p.groups.push(g) }
+        }
+    }
+    .Some(p)
+}
+
+/// From here on this process is that person.
+pub fn wear(p: Person) -> bool needs { Sys } {
+    Sys.setgroups(p.groups.len(), p.groups.view_of()) == 0 && Sys.setgid(p.gid) == 0 && Sys.setuid(p.uid) == 0
+}
+
+test "people as images name them" {
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nnode:x:1000:1000::/home/node:/bin/bash\n"
+    let group = "root:x:0:\nsudo:x:27:node\nnode:x:1000:\ndocker:x:999:other,node\n"
+    let n = found("node", passwd, group) ?? return
+    assert n.uid == 1000 && n.home == "/home/node" && n.groups == [1000, 27, 999]
+    let r = found("", passwd, group) ?? return
+    assert r.uid == 0 && r.home == "/root"
+    let g = found("1000:docker", passwd, group) ?? return
+    assert g.name == "node" && g.gid == 999 && g.groups == [999]
+    let stranger = found("4242", passwd, group) ?? return
+    assert stranger.uid == 4242 && stranger.home == "/"
+    assert found("nobody-here", passwd, group) is .None
+    // An image without these files still has a root.
+    let bare = found("", "", "") ?? return
+    assert bare.uid == 0 && bare.home == "/root"
+}

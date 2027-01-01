@@ -1,4 +1,4 @@
 Workspace {
-    members: ["front", "quick", "wire", "vendor/bloodkit/core"]
+    members: ["front", "quick", "wire", "vendor/bloodkit/core", "server/wire", "server/guest", "server/host"]
     toolchain: "0.0.28"
 }

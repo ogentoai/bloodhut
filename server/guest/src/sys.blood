@@ -1,0 +1,211 @@
+namespace hut.agent
+
+/// What the agent asks of Linux. It runs alone in its process, so nothing here has to be safe for threads.
+pub extern service Sys {
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn bind(fd: i32, address: [u8]) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, address: u64, size: u64, flags: i32) -> i32 = "accept4"
+    fn connect(fd: i32, address: [u8]) -> i32 = "connect"
+    fn set_option(fd: i32, level: i32, name: i32, value: [u8]) -> i32 = "setsockopt"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn fcntl(fd: i32, what: i32, ...arg: i32) -> i32 = "fcntl"
+    fn poll(@ptr mut fds: [u64], count: u64, timeout: i32) -> i32 = "poll"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn pipe(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn fork() -> i32 = "fork"
+    fn exit(code: i32) = "_exit"
+    fn setsid() -> i32 = "setsid"
+    fn chdir(path: std.ffi.CStr) -> i32 = "chdir"
+    fn chroot(path: std.ffi.CStr) -> i32 = "chroot"
+    fn exec(file: u64, argv: u64, envp: u64) -> i32 = "execve"
+    fn wait(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 = "waitpid"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn signal(signal: i32, handler: u64) -> u64 = "signal"
+    fn unshare(flags: i32) -> i32 = "unshare"
+    fn setns(fd: i32, kind: i32) -> i32 = "setns"
+    fn mount(from: std.ffi.CStr, to: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: std.ffi.CStr) -> i32 = "mount"
+    fn umount(at: std.ffi.CStr, flags: i32) -> i32 = "umount2"
+    fn sethostname(name: [u8]) -> i32 = "sethostname"
+    fn setgroups(count: u64, @ptr list: [u32]) -> i32 = "setgroups"
+    fn setgid(gid: u32) -> i32 = "setgid"
+    fn setuid(uid: u32) -> i32 = "setuid"
+    fn ask(fd: i32, what: u64, ...value: u64) -> i32 = "ioctl"
+    fn ask_with(fd: i32, what: u64, ...@ptr value: [u8]) -> i32 = "ioctl"
+    fn ask_for(fd: i32, what: u64, ...@ptr mut value: [u8]) -> i32 = "ioctl"
+    fn sync() = "sync"
+    fn sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask"
+    fn signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 = "signalfd"
+    fn statfs(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statfs"
+    fn pid() -> i32 = "getpid"
+    fn mmap(at: u64, size: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn copy_in(to: u64, from: [u8]) -> u64 = "memcpy"
+    fn open(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 = "open"
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 = "mkdir"
+    fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+    fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 = "chown"
+    fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 = "rename"
+    fn unlink(path: std.ffi.CStr) -> i32 = "unlink"
+    fn rmdir(path: std.ffi.CStr) -> i32 = "rmdir"
+    fn symlink(to: std.ffi.CStr, path: std.ffi.CStr) -> i32 = "symlink"
+    fn time(clock: i32, @ptr mut at: [i64]) -> i32 = "clock_gettime"
+    fn set_time(clock: i32, @ptr at: [i64]) -> i32 = "clock_settime"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn limit(what: i32, @ptr both: [u64]) -> i32 = "setrlimit"
+}
+
+pub const CLOEXEC: i32 = 0x80000
+pub const NONBLOCK: i32 = 0x800
+pub const HUP: i32 = 1
+pub const INT: i32 = 2
+pub const KILL: i32 = 9
+pub const PIPE: i32 = 13
+pub const TERM: i32 = 15
+pub const CHILD: i32 = 17
+pub const IN: u64 = 1
+pub const OUT: u64 = 4
+/// The other side will send nothing more, or is gone.
+pub const LOST: u64 = 0x2000 | 0x10 | 0x8
+
+pub struct Trouble { pub why: str }
+
+pub fn trouble(why: str) -> Trouble { Trouble { why: why.clone() } }
+
+/// A path as C wants it. One with a zero byte in it can't exist, and becomes one that doesn't.
+pub fn c(path: str) -> std.ffi.CStr needs { std.mem.Arena } { std.ffi.CStr.from_str(path) catch { _e => c"/nowhere" } }
+
+/// Milliseconds since the machine began, also those it slept.
+pub fn now_ms() -> i64 needs { Sys } {
+    let t: [i64; 2] = [0, 0]
+    let _ = Sys.time(7, mut t)
+    t[0] * 1000 + t[1] / 1_000_000
+}
+
+/// Writes all of it, also where that has to wait.
+pub fn send(fd: i32, bytes: [u8]) -> bool needs { Sys } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = Sys.write(fd, bytes[at..])
+        if n > 0 {
+            at += n.to_u64()
+            continue
+        }
+        // Full for now, or gone.
+        let want: [u64; 1] = [ask(fd, OUT)]
+        if Sys.poll(mut want, 1, 30_000) <= 0 || want[0] >> 48 & OUT == 0 { return false }
+    }
+    true
+}
+
+/// struct pollfd in one number. poll skips a negative descriptor.
+pub fn ask(fd: i32, events: u64) -> u64 { if fd < 0 { 0xffff_ffff } else { fd.to_u64() | (events << 32) } }
+
+pub fn say(fd: i32, kind: u8, body: [u8]) -> bool needs { Sys } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    hut.wire.push(mut out, kind, body)
+    send(fd, out.view_of())
+}
+
+pub fn say_json<T: std.Json>(fd: i32, kind: u8, v: T) -> bool needs { Sys } { say(fd, kind, std.bytes.of_str(std.json.encode(v))) }
+
+/// Waits for a frame. Nothing means that the server has gone.
+pub fn hear(fd: i32, mut box: hut.wire.Inbox) -> Option<hut.wire.Frame> needs { Sys } {
+    let buf: [u8; 65536] = [0; 65536]
+    while true {
+        if box.next() is .Some(f) { return .Some(f) }
+        if box.broken { return .None }
+        let n = Sys.read(fd, mut buf)
+        if n <= 0 { return .None }
+        box.add(buf[..n.to_u64()])
+    }
+    .None
+}
+
+pub fn pipes() -> [i32; 2] needs { Sys } fails { Trouble } {
+    let p: [i32; 2] = [-1, -1]
+    if Sys.pipe(mut p, CLOEXEC) != 0 { fail trouble("There is no room for another pipe.") }
+    p
+}
+
+pub fn mount(from: str, to: str, kind: str, flags: u64, data: str) -> bool needs { Sys } { provide { std.mem.Arena } { Sys.mount(c(from), c(to), c(kind), flags, c(data)) == 0 } }
+
+pub fn folder(path: str, mode: u32) needs { Sys } { provide { std.mem.Arena } { let _ = Sys.mkdir(c(path), mode) } }
+
+/// Also those above it.
+pub fn folders(path: str, mode: u32) needs { Sys } {
+    for i in 1..path.len() { if path.byte(i) == '/' { folder(path[..i], mode) } }
+    folder(path, mode)
+}
+
+pub fn open(path: str, flags: i32, mode: u32) -> i32 needs { Sys } { provide { std.mem.Arena } { Sys.open(c(path), flags | CLOEXEC, mode) } }
+
+/// Writes a small file of ours. It doesn't matter much if that doesn't work, for instance because the image has no such folder.
+pub fn put(path: str, text: str, mode: u32) -> bool needs { Sys } {
+    // O_WRONLY | O_CREAT | O_TRUNC
+    let fd = open(path, 0x241, mode)
+    if fd < 0 { return false }
+    let ok = send(fd, std.bytes.of_str(text))
+    let _ = Sys.fchmod(fd, mode)
+    let _ = Sys.close(fd)
+    ok
+}
+
+pub fn text_of(path: str) -> str needs { Sys } { std.text.from_utf8_lossy(bytes_of(path, 1 << 20).view_of()) }
+
+pub fn bytes_of(path: str, most: u64) -> std.bytes.Bytes needs { Sys } {
+    let out = std.bytes.Bytes.new()
+    let fd = open(path, 0, 0)
+    if fd < 0 { return out }
+    let buf: [u8; 65536] = [0; 65536]
+    while out.len() < most {
+        let n = Sys.read(fd, mut buf)
+        if n <= 0 { break }
+        out.push_bytes(buf[..n.to_u64()])
+    }
+    let _ = Sys.close(fd)
+    out
+}
+
+/// Lays out the strings and the two lists of pointers that execve wants, and gives where they are. Called just before exec, so
+/// nobody has to clean it up.
+pub fn arguments(file: str, argv: Vec<str>, env: Vec<str>) -> (u64, u64, u64) needs { Sys } fails { Trouble } {
+    let room: u64 = 16 << 20
+    let base = Sys.mmap(0, room, 3, 0x22, -1, 0)
+    if base == std.u64.MAX { fail trouble("There is no memory left.") }
+    let strings = base + (4 << 20)
+    let text = std.bytes.Bytes.new()
+    let lists = std.bytes.Bytes.new()
+    text.push_str(file)
+    text.push_byte(0)
+    for list in [argv.clone(), env.clone()] {
+        for s in list {
+            if s.contains("\0") { fail trouble("There is a zero byte in the command.") }
+            lists.push_u64_le(strings + text.len())
+            text.push_str(s)
+            text.push_byte(0)
+        }
+        lists.push_u64_le(0)
+    }
+    if text.len() > (12 << 20) || lists.len() > (4 << 20) { fail trouble("The command is too long.") }
+    let _ = Sys.copy_in(strings, text.view_of())
+    let _ = Sys.copy_in(base, lists.view_of())
+    (strings, base, base + (argv.len() + 1) * 8)
+}
+
+/// Becomes that program, looking in PATH like a shell does. Only comes back if there is no such program.
+pub fn become(argv: Vec<str>, env: Vec<str>) needs { Sys } {
+    let places: Vec<str> = [""]
+    if !argv[0].contains("/") {
+        let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        for e in env { if e.starts_with("PATH=") { path = e[5..].clone() } }
+        places = ["$p/" for p in path.split(":") if p.len() > 0]
+    }
+    for p in places {
+        let all = arguments("$p${argv[0]}", argv, env) ?? return
+        let _ = Sys.exec(all.0, all.1, all.2)
+    }
+}
