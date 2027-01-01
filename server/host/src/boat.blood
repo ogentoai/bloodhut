@@ -637,6 +637,7 @@ pub fn archive(id: str) needs { World } fails { Fault } {
     let x = boat_of(b)
     let forced = if x.stop is .Some(s) { s.forced } else { false }
     if b.pid > 0 && !forced { let _ = try run_in(b, hut.wire.Exec { argv: ["sh", "-c", "[ -x ~/.boat/pre-stop ] && exec timeout 60 ~/.boat/pre-stop"], user: "user", cwd: BOAT_HOME }, [], 65_000, { _k, _d => true }) }
+    collect(b)
     meter(b, now_s())
     settle_down(id)
     forget(id)
@@ -647,6 +648,7 @@ pub fn archive(id: str) needs { World } fails { Fault } {
         if z.stop is .Some(s) && s.ended == 0 { n.stop = .Some(Stop { status: "completed", tried: now, ended: now, ..s.clone() }) }
         y.boat = .Some(n)
     } })
+    if x.stop is .Some(s) && s.ended == 0 { keep("stops", "$id/${s.id}", Stop { status: "completed", tried: now, ended: now, ..s.clone() }) }
 }
 
 /// Its time is over.

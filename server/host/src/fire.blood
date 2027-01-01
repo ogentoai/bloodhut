@@ -46,7 +46,7 @@ pub struct Start {
 }
 
 /// Begins the process of a machine, which then waits for what to do. Gives its number.
-pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Silent } {
+pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } fails { Silent } {
     let home = Book.home()
     let root = jail_of(home, s.jail)
     let id = user_of(s.slot)
@@ -68,8 +68,13 @@ pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, st
     let _ = own("$root/log", id)
     let r = std.sys.Process.run_status(c) ?? fail silent("The jailer isn't there.")
     if !(r.status is .Code(0)) { fail silent("The jail of this machine can't be made: ${clip(r.stderr.trim(), 400)}") }
+    // Its socket is there a moment before somebody listens at it.
     let tries: u64 = 0
-    while !(std.sys.Fs.exists("$root/api") ?? false) {
+    while true {
+        if dial("$root/api") is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+            break
+        }
         tries += 1
         if tries > 10_000 { fail silent("The process of this machine didn't begin: ${clip((std.sys.Fs.read_text("$root/log") ?? "").trim(), 400)}") }
         std.sys.Clock.sleep(std.time.nanos(500_000))

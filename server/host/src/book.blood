@@ -38,6 +38,8 @@ pub struct Setting {
     pub warm: u64 = 2
     /// The first of a thousand ports for SSH to sandboxes of boat.
     pub ssh: u64 = 24000
+    /// The address on which it answers questions for names, for certificates. Nothing means that it does not.
+    pub dns: str = ""
 }
 
 priv struct Shelf { kinds: Map<str, std.OrderedMap<str, str>> = Map.new() }

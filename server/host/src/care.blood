@@ -60,6 +60,8 @@ priv fn tidy(now: u64) needs { World } {
         let most: u64 = if kind == "once" { 86_400 } else { 605_000 }
         if find<Once>(kind, id) is .Some(o) && o.at + most < now { Book.drop(kind, id) }
     } }
+    forget_commands(now)
+    for id in Book.ids("stops") { if find<Stop>("stops", id) is .Some(s) && s.asked + 7 * 86_400_000 < now * 1000 { Book.drop("stops", id) } }
     for b in every<Build>("builds") {
         let old = std.num.max(b.created, b.finished)
         if (b.status == "created" && old + 7200 < now) || b.status != "building" && b.status != "ingesting" && old + 7 * 86_400 < now {

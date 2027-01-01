@@ -74,6 +74,16 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                 for other in q.texts("aliases", "aliases must be a list of strings.")? ?? [] { keep(TEMPLATES, "system/$other", Template { home: "system", name: other.clone(), alias: name.clone(), created: t.created, updated: t.updated }) }
                 reply(201, show_template(t, true, "system", .None))
             }
+            "proof" => {
+                // A word that Let's Encrypt wants to read in DNS, or doesn't any more.
+                let q = wish(l.body(a, 65_536)?)?
+                let key = proof_key(q.text("domain", "domain must be a string.")? ?? fail bad("domain is required."))
+                let word = q.text("word", "word must be a string.")? ?? ""
+                let old = [w.clone() for w in (Book.get("acme", key) ?? "").split("\n") if w.len() > 0 && w != word]
+                if a.method == "POST" { old.push(word) }
+                if old.len() > 0 { Book.put("acme", key, std.text.join(old, "\n")) } else { Book.drop("acme", key) }
+                reply(200, "{\"ok\":true}")
+            }
             _ => fail fault(404, "not_found", "Resource not found.")
         }
     }
@@ -103,6 +113,13 @@ pub fn errand(words: Vec<str>, set: Setting) -> u8 needs { std.sys.Fs, std.sys.P
         "key list" => args.push("$at/keys")
         "key drop" => for x in ["-X", "DELETE", "$at/keys/${if words.len() > 2 { words[2].clone() } else { "" }}"] { args.push(x.clone()) }
         "status" => args.push("$at/status")
+        "proof add" | "proof drop" => {
+            // Certbot calls this, and leaves what it has to say in the environment.
+            let j = js()
+            j.s("domain", std.sys.Env.var("CERTBOT_DOMAIN") ?? "")
+            j.s("word", std.sys.Env.var("CERTBOT_VALIDATION") ?? "")
+            for x in ["-X", if what == "proof add" { "POST" } else { "DELETE" }, "-d", j.end(), "$at/proof"] { args.push(x.clone()) }
+        }
         "template add" => {
             let j = js()
             j.s("name", if words.len() > 2 { words[2].clone() } else { "" })

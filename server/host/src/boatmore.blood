@@ -711,6 +711,10 @@ pub fn boat_rest(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { F
         "secrets" => return secrets_of(mut l, a, w)?
         "webhooks" => return boat_hooks(mut l, a, w)?
         "api-keys" => return boat_keys(mut l, a, w)?
+        // Nobody can hold a key of their own here: the disks belong to whoever owns the server.
+        "account" => if n == 4 && a.parts[3] == "key" && m == "GET" {
+            return reply(200, "{\"enabled\":false,\"scope\":\"personal\",\"plan\":{\"allowed\":false,\"requiredPlanDollars\":500},\"key\":null,\"rotation\":null,\"lockedDataWithoutActiveKey\":0,\"oldKeys\":[],\"keys\":[],\"passkeys\":[]}")
+        }
         "deletion-operations" => if n == 4 {
             let t = Book.get("deletions", a.parts[3]) ?? fail no(404, "not_found", "There is no such operation.")
             let j = fine("deletion.operation")

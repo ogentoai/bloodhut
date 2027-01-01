@@ -152,7 +152,8 @@ priv fn apart_dir(user: str) -> str { if user == "root" { "/root/.ascii/processe
 pub fn look_apart(b: Box, pid: u64) -> Apart needs { World } fails { Fault } { look_apart_in(b, pid, apart_dir("user"))? }
 
 priv fn look_apart_in(b: Box, pid: u64, dir: str) -> Apart needs { World } fails { Fault } {
-    let script = "cd ${sh(dir)} 2> /dev/null || { echo l; exit; }; s() { stat -c %s $pid.log $pid.err.log 2> /dev/null; }; if [ -f $pid.exit ]; then echo \"x $$(cat $pid.exit) $$(stat -c %Y $pid.exit)\"; elif kill -0 $pid 2> /dev/null; then echo r; else echo l; fi; s"
+    // It may have begun a moment ago, so that not even its folder is there, and it may end between two looks.
+    let script = "x() { [ -f $pid.exit ] && echo \"x $$(cat $pid.exit) $$(stat -c %Y $pid.exit)\"; }; cd ${sh(dir)} 2> /dev/null || cd /; x || { kill -0 $pid 2> /dev/null && echo r; } || x || echo l; stat -c %s $pid.log $pid.err.log 2> /dev/null"
     let e = run_in(b, hut.wire.Exec { argv: ["sh", "-c", script], user: "root", cwd: "/" }, [], 20_000, { _k, _d => true })?
     let lines = e.out.text().split("\n")
     let w = lines[0].split(" ")
@@ -364,6 +365,11 @@ priv fn refresh(b: Box, r: Ran) -> Ran needs { World } fails { Fault } {
     if r.finished > 0 || b.status != "running" { return r.clone() }
     let s = look_apart_in(b, r.pid, r.dir)?
     let d = Ran { out: s.out, err: s.err, ..r.clone() }
+    // From before the machine began again. Its number may be somebody else's by now.
+    if r.started / 1000 < b.since && s.running {
+        s.running = false
+        s.known = false
+    }
     if !s.running {
         d.status = if !s.known { "lost" } else if s.code > 128 { "killed" } else { "exited" }
         d.code = s.code
@@ -497,19 +503,19 @@ priv fn attach(mut l: Line, a: Ask, b0: Box) needs { World } fails { Fault } {
     let _ = l.end()
 }
 
-/// Before a sandbox stops, what its detached commands said is taken along.
+/// Before a sandbox stops, what its detached commands said is taken along. None of them lives on.
 pub fn collect(b: Box) needs { World } {
-    if !boat_of(b).monitoring { return }
     for id in Book.ids("ran") {
         if !id.starts_with("${b.id}/") { continue }
         let .Some(r) = find<Ran>("ran", id) else { continue }
         if r.mode != "detached" || (std.sys.Fs.exists(ran_file(r, false)) ?? false) { continue }
-        let d = refresh(b, r) ?? r.clone()
+        let d = if b.pid > 0 { refresh(b, r) ?? r.clone() } else { r.clone() }
         if d.finished == 0 {
             d.status = "lost"
             d.finished = now_ms()
         }
-        write_ran(b, d, part_of(b, "${d.dir}/${d.pid}.log", d.out.saturating_sub(2 * LOUD), 2 * LOUD), part_of(b, "${d.dir}/${d.pid}.err.log", d.err.saturating_sub(2 * LOUD), 2 * LOUD))
+        keep("ran", id, d)
+        if b.pid > 0 && boat_of(b).monitoring { write_ran(b, d, part_of(b, "${d.dir}/${d.pid}.log", d.out.saturating_sub(2 * LOUD), 2 * LOUD), part_of(b, "${d.dir}/${d.pid}.err.log", d.err.saturating_sub(2 * LOUD), 2 * LOUD)) }
     }
 }
 
