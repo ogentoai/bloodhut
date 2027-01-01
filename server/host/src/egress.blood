@@ -1,15 +1,218 @@
 namespace hut.server
 
-/// Gives a machine the rules of its sandbox for where it may go. Called before it begins, and again when they change.
-pub fn connect(b: Box, slot: u64, jail: str) needs { World } fails { Silent } {
+// Where a sandbox may go. Addresses are a matter for Linux alone. Names, a proxy and keys need the gate, and keys also need Caddy,
+// which opens the connections to those sites with a certificate of ours, adds the key, and closes them again on the other side.
+
+/// The processes that guard this network, as one group that can be ended at once.
+priv fn group_of(slot: u64) -> str { "/sys/fs/cgroup/bloodhut/egress-$slot" }
+
+priv fn gate_at(slot: u64) -> str needs { Book } { "${Book.home()}/egress/$slot" }
+
+/// The user of the gate. It is nobody else, and has nothing.
+priv fn guard_of(slot: u64) -> u64 { 500_000 + slot }
+
+/// Gives a machine the rules of its sandbox for where it may go. `again` is for a machine that runs already: then what isn't allowed
+/// any more is cut off, and everything is in force when this comes back.
+pub fn connect(b: Box, slot: u64, again: bool) needs { World } fails { Silent } {
     let n = b.network
-    let _ = jail
-    if n.mode == "open" && n.proxy.len() == 0 && n.rules.len() == 0 { return }
-    if n.mode == "shut" {
-        lay_rules(slot, .Shut)?
+    if n.mode == "open" && n.proxy.len() == 0 && n.rules.len() == 0 {
+        // That is how every network begins.
+        if again {
+            lay_rules(slot, .Open)?
+            end_egress(slot)
+        }
         return
     }
-    fail silent("Names and proxies aren't there yet.")
+    if n.mode == "shut" {
+        lay_rules(slot, .Shut)?
+        end_egress(slot)
+        return
+    }
+    let names: Vec<str> = []
+    let addresses: Vec<str> = []
+    for e in n.allow { if addresses_of(e) is .Some(a) { addresses.push(a) } else { names.push(e.clone()) } }
+    let open = n.mode == "open"
+    let named = names.len() > 0 || n.rules.len() > 0
+    if !named && n.proxy.len() == 0 {
+        lay_rules(slot, .Some { addresses, names: false, sites: false, web: false, all_tcp: false, rest: false })?
+        end_egress(slot)
+        return
+    }
+    // Who lists a name server wants every name.
+    let any = open
+    for a in addresses { if within(a, "1.1.1.1") || within(a, "8.8.8.8") { any = true } }
+    let g = Gate { names: names.clone(), addresses: addresses.clone(), rules: [r.site.clone() for r in n.rules], open, web: n.web, any_name: any, proxy: n.proxy.clone() }
+    if n.rules.len() > 0 { keys(b, slot)? }
+    gate(slot, g)?
+    lay_rules(slot, .Some { addresses, names: named && !open, sites: named, web: n.web, all_tcp: n.proxy.len() > 0, rest: open })?
 }
 
-pub fn end_egress(slot: u64) needs { World } { let _ = slot }
+/// Ends whoever guards this network.
+pub fn end_egress(slot: u64) needs { World } {
+    let g = group_of(slot)
+    if !(std.sys.Fs.exists(g) ?? false) { return }
+    for i in 0..400u64 {
+        // Again and again, because one of them may just have begun another.
+        if i % 20 == 0 { for p in (std.sys.Fs.read_text("$g/cgroup.procs") ?? "").split("\n") { if (std.num.parse_u64(p) ?? 0) > 1 { std.sys.Process.kill(std.num.parse_u64(p) ?? 0, 9) ?? () } } }
+        if drop_folder(g) || !(std.sys.Fs.exists(g) ?? false) { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.Fs.remove_tree(gate_at(slot)) ?? ()
+}
+
+/// Begins a program in the network of a machine, as a user of its own, in the group of that network.
+priv fn begin_there(slot: u64, memory_mb: u64, what: str) needs { World } fails { Silent } {
+    let id = guard_of(slot)
+    let g = group_of(slot)
+    let dir = gate_at(slot)
+    let _ = shell("set -e; mkdir -p $g; echo ${memory_mb}M > $g/memory.max
+( echo 0 > $g/cgroup.procs; exec setsid ip netns exec hut$slot setpriv --reuid $id --regid $id --clear-groups --no-new-privs --bounding-set=-all env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=${sh(dir)} XDG_DATA_HOME=${sh(dir)} XDG_CONFIG_HOME=${sh(dir)} GOMEMLIMIT=64MiB $what ) > ${sh(dir)}/log 2>&1 < /dev/null &")?
+}
+
+priv fn room_there(slot: u64) -> str needs { World } fails { Silent } {
+    let dir = gate_at(slot)
+    std.sys.Fs.make_dir_all(dir) ?? fail silent("There is no room for the gate.")
+    let _ = own(dir, guard_of(slot))
+    dir
+}
+
+/// Puts a file where only the gate reads it.
+priv fn leave(slot: u64, name: str, text: str) needs { World } fails { Silent } {
+    let at = "${gate_at(slot)}/$name"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$at.new"), .Truncate, 0o600) ?? fail silent("There is no room for the gate.")
+    let r = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(_) { fail silent("There is no room for the gate.") }
+    let _ = own("$at.new", guard_of(slot))
+    std.sys.Fs.rename("$at.new", at) ?? fail silent("There is no room for the gate.")
+}
+
+/// Tells the gate its policy. Begins it if it isn't there.
+priv fn gate(slot: u64, g: Gate) needs { World } fails { Silent } {
+    let dir = room_there(slot)?
+    let text = std.json.encode(g)
+    leave(slot, "gate.json", text)?
+    if tell_gate(dir, text) { return }
+    begin_there(slot, 96, "${sh(std.sys.Process.self_path() ?? "bloodhut-server")} gate ${sh(dir)}")?
+    for _ in 0..400u64 {
+        std.sys.Clock.sleep(std.time.millis(5))
+        if tell_gate(dir, text) { return }
+    }
+    fail silent("The gate of this network didn't begin: ${clip((std.sys.Fs.read_text("$dir/log") ?? "").trim(), 300)}")
+}
+
+priv fn tell_gate(dir: str, text: str) -> bool needs { Os, std.sys.Net } {
+    let .Some(fd) = dial("$dir/gate.sock") else { return false }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$text\n")) ?? return false
+    let b = std.bytes.Bytes.new()
+    while !std.bytes.ends_with(b, b"\n") { if (std.sys.Net.recv_upto(fd, mut b, 16) ?? 0) == 0 { return false } }
+    std.bytes.starts_with(b, b"ok")
+}
+
+/// Our own certificate, which signs those of the sites with a rule. It is made once, and its key never leaves this server.
+pub fn certificate() -> str needs { World } fails { Silent } {
+    let dir = "${Book.home()}/ca"
+    let there = std.sys.Fs.read_text("$dir/ca.crt") ?? ""
+    if there.len() > 100 {
+        if Book.get("marks", "ca") is .None { Book.put("marks", "ca", there) }
+        return there
+    }
+    let _ = shell("set -e; umask 077; mkdir -p ${sh(dir)}; cd ${sh(dir)}; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out new.crt -days 3650 -subj '/O=Bloodhut/CN=Bloodhut sandbox rules' -addext basicConstraints=critical,CA:TRUE,pathlen:0 -addext keyUsage=critical,keyCertSign,cRLSign 2> /dev/null; mv new.crt ca.crt")?
+    let text = std.sys.Fs.read_text("$dir/ca.crt") ?? fail silent("There is no certificate for rules. Is openssl installed?")
+    Book.put("marks", "ca", text)
+    text
+}
+
+/// What Caddy has to do for the sites with a rule.
+pub fn keys_config(rules_: Vec<Rule>, opened_: Map<str, str>, proxy: str, dns: Vec<str>) -> str {
+    let sorted: Vec<Rule> = []
+    // An exact name wins over one with a star, and a longer one over a shorter one.
+    for r in rules_ { sorted.push(r.clone()) }
+    sorted.sort_by({ x, y =>
+        let a = if x.site.starts_with("*") { 1u64 } else { 0 }
+        let b = if y.site.starts_with("*") { 1u64 } else { 0 }
+        if a == b { y.site.len().cmp(x.site.len()) } else { a.cmp(b) }
+    })
+    let routes: Vec<str> = []
+    let names: Vec<str> = []
+    for r in sorted {
+        let hosts: Vec<str> = if r.site.starts_with("*.") { [r.site.clone(), r.site[2..].clone()] } else { [r.site.clone()] }
+        for h in hosts { if !names.contains(h) { names.push(h.clone()) } }
+        let set = js()
+        for h in r.heads { set.raw(h.name, quoted([filled(h.value, opened_)])) }
+        let handlers: Vec<str> = []
+        let to = "{http.request.host}:443"
+        let sni = "{http.request.host}"
+        if r.forward.len() > 0 {
+            let rest = r.forward[8..].clone()
+            let cut = rest.find("/") ?? rest.len()
+            let host = rest[..cut].clone()
+            let path = rest[cut..].clone()
+            to = if host.contains(":") { host.clone() } else { "$host:443" }
+            sni = host[..host.find(":") ?? host.len()].clone()
+            set.raw("Host", quoted([host.clone()]))
+            set.raw("X-Forwarded-Host", quoted(["{http.request.host}"]))
+            if path.len() > 1 { handlers.push("{\"handler\":\"rewrite\",\"uri\":${std.json.encode("${if path.ends_with("/") { path[..path.len() - 1].clone() } else { path }}{http.request.uri}")}}") }
+        }
+        let gone: Vec<str> = ["X-Forwarded-For", "X-Forwarded-Proto", "Via"]
+        if r.forward.len() == 0 { gone.push("X-Forwarded-Host") }
+        let way = js()
+        way.s("protocol", "http")
+        way.raw("versions", "[\"1.1\"]")
+        way.raw("tls", "{\"server_name\":${std.json.encode(sni)}}")
+        way.raw("resolver", "{\"addresses\":${quoted(["udp/$d:53" for d in dns])}}")
+        way.raw("dial_timeout", "15000000000")
+        if proxy.len() > 0 { way.raw("network_proxy", "{\"from\":\"url\",\"url\":${std.json.encode(proxy)}}") }
+        handlers.push("{\"handler\":\"reverse_proxy\",\"flush_interval\":-1,\"transport\":${way.end()},\"upstreams\":[{\"dial\":${std.json.encode(to)}}],\"headers\":{\"request\":{\"delete\":${quoted(gone)},\"set\":${set.end()}}}}")
+        routes.push("{\"match\":[{\"host\":${quoted(hosts)}}],\"handle\":${list(handlers)},\"terminal\":true}")
+    }
+    routes.push("{\"handle\":[{\"handler\":\"static_response\",\"status_code\":403,\"body\":\"agent37: {http.request.host} has no rule here, and this connection was opened for a site that has one.\\n\"}]}")
+    let oops = "{\"routes\":[{\"handle\":[{\"handler\":\"static_response\",\"status_code\":502,\"body\":\"agent37: {http.request.host} can't be reached: {http.error.message}\\n\"}]}]}"
+    "{\"admin\":{\"listen\":\"unix/caddy.sock|0600\",\"config\":{\"persist\":false}},\"logging\":{\"logs\":{\"default\":{\"level\":\"ERROR\"}}},\"storage\":{\"module\":\"file_system\",\"root\":\"store\"},\"apps\":{\"pki\":{\"certificate_authorities\":{\"hut\":{\"install_trust\":false,\"root\":{\"certificate\":\"ca.crt\",\"private_key\":\"ca.key\",\"format\":\"pem_file\"}}}},\"tls\":{\"certificates\":{\"automate\":${quoted(names)}},\"automation\":{\"policies\":[{\"subjects\":${quoted(names)},\"issuers\":[{\"module\":\"internal\",\"ca\":\"hut\",\"sign_with_root\":true,\"lifetime\":2592000000000000}]}]}},\"http\":{\"grace_period\":600000000000,\"servers\":{\"keys\":{\"listen\":[\"127.0.0.1:$KEYS\"],\"protocols\":[\"h1\"],\"automatic_https\":{\"disable_redirects\":true},\"tls_connection_policies\":[{}],\"routes\":${list(routes)},\"errors\":$oops}}}}}"
+}
+
+/// A value in which saved keys are named.
+pub fn filled(v: str, opened_: Map<str, str>) -> str {
+    let out = ""
+    let rest = v.clone()
+    while (try rest.find("{{")) is .Ok(at) {
+        let end = rest.find("}}") ?? break
+        if end < at { break }
+        out.push(rest[..at])
+        out.push(opened_.lookup(rest[at + 2..end].trim()) ?? "")
+        rest = rest[end + 2..].clone()
+    }
+    out.push(rest)
+    // A brace would mean something to Caddy.
+    std.text.join(out.split("{"), "\\{")
+}
+
+/// Begins Caddy for the sites with a rule, or gives the one that runs its new rules. Connections that are open stay open then.
+priv fn keys(b: Box, slot: u64) needs { World } fails { Silent } {
+    let dir = room_there(slot)?
+    let _ = certificate()?
+    for f in ["ca.crt", "ca.key"] { leave(slot, f, std.sys.Fs.read_text("${Book.home()}/ca/$f") ?? "")? }
+    let opened_: Map<str, str> = Map.new()
+    for s in every<Secret>("secrets") { if s.home == b.home { opened_.insert(s.name.clone(), s.value.clone()) } }
+    leave(slot, "caddy.json", keys_config(b.network.rules, opened_, b.network.proxy, ["1.1.1.1", "8.8.8.8"]))?
+    let load_ = "curl -sS -f -m 15 --unix-socket ${sh(dir)}/caddy.sock -H 'Content-Type: application/json' -H 'Host: 127.0.0.1' --data-binary @${sh(dir)}/caddy.json http://127.0.0.1/load"
+    if std.sys.Fs.exists("$dir/caddy.sock") ?? false { if (try shell(load_)) is .Ok(_) { return } }
+    begin_there(slot, 320, "sh -c 'cd ${sh(dir)} && exec ${sh("${Book.set().kit}/caddy")} run --config caddy.json'")?
+    for _ in 0..600u64 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        if (try shell("ss -Hltn -N hut$slot 'sport = :$KEYS' | grep -q .")) is .Ok(_) { return }
+    }
+    fail silent("The program that adds keys didn't begin: ${clip((std.sys.Fs.read_text("$dir/log") ?? "").trim(), 400)}")
+}
+
+test "what Caddy is told" {
+    let saved: Map<str, str> = Map.new()
+    saved.insert("KEY", "sk-1")
+    assert filled("Bearer {{KEY}}", saved) == "Bearer sk-1" && filled("plain", saved) == "plain" && filled("{{ KEY }}x{{NO}}", saved) == "sk-1x"
+    let c = keys_config([Rule { site: "*.a.com", heads: [Pair { name: "X", value: "{{KEY}}" }] }, Rule { site: "b.a.com", forward: "https://relay.dev/x" }], saved, "", ["1.1.1.1"])
+    let v = std.json.Value.parse(c)?
+    assert v.is_object()
+    // The exact name comes first.
+    assert (c.find("b.a.com") ?? 0) < (c.find("*.a.com") ?? 0) && c.contains("sk-1") && c.contains("/x{http.request.uri}")
+}

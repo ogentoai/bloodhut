@@ -324,6 +324,20 @@ pub fn import_image(home: str, name: str, ref_: str, logins: Map<str, str>, abou
     fail fault(502, "image_ingest_failed", "The image took too long to copy.")
 }
 
+/// The builder comes with the server, and is a template like any other. Another one in the kit takes its place.
+pub fn know_builder() needs { World } fails { Silent } {
+    let at = "${Book.set().kit}/builder.disk"
+    let s = std.sys.Fs.stat(at) ?? fail silent("$at isn't there, so this server can't make templates.")
+    let disk = "system/builder-${s.len}-${s.modified.ns / 1_000_000_000}"
+    let old = find<Template>(TEMPLATES, "system/$BUILDER")
+    if old is .Some(t) && t.newest() is .Some(r) && r.image.disk == disk && (std.sys.Fs.exists("${image_at(disk)}/system") ?? false) { return }
+    let _ = shell("set -e; mkdir -p ${sh(image_at(disk))}; cp --sparse=always --reflink=auto ${sh(at)} ${sh(image_at(disk))}/system")?
+    let now = now_s()
+    let image = Image { disk: disk.clone(), argv: ["dockerd", "-H", "unix:///var/run/docker.sock"], user: "root", folder: "/data" }
+    keep(TEMPLATES, "system/$BUILDER", Template { home: "system", name: BUILDER, created: now, updated: now, revisions: [Revision { n: 1, image, created: now }] })
+    if old is .Some(t) { for r in t.revisions { if r.image.disk != disk { std.sys.Fs.remove_tree(image_at(r.image.disk)) ?? () } } }
+}
+
 /// Takes the next build that waits, and does it. False if none waits.
 pub fn do_build() -> bool needs { World } {
     for b in every<Build>("builds") {
@@ -348,15 +362,15 @@ pub fn do_build() -> bool needs { World } {
     false
 }
 
-/// What runs in the builder. It gets its parts as files in /work, and leaves the disk and what the image says there.
+/// What runs in the builder. It gets its parts as files in /data/work, and leaves the disk and what the image says there.
 priv const MAKE: str = "set -eu
-cd /work; mkdir -p out ctx; export DOCKER_CONFIG=/work/login DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain
+cd /data/work; mkdir -p out ctx; export DOCKER_CONFIG=/data/work/login DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain
 i=0; until docker info > /dev/null 2>&1; do i=$$((i+1)); [ $$i -lt 300 ] || { echo 'Docker did not start.'; exit 90; }; sleep 0.1; done
 if [ -f ref ]; then
   docker pull --platform linux/amd64 \"$$(cat ref)\" || exit 91
   docker tag \"$$(cat ref)\" hut-out
 else
-  gzip -t context 2> /dev/null && tar xzf context -C ctx 2> /work/tar.log || { echo 'The build context is not a gzipped tar file.'; exit 92; }
+  gzip -t context 2> /dev/null && tar xzf context -C ctx 2> /data/work/tar.log || { echo 'The build context is not a gzipped tar file.'; exit 92; }
   [ -f ctx/Dockerfile ] || { echo 'There is no Dockerfile at the root of the build context.'; exit 93; }
   set --; for s in secrets/*; do [ -f \"$$s\" ] && set -- \"$$@\" --secret \"id=$$(basename $$s),src=$$s\"; done
   docker build --platform linux/amd64 --network host -t hut-out \"$$@\" ctx || exit 94
@@ -364,15 +378,15 @@ fi
 [ \"$$(docker image inspect -f '{{.Os}}/{{.Architecture}}' hut-out)\" = linux/amd64 ] || { echo 'The image is not for linux/amd64.'; exit 95; }
 size=$$(docker image inspect -f '{{.Size}}' hut-out); [ $$size -le 15000000000 ] || { echo \"The image is $$size bytes.\"; exit 96; }
 docker image inspect hut-out > out/image.json
-echo 'Writing the disk'
-id=$$(docker create hut-out hut); low=$$(docker inspect -f '{{.GraphDriver.Data.LowerDir}}' $$id); up=$$(docker inspect -f '{{.GraphDriver.Data.UpperDir}}' $$id)
-mkdir -p /work/root; mount -t overlay -o ro,lowerdir=$$up:$$low overlay /work/root
+echo 'Writing the disk, after' $$(cut -d' ' -f1 /proc/uptime) s
+id=$$(docker create hut-out hut); up=$$(docker inspect -f '{{.GraphDriver.Data.UpperDir}}' $$id); up=$${up%/diff}
+# By their short names, because Linux takes no more than a page of them.
+mkdir -p /data/work/root; cd /data/docker/overlay2; mount -t overlay -o ro,lowerdir=$${up##*/}/diff:$$(cat $$up/lower) overlay /data/work/root; cd /data/work
 cat root/etc/passwd > out/passwd 2> /dev/null || true
 need=$$(du -s -B1048576 --apparent-size root | cut -f1); inodes=$$(( $$(find root | wc -l) + 655360 ))
 truncate -s $$(( need * 11 / 10 + 10240 + 256 ))M out/disk
 mkfs.ext4 -q -F -m 0 -N $$inodes -E lazy_itable_init=1,lazy_journal_init=1 -d root out/disk
-umount root; docker rm $$id > /dev/null
-echo \"$$(( need * 11 / 10 + 10240 + 256 ))\" > out/size
+umount root; docker container prune -f > /dev/null; docker image prune -f > /dev/null; docker builder prune -f --max-used-space 30gb > /dev/null 2>&1 || true
 "
 
 /// Makes one image in a builder. Gives the number of the new version and the digest of the image.
@@ -384,7 +398,7 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
     let .Some(r) = t.newest() else { fail fault(503, "try_again", "The builder isn't ready yet.") }
     let s = strength()
     let room = most_memory().saturating_sub(awake())
-    let box_ = Box { id: word_of(10), home: "system", status: "", template: BUILDER, image: r.image.clone(), kind: "vm", mount: "/var/lib/docker", cpu: std.num.clamp(s.cpus / 2, 2, 8), memory: std.num.clamp(room, 2, 8), disk: 80, created: now_s(), name: "builder for ${b.name}", boat: .None }
+    let box_ = Box { id: word_of(10), home: "system", status: "", template: BUILDER, image: r.image.clone(), kind: "vm", mount: "/data", cpu: std.num.clamp(s.cpus / 2, 2, 8), memory: std.num.clamp(room, 2, 8), disk: 80, created: now_s(), name: "builder for ${b.name}", boat: .None }
     // What was built before is still there for the next time. Two at once each begin with the same.
     let from = "${Book.home()}/disks/.build-${box_.id}"
     defer std.sys.Fs.remove_tree(from) ?? ()
@@ -398,14 +412,14 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
     defer { let _ = try delete(box1.id) }
     let talk = talk_of(Book.home(), box1.jail)
     try {
-        send_text(talk, "/work/make.sh", MAKE)?
-        for k in b.secrets.keys_view() { send_text(talk, "/work/secrets/$k", b.secrets.lookup(k) ?? "")? }
+        send_text(talk, "/data/work/make.sh", MAKE)?
+        for k in b.secrets.keys_view() { send_text(talk, "/data/work/secrets/$k", b.secrets.lookup(k) ?? "")? }
         let auths = js()
         for k in b.logins.keys_view() { auths.raw(k, "{\"auth\":\"${b.logins.lookup(k) ?? ""}\"}") }
-        send_text(talk, "/work/login/config.json", "{\"auths\":${auths.end()}}")?
-        if b.ref_.len() > 0 { send_text(talk, "/work/ref", b.ref_)? } else { send_file(talk, "$at/context", "/work/context")? }
+        send_text(talk, "/data/work/login/config.json", "{\"auths\":${auths.end()}}")?
+        if b.ref_.len() > 0 { send_text(talk, "/data/work/ref", b.ref_)? } else { send_file(talk, "$at/context", "/data/work/context")? }
     } catch { Silent { why } => fail fault(500, "internal_error", "The files of this build couldn't be moved: $why") }
-    let e = run_in(box1, hut.wire.Exec { argv: ["sh", "/work/make.sh"], user: "root" }, [], 2_700_000, { _k, d => (try std.sys.Fs.write_all(log, d)).is_ok() })?
+    let e = run_in(box1, hut.wire.Exec { argv: ["sh", "/data/work/make.sh"], user: "root" }, [], 2_700_000, { _k, d => (try std.sys.Fs.write_all(log, d)).is_ok() })?
     if e.late { fail fault(504, "build_timeout", "The build ran past the 45-minute limit.") }
     let last = last_line("${e.out.text()}\n${e.err.text()}")
     match e.code {
@@ -422,18 +436,19 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
     let disk = "${b.home}/$mark"
     let to = image_at(disk)
     try {
-        let facts = fetch(talk, "/work/out/image.json", 1 << 22)?
-        let passwd = fetch(talk, "/work/out/passwd", 1 << 20) catch { Silent { .. } => [] }
+        let facts = fetch(talk, "/data/work/out/image.json", 1 << 22)?
+        let passwd = fetch(talk, "/data/work/out/passwd", 1 << 20) catch { Silent { .. } => [] }
         std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for the image.")
         // Most of the disk is empty, and that weighs nothing this way.
         let z = std.sys.Fs.open("$to/disk.zst", .Truncate) ?? fail silent("There is no room for the image.")
-        let c = run_in(box1, hut.wire.Exec { argv: ["sh", "-c", "zstd -q -1 -T0 -c /work/out/disk; rm /work/out/disk"], user: "root" }, [], 1_200_000, { k, d => k != 'o' || (try std.sys.Fs.write_all(z, d)).is_ok() }) catch { Fault { why, .. } => {
+        let c = run_in(box1, hut.wire.Exec { argv: ["sh", "-c", "tar -cS -C /data/work/out disk | zstd -q -1 -T0; rm /data/work/out/disk"], user: "root" }, [], 1_200_000, { k, d => k != 'o' || (try std.sys.Fs.write_all(z, d)).is_ok() }) catch { Fault { why, .. } => {
             std.sys.Fs.close_quiet(move z)
             fail silent(why)
         } }
         std.sys.Fs.close_quiet(move z)
         if c.code != 0 { fail silent("The disk couldn't be packed: ${clip(c.err.text(), 300)}") }
-        let _ = shell("set -e; zstd -q -d --sparse -f ${sh(to)}/disk.zst -o ${sh(to)}/system; rm ${sh(to)}/disk.zst")?
+        // Somebody else's commands ran in there, so only this one file is taken, and only if it is a real file.
+        let _ = shell("set -e; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; mv disk system; rm disk.zst")?
         let image = image_from(facts, std.text.from_utf8_lossy(passwd), disk, if b.ref_.len() > 0 { b.ref_.clone() } else { "" })?
         // The next build may use what this one made.
         let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 20 }, 30_000)?

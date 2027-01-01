@@ -93,6 +93,7 @@ pub fn furnish(g: hut.wire.Go) needs { Sys } fails { Trouble } {
             }
         }
     }
+    grow(g.mount)
     for d in ["dev", "proc", "sys", "tmp", "etc", "root", ".hut"] { folder("$ROOT/$d", if d == "tmp" { 0o1777 } else if d == "root" { 0o700 } else { 0o755 }) }
     if !mount("hut", "$ROOT/.hut", "tmpfs", 2, "mode=755,size=32m") { fail trouble("There is no memory for the tools.") }
     for d in ["bin", "etc", "ca", "empty"] { folder("$ROOT/.hut/$d", 0o755) }
@@ -180,11 +181,31 @@ pub fn move_in() -> bool needs { Sys } {
     ok
 }
 
-/// The disks grew on the server. The file systems follow while they are in use.
-pub fn grow(data: bool) needs { Sys } {
-    let _ = run(["$TOOLS/bin/resize2fs", "/dev/vdb"])
-    if data { let _ = run(["$TOOLS/bin/resize2fs", "/dev/vdc"]) }
+/// The disks may be larger than the file systems on them. Those follow while they are in use, and Linux does that by itself.
+pub fn grow(data: str) needs { Sys } {
+    fill("vdb", ROOT)
+    if data.len() > 1 { fill("vdc", "$ROOT$data") }
 }
+
+priv fn fill(disk: str, at: str) needs { Sys } {
+    let fd = open("/dev/$disk", 0, 0)
+    let head: [u8; 1536] = [0; 1536]
+    let n = Sys.read(fd, mut head)
+    let _ = Sys.close(fd)
+    if n < 1536 { return }
+    // The head of the file system says how many blocks it has, in two halves, and how large a block is.
+    let blocks = word_at(head, 1028) | word_at(head, 1360) << 32
+    let want = size_of(disk) / (1024 << std.num.min(word_at(head, 1048), 6))
+    if want <= blocks { return }
+    let size = std.bytes.Bytes.new()
+    size.push_u64_le(want)
+    let dir = open(at, 0, 0)
+    // EXT4_IOC_RESIZE_FS
+    let _ = Sys.ask_with(dir, 0x4008_6610, size.view_of())
+    let _ = Sys.close(dir)
+}
+
+priv fn word_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24 }
 
 /// Writes everything down and holds the file systems still, or lets them go on.
 pub fn hold(still: bool, data: str) needs { Sys } {

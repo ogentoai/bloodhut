@@ -8,6 +8,9 @@ pub fn disks_of(id: str) -> str needs { Book } { "${Book.home()}/disks/$id" }
 /// The folder with the disk of an image, or of a snapshot.
 pub fn image_at(disk: str) -> str needs { Book } { "${Book.home()}/templates/$disk" }
 
+/// Our copy of the kit, on the same file system as the disks. Machines use its files under names of their own.
+pub fn kit_at() -> str needs { Book } { "${Book.home()}/kit/${Book.get("marks", "kit") ?? "0"}" }
+
 priv fn seed_at(cpu: u64, memory: u64) -> str needs { Book } { "${Book.home()}/seeds/${Book.get("marks", "kit") ?? "0"}-$cpu-$memory" }
 
 /// So much memory sandboxes that are awake may have together, in GB.
@@ -97,8 +100,8 @@ priv fn begin_machine(b: Box, memory: Option<str>) needs { World } fails { Silen
         x.runs += 1
         x.pid = 0
     })
-    connect(b, slot, jail)?
-    let kit = Book.set().kit
+    connect(b, slot, false)?
+    let kit = kit_at()
     let disks: Vec<(str, str)> = [("$kit/tools", "tools"), ("$at/system", "system"), ("$at/data", "data")]
     let start = Start { jail: jail.clone(), slot, cpu: b.cpu, memory_mb: b.memory * 1024, files: disks, writes: ["system", "data"] }
     let seed = seed_at(b.cpu, b.memory)
@@ -160,6 +163,20 @@ pub fn settle_down(id: str) needs { World } {
     drop_machine(id)
 }
 
+/// Saves the memory of a machine that stands still, as `saved` in its jail. Firecracker only writes what changed since it did this the
+/// last time. So that goes over a copy of what was saved then, or of what the machine began with.
+priv fn save_over(b: Box) needs { World } fails { Silent } {
+    let root = jail_of(Book.home(), b.jail)
+    for from in ["saved", "memory"] {
+        if !(std.sys.Fs.exists("$root/$from") ?? false) { continue }
+        clone_file("$root/$from", "$root/new-memory")?
+        let _ = own("$root/new-memory", user_of(b.slot))
+        break
+    }
+    save(Book.home(), b.jail)?
+    std.sys.Fs.rename("$root/new-memory", "$root/saved") ?? fail silent("The memory can't be kept.")
+}
+
 /// Saves the memory of a sandbox and lets go of its machine. Gives what it said if that didn't work, and then it runs on.
 pub fn doze(id: str) needs { World } fails { Silent } {
     let .Some(b) = box(id) else { fail silent("It is gone.") }
@@ -167,15 +184,10 @@ pub fn doze(id: str) needs { World } fails { Silent } {
     let root = jail_of(home, b.jail)
     stand_still(home, b.jail)?
     try {
-        // Only what is in memory gets written. The rest is in the file that this machine began with.
-        if std.sys.Fs.exists("$root/memory") ?? false {
-            clone_file("$root/memory", "$root/new-memory")?
-            let _ = own("$root/new-memory", user_of(b.slot))
-        }
-        save(home, b.jail)?
+        save_over(b)?
         let at = disks_of(id)
-        std.sys.Fs.rename("$root/new-memory", "$at/memory") ?? fail silent("The memory can't be kept.")
         std.sys.Fs.rename("$root/new-state", "$at/state") ?? fail silent("The memory can't be kept.")
+        std.sys.Fs.rename("$root/saved", "$at/memory") ?? fail silent("The memory can't be kept.")
     } catch { Silent { why } => {
         let _ = try go_on(home, b.jail)
         fail silent(why)
@@ -205,7 +217,7 @@ pub fn rouse(id: str) needs { World } fails { Fault } {
             return
         } catch { Silent { why: w } => {
             why = w
-            note("${id}: its memory can't be used: $w")
+            note("${id}: its memory can't be used: $w ${last_words((box(id) ?? b).jail)}")
             drop_machine(id)
         } }
     }
@@ -237,14 +249,10 @@ pub fn copy_alive(b: Box, to: str) needs { World } fails { Silent } {
     std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for a copy.")
     stand_still(home, b.jail)?
     let r: Result<(), Silent> = try {
-        if std.sys.Fs.exists("$root/memory") ?? false {
-            clone_file("$root/memory", "$root/new-memory")?
-            let _ = own("$root/new-memory", user_of(b.slot))
-        }
-        save(home, b.jail)?
+        save_over(b)?
         clone_file("$at/system", "$to/system")?
         clone_file("$at/data", "$to/data")?
-        std.sys.Fs.rename("$root/new-memory", "$to/memory") ?? fail silent("The memory can't be kept.")
+        clone_file("$root/saved", "$to/memory")?
         std.sys.Fs.rename("$root/new-state", "$to/state") ?? fail silent("The memory can't be kept.")
     }
     let _ = try go_on(home, b.jail)
@@ -265,7 +273,7 @@ pub fn plant(cpu: u64, memory: u64) needs { World } fails { Silent } {
     let pid: u64 = 0
     let r: Result<(), Silent> = try {
         for d in ["system", "data"] { clone_file("$home/blanks/none", "$dir/$d")? }
-        let kit = Book.set().kit
+        let kit = kit_at()
         pid = boot(Start { jail: jail.clone(), slot, cpu, memory_mb: memory * 1024, files: [("$kit/tools", "tools"), ("$kit/kernel", "kernel"), ("$kit/agent", "agent"), ("$dir/system", "system"), ("$dir/data", "data")], writes: ["system", "data"] })?
         wait_for_agent(talk_of(home, jail), jail, pid)?
         // What Linux still does by itself after its start is done by then.

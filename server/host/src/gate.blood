@@ -1,0 +1,793 @@
+namespace hut.server
+
+// The gate: one small process in the network of a machine whose policy is about names, or that has a proxy or keys of its own. Linux
+// sends it every question for a name and every connection that needs a thought, and only it gets any further. It reads the name of a
+// site from the first words of a connection, and never what comes after.
+
+/// What the gate has to know. It gets this at its start, and again over its socket when the policy changes.
+@derive(std.Json)
+pub struct Gate {
+    /// Sites that may be reached over HTTPS, `*.` included, and with `web` also over HTTP.
+    pub names: Vec<str> = []
+    /// Ranges of addresses that may be reached.
+    pub addresses: Vec<str> = []
+    /// Sites with a rule. They go to the program that adds the keys.
+    pub rules: Vec<str> = []
+    /// Everything that isn't named may pass too.
+    pub open: bool = false
+    pub web: bool = false
+    /// Every name may be looked up, and not only those on the list.
+    pub any_name: bool = false
+    /// Where everything leaves through, as a URL.
+    pub proxy: str = ""
+    pub dns: Vec<str> = ["1.1.1.1", "8.8.8.8"]
+}
+
+/// Where the program that adds keys listens, in the same network.
+pub const KEYS: u16 = 5355
+/// So many connections a machine can have open at once through its gate.
+priv const MANY: u64 = 1024
+
+/// Is this site on the list? A star stands for the name itself and everything below it, or only one step below it with `near`.
+pub fn is_listed(list: Vec<str>, name: str, near: bool) -> bool {
+    for l in list {
+        if l == name { return true }
+        if !l.starts_with("*.") { continue }
+        let base = l[2..].clone()
+        if name == base { return true }
+        if name.ends_with(".$base") && (!near || !name[..name.len() - base.len() - 1].contains(".")) { return true }
+    }
+    false
+}
+
+/// What the first bytes of a connection say about where it goes.
+pub enum Word {
+    Name(str)
+    /// It says nothing about that.
+    Nothing
+    /// Not all of it is here yet.
+    More
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { b[at].to_u64() << 8 | b[at + 1].to_u64() } }
+
+/// Reads the name of the site from the hello of TLS.
+pub fn hello(b: [u8]) -> Word {
+    if b.len() == 0 { return .More }
+    if b[0] != 22 { return .Nothing }
+    // The hello may be cut into several records.
+    let all = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 5 <= b.len() {
+        if b[at] != 22 { return .Nothing }
+        let n = be16(b, at + 3)
+        all.push_bytes(b[at + 5..std.num.min(at + 5 + n, b.len())])
+        at += 5 + n
+    }
+    let h = all.view_of()
+    if h.len() < 4 { return .More }
+    if h[0] != 1 { return .Nothing }
+    let size = h[1].to_u64() << 16 | be16(h, 2)
+    if size > 65_536 { return .Nothing }
+    if h.len() < 4 + size { return if b.len() > 70_000 { .Nothing } else { .More } }
+    // Version and random, then three lists: the session, the ciphers, the compressions. Then the extensions.
+    let i: u64 = 4 + 34
+    if i >= h.len() { return .Nothing }
+    i += 1 + h[i].to_u64()
+    i += 2 + be16(h, i)
+    if i >= h.len() { return .Nothing }
+    i += 1 + h[i].to_u64()
+    let end = std.num.min(i + 2 + be16(h, i), h.len())
+    i += 2
+    while i + 4 <= end {
+        let kind = be16(h, i)
+        let n = be16(h, i + 2)
+        i += 4
+        if kind == 0 && n > 5 && i + n <= end {
+            // A list with names, of which only the first kind exists.
+            let long = be16(h, i + 3)
+            if h[i + 2] != 0 || i + 5 + long > end { return .Nothing }
+            return named(std.text.from_utf8_lossy(h[i + 5..i + 5 + long]))
+        }
+        i += n
+    }
+    .Nothing
+}
+
+priv fn named(raw: str) -> Word { if site_of(raw) is .Some(s) && !s.starts_with("*") { .Name(s) } else { .Nothing } }
+
+/// Reads the name of the site from a request of HTTP.
+pub fn host_line(b: [u8]) -> Word {
+    let end = std.bytes.find(b, 0, b.len(), b"\r\n\r\n")
+    if end >= b.len() { return if b.len() > HEAD { .Nothing } else { .More } }
+    for line in std.text.from_utf8_lossy(b[..end]).split("\r\n") {
+        if !small(line).starts_with("host:") { continue }
+        let v = line[5..].trim()
+        return named(v[..v.find(":") ?? v.len()])
+    }
+    .Nothing
+}
+
+/// A question for a name, and the same question written by ourselves: nothing else that somebody put into it gets out.
+pub struct Question { pub id: u64, pub name: str, pub kind: u64, pub end: u64 }
+
+pub fn question(b: [u8]) -> Option<Question> {
+    // One question, and really a question.
+    if b.len() < 17 || b[2] & 0x80 != 0 || be16(b, 4) != 1 { return .None }
+    let name = ""
+    let i: u64 = 12
+    while true {
+        if i >= b.len() { return .None }
+        let n = b[i].to_u64()
+        if n == 0 { break }
+        if n > 63 || i + 1 + n > b.len() || name.len() > 253 { return .None }
+        if name.len() > 0 { name.push(".") }
+        name.push(small(std.text.from_utf8_lossy(b[i + 1..i + 1 + n])))
+        i += 1 + n
+    }
+    if i + 5 > b.len() { return .None }
+    .Some(Question { id: be16(b, 0), name, kind: be16(b, i + 1), end: i + 5 })
+}
+
+/// Writes a question for a name.
+pub fn ask_name(id: u64, name: str, kind: u64) -> std.bytes.Bytes {
+    let q = std.bytes.Bytes.with_capacity(name.len() + 40)
+    q.push_u16_be(id.to_u16())
+    q.push_u16_be(0x0100)
+    q.push_u16_be(1)
+    q.push_u32_be(0)
+    q.push_u16_be(1)
+    for l in name.split(".") {
+        if l.len() == 0 { continue }
+        q.push_byte(l.len().to_u8())
+        q.push_str(l)
+    }
+    q.push_byte(0)
+    q.push_u16_be(kind.to_u16())
+    q.push_u16_be(1)
+    // We take longer answers than people did in 1987.
+    q.push_byte(0)
+    q.push_u16_be(41)
+    q.push_u16_be(1232)
+    q.push_u32_be(0)
+    q.push_u16_be(0)
+    q
+}
+
+/// Says that there is no such name.
+priv fn no_such(b: [u8], end: u64) -> std.bytes.Bytes {
+    let r = std.bytes.Bytes.with_capacity(end)
+    r.push_bytes(b[..2])
+    r.push_u16_be(0x8183)
+    r.push_u16_be(1)
+    r.push_u32_be(0)
+    r.push_u16_be(0)
+    r.push_bytes(b[12..end])
+    r
+}
+
+/// The addresses in an answer, and for how many seconds they are good.
+pub fn addresses_in(b: [u8]) -> (Vec<u32>, u64) {
+    let out: Vec<u32> = []
+    let least: u64 = 300
+    if b.len() < 12 { return (out, 5) }
+    let i: u64 = 12
+    for _ in 0..be16(b, 4) { i = past_name(b, i) + 4 }
+    for _ in 0..be16(b, 6) {
+        i = past_name(b, i)
+        if i + 10 > b.len() { break }
+        let n = be16(b, i + 8)
+        if be16(b, i) == 1 && n == 4 && i + 14 <= b.len() {
+            out.push((be16(b, i + 10) << 16 | be16(b, i + 12)).to_u32())
+            least = std.num.min(least, be16(b, i + 4) << 16 | be16(b, i + 6))
+        }
+        i += 10 + n
+    }
+    (out, std.num.max(least, 5))
+}
+
+priv fn past_name(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let n = b[i].to_u64()
+        if n == 0 { return i + 1 }
+        // A name can end with a pointer to where it was said before.
+        if n >= 192 { return i + 2 }
+        i += 1 + n
+    }
+    b.len()
+}
+
+/// How far a connection has come.
+priv enum Phase { Sniff, Lookup, Connect, Greet, Login, Through, Bytes }
+
+/// A connection from the machine, and the one that we made for it.
+priv struct Wire {
+    inner: i32
+    outer: i32 = -1
+    phase: Phase
+    ip: u32
+    port: u16
+    name: str = ""
+    /// Why it may pass: 'n' for its name, 'a' for its address, 'o' because all is open, 'r' to get its keys, 'd' for a question.
+    why: u8 = 0
+    up: std.bytes.Bytes
+    down: std.bytes.Bytes
+    /// What the proxy says before we are through.
+    part: std.bytes.Bytes
+    since: u64
+    inner_over: bool = false
+    outer_over: bool = false
+    wants: u64 = 0
+}
+
+priv struct Asked { name: str, kind: u64, from: Option<std.sys.SocketAddr>, id: u64, at: u64, tries: u64 }
+
+priv struct Guard {
+    set: Gate
+    ear: std.sys.Poller
+    wires: Map<u64, Wire> = Map.new()
+    next: u64 = 1000
+    asked: Map<u64, Asked> = Map.new()
+    known: Map<str, (Vec<u32>, u64)> = Map.new()
+    number: u64 = 1
+    out: i32 = -1
+    inside: i32 = -1
+}
+
+/// Runs the gate. It never comes back, unless it can't begin.
+pub fn guard(dir: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Process, Os } {
+    std.sys.Process.ignore_sigpipe()
+    let text = std.sys.Fs.read_text("$dir/gate.json") ?? return 1
+    let set = std.json.decode<Gate>(text) ?? return 1
+    let here = std.sys.Ipv4Addr.from_bits(0)
+    let door = std.sys.Net.listen(std.sys.SocketAddr.v4(here, 5354), std.sys.ListenOptions { backlog: 512 }) ?? return 2
+    defer std.sys.Net.close_quiet(move door)
+    let names = std.sys.Net.listen(std.sys.SocketAddr.v4(here, 5353), std.sys.ListenOptions {}) ?? return 2
+    defer std.sys.Net.close_quiet(move names)
+    let inside = std.sys.Net.socket(.V4, .Datagram) ?? return 2
+    defer std.sys.Net.close_quiet(move inside)
+    std.sys.Net.bind(inside, std.sys.SocketAddr.v4(here, 5353)) ?? return 2
+    let out = std.sys.Net.socket(.V4, .Datagram) ?? return 2
+    defer std.sys.Net.close_quiet(move out)
+    std.sys.Net.bind(out, std.sys.SocketAddr.v4(here, 0)) ?? return 2
+    let talk = std.sys.Unix.listen_with_mode("$dir/gate.sock", 16, 0o600) ?? return 2
+    defer std.sys.Net.close_quiet(move talk)
+    let ear = std.sys.Poll.open() ?? return 2
+    for f in [door.borrow().raw_fd(), names.borrow().raw_fd(), inside.borrow().raw_fd(), out.borrow().raw_fd(), talk.borrow().raw_fd()] { still(f) }
+    let g = Guard { set, ear, out: out.borrow().raw_fd(), inside: inside.borrow().raw_fd(), number: be16(std.sys.Random.bytes(2) ?? [7, 7], 0) }
+    for w in [(door.borrow().raw_fd(), 1u64), (names.borrow().raw_fd(), 2), (inside.borrow().raw_fd(), 3), (out.borrow().raw_fd(), 4), (talk.borrow().raw_fd(), 5)] { std.sys.Poll.register(mut g.ear, w.0, std.sys.Token { raw: w.1 }, std.sys.Interest.of(.Readable)) ?? return 2 }
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(262_144)
+    let swept: u64 = 0
+    while true {
+        let _ = std.sys.Poll.wait(mut g.ear, mut events, .Some(1_000_000_000)) ?? 0
+        let now = now_ms()
+        for e in events {
+            match e.token.raw {
+                1 => while take_one(door) is .Some(raw) { g.welcome(raw, now) }
+                2 => while take_one(names) is .Some(raw) { g.add(Wire { inner: raw, phase: .Sniff, ip: 0, port: 53, why: 'd', up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), since: now }) }
+                3 => g.asked_for(mut buf, now)
+                4 => g.told(mut buf, now)
+                5 => while (try std.sys.Unix.accept(talk)) is .Ok(fd) { g.listen_to_server(move fd) }
+                _ => {
+                    let key = e.token.raw / 2
+                    let .Some(w) = g.wires.remove(key) else { continue }
+                    if g.step(key, mut w, e, mut buf, now) {
+                        g.look(key, mut w)
+                        g.wires.insert(key, w)
+                    } else { w.drop_it() }
+                }
+            }
+        }
+        if now > swept + 1000 {
+            swept = now
+            g.sweep(now)
+        }
+    }
+    0
+}
+
+priv fn still(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn take_one(l: std.os.Fd) -> Option<i32> needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(l) else { return .None }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    .Some(std.os.into_raw(move fd))
+}
+
+priv fn Wire.drop_it(w: Wire) needs { std.sys.Net } {
+    hang_up(w.inner)
+    hang_up(w.outer)
+}
+
+/// Puts a new connection on the list, and begins to listen to it.
+priv fn Guard.add(mut g: Guard, w: Wire) needs { std.sys.Poll, std.sys.Net } {
+    if g.wires.len() >= MANY {
+        w.drop_it()
+        return
+    }
+    g.next += 1
+    if (try std.sys.Poll.register(mut g.ear, w.inner, std.sys.Token { raw: g.next * 2 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        w.drop_it()
+        return
+    }
+    g.wires.insert(g.next, Wire { wants: 1, ..w.clone() })
+}
+
+/// Somebody in the machine wants to go somewhere. Linux remembers where.
+priv fn Guard.welcome(mut g: Guard, raw: i32, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Os } {
+    let to: [u8; 16] = [0; 16]
+    let n: [u32; 1] = [16]
+    // SO_ORIGINAL_DST
+    if Os.ask_socket(raw, 0, 80, mut to, mut n) != 0 {
+        hang_up(raw)
+        return
+    }
+    let port = be16(to, 2).to_u16()
+    let ip = (be16(to, 4) << 16 | be16(to, 6)).to_u32()
+    let w = Wire { inner: raw, phase: .Sniff, ip, port, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), since: now }
+    g.add(w)
+    if port == 443 || port == 80 && g.set.web { return }
+    // Other ports say nothing about names, so nobody waits for that. A server may even speak first there.
+    let key = g.next
+    let .Some(x) = g.wires.remove(key) else { return }
+    let ok = if g.set.open || g.has_address(ip) {
+        x.why = if g.set.open { 'o' } else { 'a' }
+        g.go(key, mut x)
+    } else { false }
+    if ok {
+        g.look(key, mut x)
+        g.wires.insert(key, x)
+    } else { x.drop_it() }
+}
+
+priv fn Guard.has_address(g: Guard, ip: u32) -> bool {
+    let text = std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits(ip))
+    for r in g.set.addresses { if within(r, text) { return true } }
+    false
+}
+
+/// May this connection pass, and why? 0 is no.
+priv fn Guard.judge(g: Guard, name: str, ip: u32, port: u16) -> u8 {
+    if port == 443 && name.len() > 0 && is_listed(g.set.rules, name, true) { return 'r' }
+    if name.len() > 0 && is_listed(g.set.names, name, false) { return 'n' }
+    if g.has_address(ip) { return 'a' }
+    if g.set.open { 'o' } else { 0 }
+}
+
+/// Begins the way out for a connection that may pass. False if there is none.
+priv fn Guard.go(mut g: Guard, key: u64, mut w: Wire) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if w.why == 'r' { return g.dial_out(key, mut w, 0x7f00_0001, KEYS) }
+    if g.set.proxy.len() > 0 && w.why != 'd' {
+        let (_, host, port, _) = proxy_parts(g.set.proxy)
+        if (try std.sys.Ipv4Addr.parse(host)) is .Ok(a) { return g.dial_out(key, mut w, a.bits(), port) }
+        return g.find_first(key, mut w, host)
+    }
+    if w.why == 'n' { return g.find_first(key, mut w, w.name.clone()) }
+    g.dial_out(key, mut w, w.ip, w.port)
+}
+
+/// Looks a name up before we can go there, or goes at once if it is still known.
+priv fn Guard.find_first(mut g: Guard, key: u64, mut w: Wire, name: str) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let now = now_ms()
+    if g.known.lookup(name) is .Some(k) && k.1 > now { return g.found(key, mut w, k.0) }
+    w.phase = .Lookup
+    for a in g.asked.values() { if a.from is .None && a.name == name { return true } }
+    g.ask_out(Asked { name: name.clone(), kind: 1, from: .None, id: 0, at: now, tries: 0 })
+    true
+}
+
+priv fn Guard.found(mut g: Guard, key: u64, mut w: Wire, ips: Vec<u32>) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let proxy = g.set.proxy.len() > 0 && w.why != 'd'
+    let to: u32 = 0
+    for ip in ips {
+        if !is_public(std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits(ip))) { continue }
+        // The one that the machine had in mind, if it is one of them.
+        if to == 0 || ip == w.ip { to = ip }
+    }
+    if to == 0 { return false }
+    g.dial_out(key, mut w, to, if proxy { proxy_parts(g.set.proxy).2 } else { w.port })
+}
+
+priv fn Guard.dial_out(mut g: Guard, key: u64, mut w: Wire, ip: u32, port: u16) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let r = std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port)) ?? return false
+    w.outer = match move r {
+        .Connected { fd } => std.os.into_raw(move fd)
+        .InProgress { fd } => std.os.into_raw(move fd)
+    }
+    still(w.outer)
+    w.phase = .Connect
+    w.wants |= 8
+    (try std.sys.Poll.register(mut g.ear, w.outer, std.sys.Token { raw: key * 2 + 1 }, std.sys.Interest.of(.Writable))) is .Ok(_)
+}
+
+/// The way of speaking, the host, the port and the login of a proxy.
+pub fn proxy_parts(url: str) -> (str, str, u16, str) {
+    let at = url.find("://") ?? 0
+    let scheme = url[..at].clone()
+    let rest = url[at + 3..].clone()
+    let login = ""
+    if (try rest.rfind("@")) is .Ok(i) {
+        login = decoded(rest[..i], false)
+        rest = rest[i + 1..].clone()
+    }
+    let usual: u16 = if scheme == "socks5" { 1080 } else if scheme == "https" { 443 } else { 80 }
+    let cut = rest.find(":") ?? rest.len()
+    (scheme, small(rest[..cut]), if cut < rest.len() { (std.num.parse_u64(rest[cut + 1..]) ?? 0).to_u16() } else { usual }, login)
+}
+
+/// What is said to a proxy first.
+priv fn first_words(url: str, w: Wire) -> std.bytes.Bytes {
+    let (scheme, _, _, login) = proxy_parts(url)
+    let b = std.bytes.Bytes.new()
+    if scheme == "socks5" {
+        if login.len() > 0 { b.push_bytes([5, 2, 0, 2]) } else { b.push_bytes([5, 1, 0]) }
+        return b
+    }
+    let to = "${goal_name(w)}:${w.port}"
+    b.push_str("CONNECT $to HTTP/1.1\r\nHost: $to\r\n")
+    if login.len() > 0 { b.push_str("Proxy-Authorization: Basic ${std.enc.base64_str(std.bytes.of_str(login), .Standard)}\r\n") }
+    b.push_str("\r\n")
+    b
+}
+
+/// The name of where it goes if we know it, and else the address.
+priv fn goal_name(w: Wire) -> str { if w.name.len() > 0 { w.name.clone() } else { std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits(w.ip)) } }
+
+priv fn socks_goal(w: Wire) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([5, 1, 0])
+    if w.name.len() > 0 {
+        b.push_byte(3)
+        b.push_byte(w.name.len().to_u8())
+        b.push_str(w.name)
+    } else {
+        b.push_byte(1)
+        b.push_u32_be(w.ip)
+    }
+    b.push_u16_be(w.port)
+    b
+}
+
+/// Something happened on one side of a connection. False if it is over.
+priv fn Guard.step(mut g: Guard, key: u64, mut w: Wire, e: std.sys.PollEvent, mut buf: std.bytes.Bytes, now: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let inner = e.token.raw % 2 == 0
+    if !inner && w.phase is .Connect {
+        if !e.writable && !e.hangup && !e.error { return true }
+        let fd = std.os.from_raw(w.outer)
+        let ok = (try std.sys.Net.connect_finish(fd)) is .Ok(_)
+        let _ = std.os.into_raw(move fd)
+        if !ok { return false }
+        w.since = now
+        if g.set.proxy.len() > 0 && w.why != 'r' && w.why != 'd' {
+            // What the machine said already waits until we are through.
+            w.phase = if g.set.proxy.starts_with("socks5") { .Greet } else { .Through }
+            let first = first_words(g.set.proxy, w)
+            return send_out(w.outer, mut first)
+        }
+        w.phase = .Bytes
+        return send_out(w.outer, mut w.up)
+    }
+    if e.writable && !(if inner { send_out(w.inner, mut w.down) } else if w.phase is .Bytes { send_out(w.outer, mut w.up) } else { true }) { return false }
+    if e.readable || e.hangup || e.error {
+        buf.clear()
+        match take_in(if inner { w.inner } else { w.outer }, mut buf) {
+            .Later => {}
+            .Ended => {
+                if inner { w.inner_over = true } else { w.outer_over = true }
+                // Before both sides know each other, an end is the end.
+                if !(w.phase is .Bytes) { return false }
+            }
+            .Some(_) => {
+                w.since = now
+                if inner {
+                    // Whoever asked for a name has asked one thing, and no more goes along with it.
+                    if w.why == 'd' && !(w.phase is .Sniff) { return true }
+                    w.up.push_bytes(buf)
+                    if w.phase is .Sniff && !g.sniff(key, mut w) { return false }
+                } else if w.phase is .Bytes { w.down.push_bytes(buf) } else {
+                    w.part.push_bytes(buf)
+                    if !g.proxy_says(mut w) { return false }
+                }
+            }
+        }
+    }
+    if w.phase is .Bytes {
+        if !send_out(w.outer, mut w.up) { w.up.clear() }
+        if !send_out(w.inner, mut w.down) { return false }
+        // One side can be done while the other still talks.
+        if w.inner_over && w.up.len() == 0 { finish(w.outer) }
+        if w.outer_over && w.down.len() == 0 { finish(w.inner) }
+        if w.outer_over && w.down.len() == 0 && (w.inner_over || w.why == 'd') { return false }
+        if e.hangup && !inner && w.down.len() == 0 && w.outer_over { return false }
+    }
+    true
+}
+
+priv fn finish(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Reads where a connection wants to go, and sends it on its way. False if it may not.
+priv fn Guard.sniff(mut g: Guard, key: u64, mut w: Wire) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    if w.why == 'd' { return g.ask_long(key, mut w) }
+    match (if w.port == 443 { hello(w.up) } else { host_line(w.up) }) {
+        .More => return true
+        .Name(n) => w.name = n.clone()
+        .Nothing => {}
+    }
+    w.why = g.judge(w.name, w.ip, w.port)
+    if w.why == 0 {
+        // "Access denied", in the words of TLS or of HTTP.
+        if w.port == 443 && w.up.byte(0) == 22 { w.down.push_bytes([21, 3, 3, 0, 2, 2, 49]) } else if w.port == 80 { w.down.push_str("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 53\r\nConnection: close\r\n\r\nThe network policy of this sandbox doesn't allow this\n") }
+        let _ = send_out(w.inner, mut w.down)
+        return false
+    }
+    g.go(key, mut w)
+}
+
+/// A question for a name over TCP. It goes to the real server the same way, written again by us.
+priv fn Guard.ask_long(mut g: Guard, key: u64, mut w: Wire) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if w.up.len() < 2 { return true }
+    let n = be16(w.up, 0)
+    if w.up.len() < 2 + n { return w.up.len() < 4096 }
+    let raw = w.up.view_range(2, 2 + n).to_vec()
+    let .Some(q) = question(raw) else { return false }
+    if !g.may_ask(q.name) {
+        let r = no_such(raw, q.end)
+        w.down.push_u16_be(r.len().to_u16())
+        w.down.push_bytes(r)
+        let _ = send_out(w.inner, mut w.down)
+        return false
+    }
+    let again = ask_name(q.id, q.name, q.kind)
+    w.up.clear()
+    w.up.push_u16_be(again.len().to_u16())
+    w.up.push_bytes(again)
+    let a = std.sys.Ipv4Addr.parse(g.set.dns[0]) ?? return false
+    g.dial_out(key, mut w, a.bits(), 53)
+}
+
+priv fn Guard.may_ask(g: Guard, name: str) -> bool { g.set.any_name || is_listed(g.set.names, name, false) || is_listed(g.set.rules, name, true) }
+
+/// The proxy answers. False if it says no.
+priv fn Guard.proxy_says(mut g: Guard, mut w: Wire) -> bool needs { std.sys.Net } {
+    let (scheme, _, _, login) = proxy_parts(g.set.proxy)
+    while true {
+        let p = w.part.len()
+        match w.phase {
+            .Greet => {
+                if p < 2 { return true }
+                let way = w.part.byte(1)
+                w.part.consume(2)
+                if way == 2 && login.len() > 0 {
+                    let cut = login.find(":") ?? login.len()
+                    let user = login[..cut].clone()
+                    let word = if cut < login.len() { login[cut + 1..].clone() } else { "" }
+                    if user.len() > 255 || word.len() > 255 { return false }
+                    let b = std.bytes.Bytes.new()
+                    b.push_byte(1)
+                    b.push_byte(user.len().to_u8())
+                    b.push_str(user)
+                    b.push_byte(word.len().to_u8())
+                    b.push_str(word)
+                    w.phase = .Login
+                    return send_out(w.outer, mut b)
+                }
+                if way != 0 { return false }
+                w.phase = .Through
+                let b = socks_goal(w)
+                return send_out(w.outer, mut b)
+            }
+            .Login => {
+                if p < 2 { return true }
+                let ok = w.part.byte(1) == 0
+                w.part.consume(2)
+                if !ok { return false }
+                w.phase = .Through
+                let b = socks_goal(w)
+                return send_out(w.outer, mut b)
+            }
+            .Through => {
+                let end: u64 = if scheme == "socks5" {
+                    if p < 5 { return true }
+                    if w.part.byte(1) != 0 { return false }
+                    match w.part.byte(3) {
+                        1 => 10
+                        4 => 22
+                        _ => 7 + w.part.byte(4).to_u64()
+                    }
+                } else {
+                    let e = std.bytes.find(w.part, 0, p, b"\r\n\r\n")
+                    if e == p { return p < HEAD }
+                    let line = std.text.from_utf8_lossy(w.part.view_range(0, std.num.min(e, 12)))
+                    if line.len() < 12 || line[9..10] != "2" { return false }
+                    e + 4
+                }
+                if p < end { return true }
+                w.part.consume(end)
+                w.down.push_bytes(w.part)
+                w.part.clear()
+                w.phase = .Bytes
+                return true
+            }
+            _ => return true
+        }
+    }
+    true
+}
+
+/// Tells Linux what we want to hear about.
+priv fn Guard.look(mut g: Guard, key: u64, mut w: Wire) needs { std.sys.Poll } {
+    let bytes = w.phase is .Bytes
+    let want = (if !w.inner_over && w.up.len() < FULL { 1u64 } else { 0 }) | (if w.down.len() > 0 { 2u64 } else { 0 }) | (if w.outer >= 0 && !w.outer_over && !(w.phase is .Connect) && w.down.len() < FULL { 4u64 } else { 0 }) | (if w.outer >= 0 && (w.phase is .Connect || bytes && w.up.len() > 0) { 8u64 } else { 0 })
+    if want & 3 != w.wants & 3 { std.sys.Poll.modify(mut g.ear, w.inner, std.sys.Token { raw: key * 2 }, both(want & 3)) ?? () }
+    if w.outer >= 0 && want & 12 != w.wants & 12 { std.sys.Poll.modify(mut g.ear, w.outer, std.sys.Token { raw: key * 2 + 1 }, both(want >> 2)) ?? () }
+    w.wants = want
+}
+
+/// Somebody in the machine asks for a name.
+priv fn Guard.asked_for(mut g: Guard, mut buf: std.bytes.Bytes, now: u64) needs { std.sys.Net } {
+    for _ in 0..64u64 {
+        buf.clear()
+        let fd = std.os.from_raw(g.inside)
+        let r = try std.sys.Net.recv_from(fd, mut buf, 4096)
+        let _ = std.os.into_raw(move fd)
+        let .Ok(from) = r else { return }
+        let .Some(q) = question(buf) else { continue }
+        if !g.may_ask(q.name) {
+            send_to(g.inside, from.addr, no_such(buf, q.end))
+            continue
+        }
+        if g.asked.len() < 4096 { g.ask_out(Asked { name: q.name.clone(), kind: q.kind, from: .Some(from.addr), id: q.id, at: now, tries: 0 }) }
+    }
+}
+
+priv fn send_to(raw: i32, to: std.sys.SocketAddr, b: std.bytes.Bytes) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.send_to(fd, to, b)
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn Guard.ask_out(mut g: Guard, a: Asked) needs { std.sys.Net } {
+    // Not one after the other, so that nobody outside can guess the next.
+    g.number = (g.number * 75 + 74) % 65_537 & 0xffff
+    while g.asked.contains(g.number) { g.number = (g.number + 1) & 0xffff }
+    let to = std.sys.Ipv4Addr.parse(g.set.dns[a.tries % g.set.dns.len()]) ?? return
+    send_to(g.out, std.sys.SocketAddr.v4(to, 53), ask_name(g.number, a.name, a.kind))
+    g.asked.insert(g.number, a.clone())
+}
+
+/// The answer of a name server.
+priv fn Guard.told(mut g: Guard, mut buf: std.bytes.Bytes, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for _ in 0..64u64 {
+        buf.clear()
+        let fd = std.os.from_raw(g.out)
+        let r = try std.sys.Net.recv_from(fd, mut buf, 65_535)
+        let _ = std.os.into_raw(move fd)
+        if r is .Err(_) { return }
+        if buf.len() < 12 { continue }
+        let id = be16(buf, 0)
+        let .Some(a) = g.asked.lookup(id) else { continue }
+        // An answer has to be one to our own question.
+        let said = buf.view_of().to_vec()
+        said[2] = 0
+        if question(said) is .Some(q) && (q.name != a.name || q.kind != a.kind) { continue }
+        let _ = g.asked.remove(id)
+        if a.from is .Some(to) {
+            let out = std.bytes.Bytes.with_capacity(buf.len())
+            out.push_u16_be(a.id.to_u16())
+            out.push_bytes(buf.view_range(2, buf.len()))
+            send_to(g.inside, to, out)
+            continue
+        }
+        let (ips, seconds) = addresses_in(buf)
+        if g.known.len() > 2000 { g.known.clear() }
+        g.known.insert(a.name.clone(), (ips.clone(), now + std.num.min(seconds, 300) * 1000))
+        for key in g.wires.keys() {
+            let waits = if g.wires.get_view(key) is .Some(w) { w.phase is .Lookup && g.looks_for(w) == a.name } else { false }
+            if !waits { continue }
+            let .Some(w) = g.wires.remove(key) else { continue }
+            if g.found(key, mut w, ips) {
+                g.look(key, mut w)
+                g.wires.insert(key, w)
+            } else { w.drop_it() }
+        }
+    }
+}
+
+/// The name that a connection waits for.
+priv fn Guard.looks_for(g: Guard, w: Wire) -> str { if g.set.proxy.len() > 0 { proxy_parts(g.set.proxy).1 } else { w.name.clone() } }
+
+priv fn Guard.sweep(mut g: Guard, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for id in g.asked.keys() {
+        let .Some(a) = g.asked.lookup(id) else { continue }
+        if now < a.at + 1500 { continue }
+        let _ = g.asked.remove(id)
+        if a.tries < 3 { g.ask_out(Asked { at: now, tries: a.tries + 1, ..a.clone() }) }
+    }
+    for key in g.wires.keys() {
+        let late = if g.wires.get_view(key) is .Some(w) { now > w.since + if w.phase is .Bytes { 7_200_000 } else { 15_000 } } else { false }
+        if late && g.wires.remove(key) is .Some(w) { w.drop_it() }
+    }
+}
+
+/// The server has another policy for us. What isn't allowed any more ends at once, and then it hears that.
+priv fn Guard.listen_to_server(mut g: Guard, move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let b = std.bytes.Bytes.new()
+    while !std.bytes.ends_with(b, b"\n") && b.len() < 1 << 20 { if (std.sys.Net.recv_upto(fd, mut b, 65_536) ?? 0) == 0 { break } }
+    let answer = "no\n"
+    if (try std.json.decode_bytes<Gate>(b)) is .Ok(set) {
+        g.set = set
+        for key in g.wires.keys() {
+            let stays = if g.wires.get_view(key) is .Some(w) { w.phase is .Sniff || w.why == 'd' || g.judge(w.name, w.ip, w.port) == w.why } else { true }
+            if !stays && g.wires.remove(key) is .Some(w) { w.drop_it() }
+        }
+        answer = "ok\n"
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(answer)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "names on a list" {
+    let l: Vec<str> = ["github.com", "*.npmjs.org"]
+    assert is_listed(l, "github.com", false) && !is_listed(l, "api.github.com", false) && is_listed(l, "npmjs.org", false) && is_listed(l, "a.b.npmjs.org", false)
+    assert !is_listed(l, "a.b.npmjs.org", true) && is_listed(l, "a.npmjs.org", true) && !is_listed(l, "xnpmjs.org", false)
+}
+
+test "what a hello says" {
+    // Made by hand: a hello with one cipher and the name "a.example.com".
+    let name = "a.example.com"
+    let ext = std.bytes.Bytes.new()
+    ext.push_u16_be(0)
+    ext.push_u16_be((name.len() + 5).to_u16())
+    ext.push_u16_be((name.len() + 3).to_u16())
+    ext.push_byte(0)
+    ext.push_u16_be(name.len().to_u16())
+    ext.push_str(name)
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303)
+    for _ in 0..32u64 { body.push_byte(7) }
+    body.push_byte(0)
+    body.push_bytes([0, 2, 0x13, 1, 1, 0])
+    body.push_u16_be(ext.len().to_u16())
+    body.push_bytes(ext)
+    let hand = std.bytes.Bytes.new()
+    hand.push_bytes([1, 0])
+    hand.push_u16_be(body.len().to_u16())
+    hand.push_bytes(body)
+    let rec = std.bytes.Bytes.new()
+    rec.push_bytes([22, 3, 1])
+    rec.push_u16_be(hand.len().to_u16())
+    rec.push_bytes(hand)
+    assert hello(rec) is .Name(n) && n == name
+    for i in 1..rec.len() { assert hello(rec.view_range(0, i)) is .More }
+    assert hello(b"SSH-2.0-x") is .Nothing && hello(b"") is .More
+    assert host_line(b"GET / HTTP/1.1\r\nhost: Example.com:80\r\n\r\n") is .Name(h) && h == "example.com"
+}
+
+test "questions for names" {
+    let q = ask_name(7, "a.Example.com", 1)
+    let x = question(q) ?? return
+    assert x.id == 7 && x.name == "a.example.com" && x.kind == 1
+    let no = no_such(q, x.end)
+    assert no.byte(3) & 15 == 3 && be16(no, 0) == 7 && no.len() == x.end
+    // An answer with one address, after a pointer to its name.
+    let r = std.bytes.Bytes.new()
+    r.push_bytes(no.view_range(0, 6))
+    r.push_u16_be(1)
+    r.push_u32_be(0)
+    r.push_bytes(no.view_range(12, x.end))
+    r.push_bytes([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34])
+    let (ips, s) = addresses_in(r)
+    assert ips == [0x5db8_d822] && s == 60
+    assert proxy_parts("socks5://me:p%40ss@proxy.dev:1081") == ("socks5", "proxy.dev", 1081, "me:p@ss") && proxy_parts("http://1.2.3.4") == ("http", "1.2.3.4", 80, "")
+}

@@ -97,7 +97,7 @@ ip netns add hut$s
 ip link add hv$s type veth peer name veth0 netns hut$s
 ip addr add $ours/30 dev hv$s; ip link set hv$s up
 $n addr add $theirs/30 dev veth0; $n link set veth0 up; $n link set lo up; $n route add default via $ours
-$n tuntap add tap0 mode tap user $id group $id; $n addr add 172.30.0.1/30 dev tap0; $n link set tap0 up
+$n tuntap add tap0 mode tap user $id group $id; $n link set tap0 address 06:00:ac:1e:00:01; $n addr add 172.30.0.1/30 dev tap0; $n link set tap0 up
 ip netns exec hut$s sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward; echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6; nft -f -' <<'END'
 ${rules(.Open)}
 END")?
@@ -108,23 +108,25 @@ pub enum Way {
     /// The whole internet.
     Open
     Shut
-    /// Only these addresses. `names` also lets it look up and reach what `egress` allows, which listens in this namespace.
-    Some { addresses: Vec<str>, names: bool, all_tcp: bool, web: bool }
+    /// Only these addresses. What needs more thought than that goes to `egress`, which listens in this namespace: every question for
+    /// a name (`names`), and HTTPS (`sites`), also plain HTTP (`web`), or everything that is TCP (`all_tcp`). With `rest` all else is
+    /// open, but for what would go around `egress`.
+    Some { addresses: Vec<str>, names: bool, sites: bool, web: bool, all_tcp: bool, rest: bool }
 }
 
 /// The rules in the namespace of a machine. What they don't allow any more is cut off, also when it was open already.
 pub fn rules(w: Way) -> str {
     let go = match w {
-        .Open => "iifname \"tap0\" ip daddr @private drop\n    iifname \"tap0\" tcp dport 25 reject\n    iifname \"tap0\" accept"
-        .Shut => "iifname \"tap0\" reject"
-        .Some { addresses, all_tcp, .. } => "iifname \"tap0\" ip daddr @private drop\n    iifname \"tap0\" tcp dport 25 reject${if addresses.len() > 0 && !all_tcp { "\n    iifname \"tap0\" ip daddr { ${std.text.join(addresses, ", ")} } accept" } else { "" }}\n    iifname \"tap0\" reject"
+        .Open => "iifname \"tap0\" ip daddr @private goto no\n    iifname \"tap0\" tcp dport 25 goto no\n    iifname \"tap0\" accept"
+        .Shut => "iifname \"tap0\" goto no"
+        .Some { addresses, all_tcp, rest, .. } => "iifname \"tap0\" ip daddr @private goto no\n    iifname \"tap0\" tcp dport 25 goto no${if addresses.len() > 0 && !all_tcp { "\n    iifname \"tap0\" ip daddr { ${std.text.join(addresses, ", ")} } accept" } else { "" }}${if rest { "\n    iifname \"tap0\" udp dport ${if all_tcp { "!= 53" } else { "443" }} goto no\n    iifname \"tap0\" accept" } else { "" }}\n    iifname \"tap0\" goto no"
     }
     let turn = match w {
-        .Some { names, all_tcp, web, .. } => {
+        .Some { names, sites, all_tcp, web, .. } => {
             let out = ""
             // Everything that looks up a name asks us, whatever server it wanted to ask.
             if names { out.push("iifname \"tap0\" udp dport 53 redirect to :5353\n    iifname \"tap0\" tcp dport 53 redirect to :5353\n    ") }
-            if all_tcp { out.push("iifname \"tap0\" ip protocol tcp redirect to :5354") } else if names { out.push("iifname \"tap0\" tcp dport ${if web { "{ 80, 443 }" } else { "443" }} redirect to :5354") }
+            if all_tcp { out.push("iifname \"tap0\" ip protocol tcp ip daddr != @private redirect to :5354") } else if sites { out.push("iifname \"tap0\" tcp dport ${if web { "{ 80, 443 }" } else { "443" }} ip daddr != @private redirect to :5354") }
             out
         }
         _ => ""
@@ -133,6 +135,8 @@ pub fn rules(w: Way) -> str {
 delete table ip hut
 table ip hut {
   set private { type ipv4_addr; flags interval; elements = { $PRIVATE } }
+  # Said at once and clearly, so that programs don't wait for nothing, and what was open already is cut off.
+  chain no { meta l4proto tcp reject with tcp reset; reject with icmp type admin-prohibited; }
   chain turn { type nat hook prerouting priority dstnat; policy accept;
     $turn
   }
@@ -147,6 +151,7 @@ table ip hut {
     iifname \"tap0\" udp dport 5353 accept
     iifname \"tap0\" tcp dport { 5353, 5354 } accept
     iifname \"tap0\" icmp type echo-request accept
+    iifname \"tap0\" goto no
   }
   chain ours { type filter hook output priority filter; policy accept; oifname \"veth0\" ip daddr @private ip daddr != 127.0.0.0/8 reject; }
 }"
@@ -188,6 +193,6 @@ fi")?
 test "addresses" {
     assert sides("10.213", 0) == ("10.213.0.1", "10.213.0.2") && sides("10.213", 64) == ("10.213.1.1", "10.213.1.2")
     assert sides("10.213", SLOTS - 1).0 == "10.213.62.125"
-    assert rules(.Shut).contains("iifname \"tap0\" reject") && !rules(.Open).contains("redirect")
-    assert rules(.Some { addresses: ["1.2.3.0/24"], names: true, all_tcp: false, web: false }).contains("tcp dport 443 redirect to :5354")
+    assert rules(.Shut).contains("iifname \"tap0\" goto no") && !rules(.Open).contains("redirect")
+    assert rules(.Some { addresses: ["1.2.3.0/24"], names: true, sites: true, all_tcp: false, web: false, rest: false }).contains("tcp dport 443 ip daddr != @private redirect to :5354")
 }

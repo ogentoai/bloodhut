@@ -154,9 +154,14 @@ pub fn none_disk() -> str needs { Book, std.sys.Process } fails { Silent } {
 }
 
 /// Makes the disk of a sandbox as large as it should be. The file system in it follows when its machine begins.
-priv fn stretch(b: Box) needs { Book, std.sys.Process } fails { Silent } {
-    let f = "${disks_of(b.id)}/${if b.mount.len() > 0 { "data" } else { "system" }}"
-    let _ = shell("set -e; have=$$(stat -c %s ${sh(f)}); want=$$(( ${b.disk} * 1073741824 )); if [ $$have -lt $$want ]; then truncate -s $$want ${sh(f)}; e2fsck -fy ${sh(f)} > /dev/null 2>&1 || true; resize2fs ${sh(f)} > /dev/null 2>&1; fi")?
+priv fn stretch(b: Box) needs { Book, std.sys.Fs } fails { Silent } { grow_file("${disks_of(b.id)}/${if b.mount.len() > 0 { "data" } else { "system" }}", b.disk << 30)? }
+
+/// Makes a file longer. What is added is empty and weighs nothing. Nothing on this server ever reads what is in there.
+priv fn grow_file(f: str, want: u64) needs { std.sys.Fs } fails { Silent } {
+    let fd = std.sys.Fs.open(f, .ReadWrite) ?? fail silent("$f can't be opened.")
+    defer std.sys.Fs.close_quiet(move fd)
+    if (std.sys.Fs.size(fd) ?? 0) >= want { return }
+    std.sys.Fs.truncate(fd, want) ?? fail silent("$f can't grow.")
 }
 
 /// A key for the SSH server of a sandbox.
@@ -338,7 +343,7 @@ pub fn resize(id: str, cpu: u64, memory: u64, disk: u64) needs { World } fails {
         // The disk grows while everything runs on.
         let f = "${disks_of(id)}/${if b.mount.len() > 0 { "data" } else { "system" }}"
         try {
-            let _ = shell("truncate -s ${disk}G ${sh(f)}")?
+            grow_file(f, disk << 30)?
             look_again(Book.home(), b.jail)?
             let _ = answer_to(talk_of(Book.home(), b.jail), 'r', [], 120_000)?
         } catch { Silent { why } => fail fault(502, "provisioning_failed", "The disk didn't grow: $why") }

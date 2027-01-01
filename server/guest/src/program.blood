@@ -59,6 +59,15 @@ pub fn is_init(argv: Vec<str>) -> bool {
     name == "systemd" || name == "init"
 }
 
+/// Programs that only work as the very first process, or that bury what others leave behind by themselves.
+pub fn is_first(argv: Vec<str>) -> bool {
+    if is_init(argv) { return true }
+    if argv.len() == 0 { return false }
+    let name = argv[0][(argv[0].rfind("/") ?? 0)..].clone()
+    for n in ["/init", "/tini", "/tini-static", "/docker-init", "/dumb-init", "/catatonit", "/s6-svscan", "/runit-init"] { if name == n || "/$name" == n { return true } }
+    false
+}
+
 /// What every command finds in its environment. Later ones win.
 pub fn environment(g: hut.wire.Go, p: Person, more: Vec<str>) -> Vec<str> {
     let m = std.OrderedMap.new<str, str>()
@@ -96,10 +105,10 @@ pub fn Home.begin(mut h: Home) needs { Sys } {
         if Sys.unshare(0x2002_0000) != 0 { Sys.exit(125) }
         let first = Sys.fork()
         if first == 0 {
-            live(g, out[1])
+            live(g, out[1], word[1])
             Sys.exit(127)
         }
-        let _ = send(word[1], std.bytes.of_str("$first"))
+        let _ = send(word[1], std.bytes.of_str(" $first "))
         // Nothing of the sandbox stays open here.
         for fd in 0..256u64 { let _ = Sys.close(fd.to_i32()) }
         let status: [i32; 1] = [0]
@@ -109,11 +118,18 @@ pub fn Home.begin(mut h: Home) needs { Sys } {
     }
     let _ = Sys.close(out[1])
     let _ = Sys.close(word[1])
+    // Its number, and a sign that it is where it belongs. Before that no command may follow it.
     let buf: [u8; 32] = [0; 32]
-    let n = Sys.read(word[0], mut buf)
+    let told = ""
+    while !(told.contains("!") && told.contains(" ") && told.ends_with(" ") || told.ends_with(" !")) {
+        let n = Sys.read(word[0], mut buf)
+        if n <= 0 { break }
+        told.push(std.text.from_utf8_lossy(buf[..n.to_u64()]))
+    }
     let _ = Sys.close(word[0])
     h.waiter = pid
-    h.first = if n > 0 { (std.num.parse_i64(std.text.from_utf8_lossy(buf[..n.to_u64()])) ?? 0).to_i32() } else { 0 }
+    h.first = 0
+    for w in told.split(" ") { h.first = (std.num.parse_i64(w) ?? continue).to_i32() }
     let _ = Sys.fcntl(out[0], 4, NONBLOCK)
     h.said = out[0]
     let _ = master
@@ -121,12 +137,14 @@ pub fn Home.begin(mut h: Home) needs { Sys } {
 }
 
 /// The first process of a sandbox, from here to its program.
-priv fn live(g: hut.wire.Go, out: i32) needs { Sys } {
+priv fn live(g: hut.wire.Go, out: i32, word_: i32) needs { Sys } {
     let _ = Sys.setsid()
     if !move_in() {
         let _ = send(out, "The system of this sandbox can't be entered.\n")
         Sys.exit(125)
     }
+    let _ = send(word_, "!")
+    let _ = Sys.close(word_)
     let none = open("/dev/null", 2, 0)
     let _ = Sys.dup2(none, 0)
     let _ = Sys.dup2(out, 1)
@@ -140,26 +158,52 @@ priv fn live(g: hut.wire.Go, out: i32) needs { Sys } {
     calm()
     let _ = Sys.umask(0o022)
     provide { std.mem.Arena } { if Sys.chdir(c(if g.cwd.len() > 0 { g.cwd.clone() } else { "/" })) != 0 { let _ = Sys.chdir(c"/") } }
-    if g.argv.len() == 0 {
-        // Nothing to run. Somebody still has to be number 1, and to bury what others leave behind.
-        let _ = Sys.signal(CHILD, 1)
-        let _ = Sys.signal(TERM, 0)
-        idle()
+    if !is_first(g.argv) {
+        // Number 1 is ours then. So a program that ends at once doesn't take everything else with it.
+        let all: [u64; 16] = [std.u64.MAX; 16]
+        let _ = Sys.sigprocmask(0, all, 0)
+        let began = now_ms()
+        let pid = if g.argv.len() == 0 { -1 } else { Sys.fork() }
+        if pid != 0 {
+            watch(pid, began)
+            Sys.exit(0)
+        }
+        calm()
+        let _ = Sys.setsid()
     }
     if !wear(p) { let _ = send(2, "This user can't be worn.\n") }
     become(g.argv, env)
     let _ = send(2, std.bytes.of_str("${g.argv[0]}: there is no such program in this image.\n"))
 }
 
-priv fn idle() needs { Sys } {
-    // Number 1 of a namespace only hears signals that it listens for, so the end comes from outside.
-    let mask: [u64; 16] = [0; 16]
-    mask[0] = 1 << 14
-    let _ = Sys.sigprocmask(0, mask, 0)
-    let fd = Sys.signalfd(-1, mask, CLOEXEC)
+/// The life of our number 1: it buries everybody, and passes on what it is told.
+priv fn watch(pid: i32, began: i64) needs { Sys } {
+    let all: [u64; 16] = [std.u64.MAX; 16]
+    let news = Sys.signalfd(-1, all, CLOEXEC)
+    let name = open("/proc/self/comm", 1, 0)
+    let _ = send(name, "hut-init")
+    let _ = Sys.close(name)
+    let done = pid < 0
+    let told = false
     let buf: [u8; 128] = [0; 128]
-    let _ = Sys.read(fd, mut buf)
-    Sys.exit(0)
+    let status: [i32; 1] = [0]
+    while true {
+        while true {
+            let n = Sys.wait(-1, mut status, 1)
+            if n <= 0 { break }
+            if n != pid { continue }
+            let code = if status[0] & 127 == 0 { status[0] >> 8 & 255 } else { 128 + (status[0] & 127) }
+            // A shell or a prompt without a terminal ends at once, and nothing is wrong then. The sandbox stays.
+            if told || code != 0 || now_ms() - began > 10_000 { Sys.exit(code) }
+            done = true
+        }
+        if Sys.read(news, mut buf) < 4 { continue }
+        let sig = buf[0].to_i32()
+        if sig == CHILD { continue }
+        told = true
+        if done { Sys.exit(0) }
+        let _ = Sys.kill(pid, sig)
+    }
 }
 
 /// A process of ours ended. If it was the one that waits for the program, the program ended too.

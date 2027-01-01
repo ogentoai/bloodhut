@@ -441,7 +441,7 @@ priv fn instance(mut l: Line, a: Ask, w: Who, id: str) -> Reply needs { World, N
                     if q.says("network") { x.network = copy.network.clone() }
                     if q.says("region") { x.place = "us" }
                 }) ?? fail fault(404, "not_found", "Instance not found.")
-                if q.says("network") && done.pid > 0 { connect(done, done.slot, done.jail) catch { Silent { why } => fail fault(503, "try_again", "The policy is saved and reaches the instance within two minutes: $why") } }
+                if q.says("network") && done.pid > 0 { connect(done, done.slot, true) catch { Silent { why } => fail fault(503, "try_again", "The policy is saved and reaches the instance within two minutes: $why") } }
                 return reply(200, show(box(id) ?? done))
             }
             _ => return Reply { status: 405, kind: "text/plain", body: [] }
@@ -499,7 +499,9 @@ priv fn instance(mut l: Line, a: Ask, w: Who, id: str) -> Reply needs { World, N
                 let q = wish(l.body(a, 65536)?)?
                 let why = "Restore accepts exactly one field, \"backup\": the id of a backup listed on this instance."
                 for k in q.keys() { if k != "backup" { fail bad(why) } }
-                restore(b, q.text("backup", why)? ?? fail bad(why))?
+                let k = q.text("backup", why)? ?? fail bad(why)
+                if k.len() != 20 || !is_word(k, "") { fail bad(why) }
+                restore(b, k)?
                 return reply(200, ack(id))
             }
             "exec" => return exec(b, l.body(a, 1 << 20)?)?
@@ -580,11 +582,16 @@ priv fn exec(b: Box, body: [u8]) -> Reply needs { World, Names } fails { Fault }
 }
 
 priv fn exec_now(b: Box, command: str, root: bool, apart: bool) -> Reply needs { World } fails { Fault } {
+    // Counted before it wakes, so that it isn't put to sleep again right between the two.
+    if Now.inside("run:${b.id}") >= 48 { fail fault(503, "try_again", "This instance already runs 48 commands. Retry in a moment.") }
+    Now.enter("run:${b.id}")
+    Now.touch(b.id)
+    defer {
+        Now.leave("run:${b.id}")
+        Now.touch(b.id)
+    }
     wake(b.id, true)?
     let now = must(b.id, b.home)?
-    if Now.inside(b.id) >= 48 { fail fault(503, "try_again", "This instance already runs 48 commands. Retry in a moment.") }
-    Now.enter(b.id)
-    defer Now.leave(b.id)
     let e = hut.wire.Exec { argv: ["sh", "-c", command.clone()], user: if root { "root" } else { "" }, keep: true, apart }
     let r = run_in(now, e, [], 900_000, { _k, _d => true })?
     if apart { return reply(200, "{\"pid\": ${r.pid}}") }

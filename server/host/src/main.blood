@@ -23,7 +23,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, Os } {
         let words: Vec<str> = []
         let set = Setting {}
-        let i: u64 = 1
+        let i: u64 = 0
         while std.sys.Env.arg(i) is .Some(a) {
             i += 1
             if !a.starts_with("--") {
@@ -57,6 +57,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln(HELP)
             return 2
         }
+        // The server starts this one by itself, in the network of a machine.
+        if words[0] == "gate" && words.len() > 1 { return guard(words[1]) }
         if words[0] != "serve" { return errand(words, set) }
         if set.domain.len() == 0 {
             // Every browser and most programs take these names for this computer itself.
@@ -89,24 +91,32 @@ priv const HANDS: u64 = 200
 priv fn serve(l: std.os.Fd) needs { World, Names, Pumps, Lobby, std.tasks.Tasks } {
     if Book.get("marks", "admin") is .None { Book.put("marks", "admin", hex_of(24)) }
     settle_in()
+    know_builder() catch { Silent { why } => note(why) }
     Work.add("plant 2 4")
     let s = strength()
     note("bloodhut-server $VERSION on ${s.model}, ${s.cpus} processors, ${most_memory()} GB for sandboxes, ${boxes().len()} sandboxes, at ${Book.set().scheme}://${Book.set().domain}")
     let door = std.sync.Channel.unbounded<i32>()
     scope {
         let all = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..PUMPS { all.push_linear(fork { pump() }) }
-        for _ in 0..HANDS { all.push_linear(fork { greet(door) }) }
-        for _ in 0..4u64 { all.push_linear(fork { chores() }) }
-        for _ in 0..4u64 { all.push_linear(fork { deliver() }) }
-        for _ in 0..2u64 { all.push_linear(fork { build_all() }) }
-        all.push_linear(fork { weave() })
-        all.push_linear(fork { care() })
-        all.push_linear(fork { listen() })
+        for i in 0..HANDS + 13 { all.push_linear(fork { hand(i, door) }) }
         receive(l, door)
         std.Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move door)
+}
+
+/// Every thread has its own work. Most of them help visitors.
+priv fn hand(i: u64, door: std.sync.Channel<i32>) needs { World, Names, Pumps, Lobby } {
+    match i {
+        0 | 1 => pump()
+        2 => weave()
+        3 => care()
+        4 => listen()
+        5 | 6 | 7 | 8 => chores()
+        9 | 10 | 11 => deliver()
+        12 => build_all()
+        _ => greet(door)
+    }
 }
 
 /// Everything that has to be true before the first sandbox.
@@ -123,6 +133,7 @@ priv fn make_ready(set: Setting) needs { Os, std.sys.Fs, std.sys.Process, std.sy
     ground(set.net)?
     // What seeds depend on. Another kernel or another processor, and they are made again.
     let mark = shell("cd ${sh(set.kit)} && (sha256sum kernel agent tools firecracker; grep -m1 'model name' /proc/cpuinfo) | sha256sum | cut -c1-12")?.trim()
+    let _ = shell("set -e; to=${sh(set.data)}/kit/$mark; mkdir -p $$to; cd ${sh(set.kit)}; for f in kernel agent tools firecracker jailer; do [ -f $$to/$$f ] || { cp $$f $$to/$$f.new && mv $$to/$$f.new $$to/$$f; }; done")?
     let dir = "${set.data}/state/marks"
     std.sys.Fs.make_dir_all(dir) ?? ()
     std.sys.Fs.write("$dir/kit.json", std.bytes.of_str(mark)) ?? fail silent("$dir can't be written to.")

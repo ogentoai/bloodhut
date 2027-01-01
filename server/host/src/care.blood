@@ -145,7 +145,11 @@ priv fn mend(id: str) needs { World } fails { Fault } {
 pub fn settle_in() needs { World } {
     let home = Book.home()
     let known: Set<str> = Set.new()
-    for b in boxes() { if b.jail.len() > 0 { let _ = known.insert(b.jail.clone()) } }
+    for b in boxes() {
+        if b.jail.len() == 0 { continue }
+        let _ = known.insert(b.jail.clone())
+        if lives(b.jail, b.pid) { let _ = known.insert("egress-${b.slot}") }
+    }
     for d in std.sys.Fs.list("/sys/fs/cgroup/bloodhut") ?? [] {
         if !(d.kind is .Dir) || known.contains(d.name) { continue }
         for p in (std.sys.Fs.read_text("/sys/fs/cgroup/bloodhut/${d.name}/cgroup.procs") ?? "").split("\n") { if (std.num.parse_u64(p) ?? 0) > 1 { end_process(d.name, std.num.parse_u64(p) ?? 0) } }
@@ -176,6 +180,7 @@ pub fn settle_in() needs { World } {
     for d in std.sys.Fs.list("$home/disks") ?? [] { if d.name.starts_with(".") || box(d.name) is .None { std.sys.Fs.remove_tree("$home/disks/${d.name}") ?? () } }
     // A seed is only good for the same kernel, agent and processor.
     let mark = Book.get("marks", "kit") ?? ""
+    for d in std.sys.Fs.list("$home/kit") ?? [] { if d.name != mark { std.sys.Fs.remove_tree("$home/kit/${d.name}") ?? () } }
     for d in std.sys.Fs.list("$home/seeds") ?? [] { if !d.name.starts_with("$mark-") { std.sys.Fs.remove_tree("$home/seeds/${d.name}") ?? () } }
     // A build can't go on in a machine that is gone.
     for b in every<Build>("builds") { if b.status == "ingesting" || b.status == "building" && b.started + 60 < now_s() { keep("builds", b.id, Build { status: "failed", code: "build_failed", why: "The server was started again during this build. Start it once more.", finished: now_s(), ..b.clone() }) } }

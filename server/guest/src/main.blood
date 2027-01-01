@@ -217,8 +217,8 @@ priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
                 if h.go is .Some(g) && h.first > 0 {
                     // systemd has a signal of its own for the end of the day.
                     let sig = if is_init(g.argv) { 37 } else if g.stop_signal > 0 { g.stop_signal } else { TERM }
-                    // Number 1 never gets a signal that it doesn't listen for. Waiting for it would be for nothing.
-                    let hears = word_hex(text_of("/proc/${h.first}/status"), "SigCgt:") >> (sig - 1).to_u64() & 1 == 1
+                    // Number 1 never gets a signal that it doesn't listen for. Waiting for it would be for nothing. Ours passes it on.
+                    let hears = !is_first(g.argv) || word_hex(text_of("/proc/${h.first}/status"), "SigCgt:") >> (sig - 1).to_u64() & 1 == 1
                     h.until = now_ms() + if hears || is_init(g.argv) { seconds_.to_i64() * 1000 } else { 0 }
                     let _ = Sys.kill(h.first, sig)
                 } else { h.ended = true }
@@ -226,7 +226,7 @@ priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
                 stays = true
             }
             'r' => {
-                grow(mount_of(h).len() > 1)
+                grow(mount_of(h))
                 let _ = say(conn, 'd', b"")
             }
             _ => {

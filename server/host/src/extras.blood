@@ -153,7 +153,7 @@ pub fn secrets(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fau
         let s = Secret { home: w.home.clone(), name: name.clone(), value, created: if old is .Some(o) { o.created } else { now }, updated: now }
         keep("secrets", key, s)
         // Whoever uses it in a rule has the new one from the next request on.
-        for b in boxes() { if b.home == w.home && b.pid > 0 && uses(b, name) { let _ = try connect(b, b.slot, b.jail) } }
+        for b in boxes() { if b.home == w.home && b.pid > 0 && uses(b, name) { let _ = try connect(b, b.slot, true) } }
         return reply(200, "{\"name\":\"$name\",\"created\":${s.created},\"updated\":$now}")
     }
     if a.method == "DELETE" {
@@ -220,7 +220,7 @@ priv fn show_domain(d: Domain) -> str needs { Book } {
 
 pub fn members_(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
     let _ = l.body(a, 65536)?
-    if a.parts.len() == 2 && a.method == "GET" { return reply(200, "{\"members\":[{\"id\":\"owner\",\"email\":\"\",\"role\":\"admin\",\"created\":${w.key.created}}],\"invitations\":[]}") }
+    if a.parts.len() == 2 && a.method == "GET" { return reply(200, "{\"members\":[{\"id\":\"owner\",\"email\":\"\",\"role\":\"admin\",\"created\":${w.key.created * 1000}}],\"invitations\":[]}") }
     fail fault(403, "forbidden", "People get in with a key here. Make one with: bloodhut-server key new NAME")
 }
 
@@ -304,7 +304,7 @@ pub fn usage(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
     let total = show_used(all, .None, "")
     let _ = total
     let sum = price(all.cpu, 1, 2_000_000) + price(all.memory, 1, 1_750_000) + price(all.disk, 1, 80_000)
-    reply(200, "{\"from\":\"$from\",\"to\":\"$to\",\"total_micros\":$sum,\"by_integration\":{\"compute\":{\"cost_micros\":$sum,\"cpu_micros\":${price(all.cpu, 1, 2_000_000)},\"memory_micros\":${price(all.memory, 1, 1_750_000)},\"disk_micros\":${price(all.disk, 1, 80_000)},\"awake_minutes\":${all.awake / 60}}},\"by_model\":[],\"days\":${list(rows)},\"instances\":${list(boxes_)}}")
+    reply(200, "{\"from\":\"$from\",\"to\":\"$to\",\"total_micros\":$sum,\"by_integration\":{\"compute\":{\"cost_micros\":$sum,\"cpu_micros\":${price(all.cpu, 1, 2_000_000)},\"memory_micros\":${price(all.memory, 1, 1_750_000)},\"disk_micros\":${price(all.disk, 1, 80_000)},\"awake_minutes\":${all.awake / 60}},\"llm\":{\"cost_micros\":0,\"calls\":0,\"input_tokens\":0,\"output_tokens\":0},\"brave\":{\"cost_micros\":0},\"composio\":{\"cost_micros\":0},\"perflo\":{\"cost_micros\":0}},\"by_model\":[],\"days\":${list(rows)},\"instances\":${list(boxes_)}}")
 }
 
 priv fn from_day(s: str) -> u64 { if (try std.time.parse_date(s)) is .Ok(d) { (std.time.days_from_civil(d) * 86_400).to_u64() } else { 0 } }
