@@ -235,6 +235,10 @@ pub fn builds(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Faul
         if !template_name(name) { fail bad("name must be 2 to 63 characters: lowercase letters, digits, and hyphens, starting with a letter.") }
         let why = "size_bytes must be an integer between 1 and 1000000000."
         let size = q.whole("size_bytes", 1, MOST, why)? ?? fail bad(why)
+        let waiting: u64 = 0
+        for x in every<Build>("builds") { if x.home == w.home && x.status == "created" { waiting += 1 } }
+        if waiting >= 20 { fail fault(409, "build_conflict", "Twenty builds of this workspace wait for their files or for their start. Start one first.") }
+        if is_full() { fail fault(409, "capacity_unavailable", DISK_FULL) }
         let b = Build { id: "tb_${hex_of(10)}", home: w.home.clone(), name, size, port: port_of(q)?, about: q.text("description", "description must be a string.")? ?? "", status: "created", token: hex_of(24), created: now_s() }
         std.sys.Fs.make_dir_all(build_at(b.id)) ?? fail fault(500, "internal_error", "There is no room for the build.")
         keep("builds", b.id, b)
@@ -297,6 +301,9 @@ pub fn upload(mut l: Line, a: Ask) -> Result<Reply, Fault> needs { World } {
         let gone = fault(403, "forbidden", "This upload address is not valid any more.")
         let b = find<Build>("builds", a.parts[2]) ?? fail gone
         if !same(b.token, a.parts[3]) || b.status != "created" || b.created + 3600 < now_s() { fail gone }
+        if crowded(b.home) { fail fault(429, "rate_limited", "Too many requests of this workspace are going on at the same time. Retry in a second.") }
+        Now.enter("@hands ${b.home}")
+        defer Now.leave("@hands ${b.home}")
         let at = "${build_at(b.id)}/context"
         let fd = std.sys.Fs.open("$at.part", .Truncate) ?? fail fault(500, "internal_error", "There is no room for the build.")
         let n = try l.pour(a, MOST, { piece => (try std.sys.Fs.write_all(fd, piece)).is_ok() })
@@ -442,7 +449,12 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
         send_text(talk, "/data/work/login/config.json", "{\"auths\":${auths.end()}}")?
         if b.ref_.len() > 0 { send_text(talk, "/data/work/ref", b.ref_)? } else { send_file(talk, "$at/context", "/data/work/context")? }
     } catch { Silent { why } => fail fault(500, "internal_error", "The files of this build couldn't be moved: $why") }
-    let e = run_in(box1, hut.wire.Exec { argv: ["sh", "/data/work/make.sh"], user: "root" }, [], 2_700_000, { _k, d => (try std.sys.Fs.write_all(log, d)).is_ok() })?
+    let said_: u64 = 0
+    let e = run_in(box1, hut.wire.Exec { argv: ["sh", "/data/work/make.sh"], user: "root" }, [], 2_700_000, { _k, d =>
+        // Of a build that says more than this, nobody reads the rest.
+        said_ += d.len()
+        said_ > 16 << 20 || (try std.sys.Fs.write_all(log, d)).is_ok()
+    })?
     if e.late { fail fault(504, "build_timeout", "The build ran past the 45-minute limit.") }
     let last = last_line("${e.out.text()}\n${e.err.text()}")
     match e.code {

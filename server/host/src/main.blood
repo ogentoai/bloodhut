@@ -143,7 +143,8 @@ priv fn make_ready(set: Setting) needs { Os, std.sys.Fs, std.sys.Process, std.sy
     std.sys.Process.ignore_sigpipe()
     if !(std.sys.Fs.exists("/dev/kvm") ?? false) { fail silent("This server has no /dev/kvm. It needs to be a real machine, or a virtual one that lets others run in it (nested virtualization).") }
     for f in ["kernel", "agent", "tools", "firecracker", "jailer", "ssh-keygen"] { if !(std.sys.Fs.exists("${set.kit}/$f") ?? false) { fail silent("${set.kit}/$f is missing. Run the installer again.") } }
-    let _ = shell("mkdir -p ${sh(set.data)} && chmod 711 ${sh(set.data)} && mkdir -p ${sh(set.data)}/state ${sh(set.data)}/jail ${sh(set.data)}/disks ${sh(set.data)}/logs && chmod 700 ${sh(set.data)}/state ${sh(set.data)}/logs")?
+    // Only the gates, which are other users, have to get to something in here: their own folder in egress.
+    let _ = shell("set -e; mkdir -p ${sh(set.data)}; cd ${sh(set.data)}; for d in state jail disks logs templates backups seeds blanks builds cache kit usage first ran crons; do mkdir -p $$d; chmod 700 $$d; done; mkdir -p egress; chmod 711 . egress")?
     std.sys.Fs.write("${set.data}/.try", [1]) ?? fail silent("${set.data} can't be written to.")
     clone_file("${set.data}/.try", "${set.data}/.try2") catch { Silent { .. } => fail silent("${set.data} has to be on XFS or Btrfs, because copies of disks share what is the same there.") }
     for f in [".try", ".try2"] { std.sys.Fs.remove("${set.data}/$f") ?? () }
