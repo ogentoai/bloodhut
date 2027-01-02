@@ -4,7 +4,7 @@
     KEY=sk_live_… DOMAIN=hut.test PORT=7474 python3 all.py [names of tests]
 
 Needs a template called `node` with Node.js in it (bloodhut-server template add node node:24-trixie-slim), and only Python itself."""
-import base64, concurrent.futures as cf, hashlib, http.client, json, os, socket, struct, sys, threading, time, traceback
+import base64, concurrent.futures as cf, hashlib, hmac, http.client, json, os, socket, struct, sys, threading, time, traceback
 
 KEY = os.environ['KEY']; DOMAIN = os.environ.get('DOMAIN', 'hut.test'); PORT = int(os.environ.get('PORT', '7474'))
 LOCAL = threading.local()
@@ -329,12 +329,51 @@ def test_rules():
 
 
 def test_proxy():
-    """Everything leaves through a proxy of somebody's own. Here it is a small one in another sandbox, with a public address? No: it is on
-    the internet only if PROXY says so, as in socks5://name:word@host:1080."""
-    url = os.environ.get('PROXY')
-    if not url: return
-    i = make(network={'proxy': url}); get = fetcher(i); has(get('https://example.com/'), '200 '); has(get('http://example.com/'), '200 ')
-    b = ok(ask('GET', f'/v1/instances/{i}'))['network']; is_('***' in b['proxy'] or '@' not in url, True)
+    """Everything leaves through a proxy of somebody's own. proxies.py has one of each kind, and PROXIES is the folder of its log."""
+    at = os.environ.get('PROXIES')
+    if not at: return
+    log = lambda: open(f'{at}/log').read(); i = make(); get = fetcher(i)
+    for url in ('http://me:se%2Fcret@11.11.11.11', 'https://me:se%2Fcret@11.11.11.12', 'socks5://me:se%2Fcret@11.11.11.13:80'):
+        kind = url.split(':')[0]; n = len(log())
+        ok(ask('PATCH', f'/v1/instances/{i}', {'network': {'proxy': url}})); has(get('https://example.com/'), '200 ', kind); has(get('http://example.com/'), '200 ', kind)
+        now = log()[n:]; has(now, f'{kind} CONNECT example.com:443'); is_(f'{kind} CONNECT' in now.replace('example.com:443', '', 1), True, 'port 80 as well')
+        is_(ok(ask('GET', f'/v1/instances/{i}'))['network']['proxy'], f"{kind}://***@{url.split('@')[1]}")
+        # Without the right login nothing gets out, also not around it.
+        ok(ask('PATCH', f'/v1/instances/{i}', {'network': {'proxy': url.replace('me:', 'you:')}})); has(get('https://example.com/'), 'no ', kind)
+    # A list beside it still counts, and a proxy whose certificate is for somebody else isn't believed.
+    ok(ask('PATCH', f'/v1/instances/{i}', {'network': {'allow': ['example.com'], 'proxy': 'https://me:se%2Fcret@11.11.11.12'}})); has(get('https://example.com/'), '200 '); has(get('https://www.wikipedia.org/'), 'no ')
+    do(i, 'sleep'); has(get('https://example.com/'), '200 ', 'after a sleep')
+    n = len(log()); ok(ask('PATCH', f'/v1/instances/{i}', {'network': {'proxy': 'https://me:se%2Fcret@11.11.11.14'}})); has(get('https://example.com/'), 'no '); is_(log()[n:], '')
+    ok(ask('PATCH', f'/v1/instances/{i}', {'network': 'allow-all'})); has(get('https://example.com/'), '200 ')
+
+
+def test_webhooks():
+    """Somebody's own server hears what happens, in letters that are signed."""
+    at = os.environ.get('PROXIES')
+    if not at: return
+    for h in ok(ask('GET', '/v1/webhooks'))['data']: ok(ask('DELETE', f'/v1/webhooks/{h["id"]}'))
+    mark = os.urandom(4).hex(); hooks ={w: ok(ask('POST', '/v1/webhooks', {'url': f'https://hooks.test/{w}-{mark}'}), 201) for w in ('good', 'flaky', 'bad')}
+    letters = lambda w: [x for x in (json.loads(l) for l in open(f'{at}/letters') if mark in l) if x['path'] == f'/{w}-{mark}']
+    for no_ in ('http://hooks.test/x', 'https://11.11.11.15/x', 'https://localhost/x', 'https://a:b' + '@hooks.test/x'): is_(ask('POST', '/v1/webhooks', {'url': no_})[0], 400, no_)
+    i = make(name='hooked', metadata={'user': 'u_1'}); do(i, 'stop'); ok(ask('DELETE', f'/v1/instances/{i}')); mine().clear()
+    until = time.time() + 15; said = []
+    while time.time() < until:
+        said = sorted((json.loads(x['body']) for x in letters('good') if x['body'].find(i) > 0), key=lambda b: b['timestamp'])
+        if [b for b in said if b['data']['status'] == 'deleted'] and [x for x in letters('flaky') if x['turn'] == 2]: break
+        time.sleep(0.2)
+    is_([b['data']['status'] for b in said if b['data']['status'] in ('provisioning', 'running', 'stopped', 'deleted')], ['provisioning', 'running', 'stopped', 'deleted'])
+    first = said[0]; is_((first['type'], first['data']['previous_status'], first['data']['name'], first['data']['metadata']), ('instance.status.updated', None, 'hooked', {'user': 'u_1'}))
+    for w in ('good', 'flaky'):
+        for x in letters(w):
+            h = x['heads']; right = base64.b64encode(hmac.new(base64.b64decode(hooks[w]['secret'][6:]), f"{h['webhook-id']}.{h['webhook-timestamp']}.{x['body']}".encode(), hashlib.sha256).digest()).decode()
+            is_(h['webhook-signature'], 'v1,' + right, 'the signature')
+    is_({x['turn'] for x in letters('flaky')} >= {1, 2}, True, 'a second try')
+    while time.time() < until + 15:
+        now = {h['id']: h for h in ok(ask('GET', '/v1/webhooks'))['data']}
+        if now[hooks['bad']['id']]['last_failure']: break
+        time.sleep(0.2)
+    is_(now[hooks['bad']['id']]['last_failure']['status'], 500); is_(now[hooks['good']['id']]['last_failure'], None); is_('secret' in now[hooks['good']['id']], False)
+    for h in hooks.values(): ok(ask('DELETE', f'/v1/webhooks/{h["id"]}'))
 
 
 def test_refusals():

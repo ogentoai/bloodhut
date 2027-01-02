@@ -9,6 +9,7 @@ cat > "$W/Caddyfile" <<END
 {
 	admin off
 	skip_install_trust
+	default_bind 127.0.0.1
 }
 *.$D {
 	tls internal

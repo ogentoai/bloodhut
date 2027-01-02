@@ -51,7 +51,7 @@ case "$ID ${ID_LIKE:-}" in *debian*|*ubuntu*) ;; *) die "This needs Debian or Ub
 virtual one with nested virtualization (like Vultr's VX1, or C8i, M8i and R8i at Amazon). Hetzner's cloud servers can't do this."
 export DEBIAN_FRONTEND=noninteractive
 need=''
-for p in curl:curl zstd:zstd nft:nftables ip:iproute2 openssl:openssl mkfs.xfs:xfsprogs mkfs.ext4:e2fsprogs modprobe:kmod certbot:certbot pgrep:procps; do
+for p in curl:curl zstd:zstd nft:nftables ip:iproute2 openssl:openssl mkfs.xfs:xfsprogs mkfs.ext4:e2fsprogs modprobe:kmod certbot:certbot pgrep:procps stunnel4:stunnel4; do
   [ "$p" = certbot:certbot ] && [ $WITH_FRONT = no ] && continue
   command -v "${p%:*}" > /dev/null || need="$need ${p#*:}"
 done

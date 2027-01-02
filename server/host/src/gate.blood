@@ -25,6 +25,9 @@ pub struct Gate {
 
 /// Where the program that adds keys listens, in the same network.
 pub const KEYS: u16 = 5355
+
+/// Where the program listens that speaks TLS with a proxy.
+pub const TUNNEL: u16 = 5356
 /// So many connections a machine can have open at once through its gate.
 priv const MANY: u64 = 1024
 

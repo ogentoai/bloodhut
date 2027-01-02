@@ -2,13 +2,19 @@ namespace hut.server
 
 // Webhooks: whoever asked for it hears it when a sandbox gets another status.
 
-priv fn bag() -> Shared<Mutex<Vec<Letter>>> { std.sync.Shared.new_mutex<Vec<Letter>>([]) }
+priv struct Bag {
+    letters: Vec<Letter> = []
+    /// How many letters are under way to each address now.
+    under_way: Map<str, u64> = Map.new()
+}
+
+priv fn bag() -> Shared<Mutex<Bag>> { std.sync.Shared.new_mutex<Bag>(Bag {}) }
 
 /// So many letters wait at most. When somebody's server is down for long, the oldest are lost first.
 priv const BAG: u64 = 2000
 
 pub layer Post.Here: Post needs { Book, std.sys.Random, std.sys.Clock } {
-    let letters: Shared<Mutex<Vec<Letter>>> = bag()
+    let letters: Shared<Mutex<Bag>> = bag()
 
     fn changed(b: Box, old: str) {
         if b.home == "system" { return }
@@ -41,13 +47,35 @@ pub layer Post.Here: Post needs { Book, std.sys.Random, std.sys.Clock } {
         }
     }
     fn write(l: Letter) { write_down(letters, l) }
-    fn next() -> Option<Letter> { std.sync.Shared.with_mutex(letters, { mut v => if v.is_empty() { Option<Letter>.None } else { (try v.remove(0)).ok() } }) }
+    fn next() -> Option<Letter> {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(letters, { mut b =>
+            let found: Option<u64> = .None
+            // Somebody whose server is slow or down only keeps themselves waiting.
+            for i in 0..b.letters.len() { if b.letters[i].due <= now && (b.under_way.lookup(b.letters[i].hook) ?? 0) < 2 {
+                found = .Some(i)
+                break
+            } }
+            if found is .Some(i) {
+                let l = b.letters[i].clone()
+                let _ = try b.letters.remove(i)
+                b.under_way.insert(l.hook.clone(), (b.under_way.lookup(l.hook) ?? 0) + 1)
+                .Some(l)
+            } else { Option<Letter>.None }
+        })
+    }
+    fn done(hook: str) {
+        std.sync.Shared.with_mutex(letters, { mut b =>
+            let n = b.under_way.lookup(hook) ?? 1
+            if n > 1 { b.under_way.insert(hook.clone(), n - 1) } else { let _ = b.under_way.remove(hook) }
+        })
+    }
 }
 
-priv fn write_down(letters: Shared<Mutex<Vec<Letter>>>, l: Letter) {
-    std.sync.Shared.with_mutex(letters, { mut v =>
-        if v.len() >= BAG { let _ = try v.remove(0) }
-        v.push(l.clone())
+priv fn write_down(letters: Shared<Mutex<Bag>>, l: Letter) {
+    std.sync.Shared.with_mutex(letters, { mut b =>
+        if b.letters.len() >= BAG { let _ = try b.letters.remove(0) }
+        b.letters.push(l.clone())
     })
 }
 
@@ -63,29 +91,21 @@ pub fn signature(secret: str, id: str, at: u64, body: str) -> str {
     "v1,${std.enc.base64_str(std.crypto.hmac_sha256(raw, std.bytes.of_str("$id.$at.$body")), .Standard)}"
 }
 
-/// Brings letters round for as long as this server lives.
+/// Brings letters round for as long as this server lives. One that doesn't arrive is tried again after a second, and after five more.
 pub fn deliver() needs { World } {
     while true {
         let .Some(l) = Post.next() else {
-            std.sys.Clock.sleep(std.time.millis(100))
+            std.sys.Clock.sleep(std.time.millis(50))
             continue
         }
-        let status: u64 = 0
-        let why = ""
-        let turns: u64 = 0
-        for wait in [0u64, 1000, 5000] {
-            turns += 1
-            std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
-            let .Some(h) = find<Hook>("hooks", l.hook) else { break }
-            let (s, w) = send_letter(h, l, turns)
-            status = s
-            why = w
-            if s >= 200 && s < 300 { break }
+        if find<Hook>("hooks", l.hook) is .Some(h) {
+            let (status, why) = send_letter(h, l, l.tries + 1)
+            let ok = status >= 200 && status < 300
+            if !ok && l.tries < 2 { Post.write(Letter { tries: l.tries + 1, due: now_ms() + if l.tries == 0 { 1000 } else { 5000 }, ..l.clone() }) } else if !ok || h.failed_at > 0 {
+                if find<Hook>("hooks", l.hook) is .Some(x) { keep("hooks", x.id, Hook { failed_at: if ok { 0 } else { now_s() }, failed_status: if ok { 0 } else { status }, failed_error: if ok { "" } else { why.clone() }, ..x.clone() }) }
+            }
         }
-        let .Some(h) = find<Hook>("hooks", l.hook) else { continue }
-        let ok = status >= 200 && status < 300
-        if ok && h.failed_at == 0 { continue }
-        keep("hooks", h.id, Hook { failed_at: if ok { 0 } else { now_s() }, failed_status: if ok { 0 } else { status }, failed_error: if ok { "" } else { why }, ..h.clone() })
+        Post.done(l.hook)
     }
 }
 

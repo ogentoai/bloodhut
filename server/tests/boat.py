@@ -237,6 +237,22 @@ def test_keys():
     r = ask('GET', '/ci'); is_((r[0], r[1]['code']), (501, 'not_supported'))
 
 
+def test_webhooks():
+    """Somebody's own server hears what happens, in letters that are signed."""
+    at = os.environ.get('PROXIES')
+    if not at: return
+    mark = os.urandom(4).hex(); w = ok(ask('POST', '/webhooks', {'url': f'https://hooks.test/flaky-{mark}', 'events': ['sandbox.ready', 'sandbox.archived'], 'name': 'h'}), 201); secret = w['secret']
+    i = make(name='hooked'); ok(ask('POST', f'/sandboxes/{i}/stop'), 202); wait(i, 'archived'); until = time.time() + 15
+    while time.time() < until:
+        got = [x for x in (json.loads(l) for l in open(f'{at}/letters') if mark in l)]; fine = [x for x in got if x['status'] == 200 and i in x['body']]
+        if len(fine) == 2: break
+        time.sleep(0.2)
+    is_(sorted((x['heads']['x-ascii-event'], x['heads']['x-ascii-attempt']) for x in fine), [('sandbox.archived', '2'), ('sandbox.ready', '2')])
+    for x in got:
+        h = x['heads']; b = json.loads(x['body']); is_(h['x-ascii-signature'], 'v1=' + hmac.new(secret.encode(), f"{h['x-ascii-delivery']}.{h['x-ascii-timestamp']}.{x['body']}".encode(), hashlib.sha256).hexdigest(), 'the signature'); is_((b['id'], b['type']), (h['x-ascii-delivery'], h['x-ascii-event']))
+    ok(ask('DELETE', f'/webhooks/{w["webhook"]["id"]}'))
+
+
 def test_ssh():
     """Through a port of its own, with any SSH client."""
     i = make(); k = 'ssh-ed25519 ' + base64.b64encode(struct.pack('>I', 11) + b'ssh-ed25519' + struct.pack('>I', 32) + os.urandom(32)).decode()

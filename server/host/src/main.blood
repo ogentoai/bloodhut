@@ -109,7 +109,7 @@ priv fn serve(l: std.os.Fd) needs { World, Names, Pumps, Lobby, std.tasks.Tasks 
     let door = std.sync.Channel.unbounded<i32>()
     scope {
         let all = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for i in 0..HANDS + 17 { all.push_linear(fork { hand(i, door) }) }
+        for i in 0..HANDS + 22 { all.push_linear(fork { hand(i, door) }) }
         receive(l, door)
         std.Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
     }
@@ -130,6 +130,7 @@ priv fn hand(i: u64, door: std.sync.Channel<i32>) needs { World, Names, Pumps, L
         14 => name_server()
         15 => certify_all()
         16 => keep_asleep()
+        17 | 18 | 19 | 20 | 21 => deliver()
         _ => greet(door)
     }
 }

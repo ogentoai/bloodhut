@@ -41,7 +41,8 @@ pub fn connect(b: Box, slot: u64, again: bool) needs { World } fails { Silent } 
     // Who lists a name server wants every name.
     let any = open
     for a in addresses { if within(a, "1.1.1.1") || within(a, "8.8.8.8") { any = true } }
-    let g = Gate { names: names.clone(), addresses: addresses.clone(), rules: [r.site.clone() for r in n.rules], open, web: n.web, any_name: any, proxy: n.proxy.clone() }
+    let proxy = if n.proxy.starts_with("https://") { tunnel(slot, n.proxy)? } else { n.proxy.clone() }
+    let g = Gate { names: names.clone(), addresses: addresses.clone(), rules: [r.site.clone() for r in n.rules], open, web: n.web, any_name: any, proxy }
     if n.rules.len() > 0 { keys(b, slot)? }
     gate(slot, g)?
     lay_rules(slot, .Some { addresses, names: named && !open, sites: named, web: n.web, all_tcp: n.proxy.len() > 0, rest: open })?
@@ -65,8 +66,11 @@ priv fn begin_there(slot: u64, memory_mb: u64, what: str) needs { World } fails 
     let id = guard_of(slot)
     let g = group_of(slot)
     let dir = gate_at(slot)
+    // Names are looked up in the world. Whoever this server asks may not be there, seen from that network.
+    std.sys.Fs.write("$dir/resolv.conf", std.bytes.of_str("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")) ?? ()
+    let names = "sh -c 'mount --bind \"$$1\" \"$$(readlink -f /etc/resolv.conf)\" 2> /dev/null; shift; exec \"$$@\"' -"
     let _ = shell("set -e; mkdir -p $g; echo ${memory_mb}M > $g/memory.max
-( echo 0 > $g/cgroup.procs; exec setsid ip netns exec hut$slot setpriv --reuid $id --regid $id --clear-groups --no-new-privs --bounding-set=-all env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=${sh(dir)} XDG_DATA_HOME=${sh(dir)} XDG_CONFIG_HOME=${sh(dir)} GOMEMLIMIT=64MiB $what ) > ${sh(dir)}/log 2>&1 < /dev/null &")?
+( echo 0 > $g/cgroup.procs; exec setsid ip netns exec hut$slot $names ${sh("$dir/resolv.conf")} setpriv --reuid $id --regid $id --clear-groups --no-new-privs --bounding-set=-all env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=${sh(dir)} XDG_DATA_HOME=${sh(dir)} XDG_CONFIG_HOME=${sh(dir)} GOMEMLIMIT=64MiB $what ) > ${sh(dir)}/log 2>&1 < /dev/null &")?
 }
 
 priv fn room_there(slot: u64) -> str needs { World } fails { Silent } {
@@ -108,6 +112,29 @@ priv fn tell_gate(dir: str, text: str) -> bool needs { Os, std.sys.Net } {
     let b = std.bytes.Bytes.new()
     while !std.bytes.ends_with(b, b"\n") { if (std.sys.Net.recv_upto(fd, mut b, 16) ?? 0) == 0 { return false } }
     std.bytes.starts_with(b, b"ok")
+}
+
+/// A proxy that wants to be spoken to in TLS. A program that does nothing else stands in between, and the gate speaks with that one.
+/// Gives the address of it, with the login that the proxy wants.
+priv fn tunnel(slot: u64, url: str) -> str needs { World } fails { Silent } {
+    let (_, host, port, _) = proxy_parts(url)
+    let login = if (try url.rfind("@")) is .Ok(i) { url[8..i + 1].clone() } else { "" }
+    let to = "http://${login}127.0.0.1:$TUNNEL"
+    let who_ = if (try std.sys.Ipv4Addr.parse(host)) is .Ok(_) { "checkIP = $host" } else { "checkHost = $host\nsni = $host" }
+    let text = "foreground = yes\npid =\nsyslog = no\ndebug = err\n[proxy]\nclient = yes\naccept = 127.0.0.1:$TUNNEL\nconnect = $host:$port\ndelay = yes\nverifyChain = yes\nCAfile = /etc/ssl/certs/ca-certificates.crt\n$who_\n"
+    let there = "ss -Hltn -N hut$slot 'sport = :$TUNNEL' | grep -q ."
+    let old = std.sys.Fs.read_text("${gate_at(slot)}/tunnel.conf") ?? ""
+    if old == text && (try shell(there)) is .Ok(_) { return to }
+    // Another proxy means another program. Everything in there ends, and begins again after this.
+    if old.len() > 0 { end_egress(slot) }
+    let dir = room_there(slot)?
+    leave(slot, "tunnel.conf", text)?
+    begin_there(slot, 320, "stunnel4 ${sh("$dir/tunnel.conf")}")?
+    for _ in 0..300u64 {
+        std.sys.Clock.sleep(std.time.millis(10))
+        if (try shell(there)) is .Ok(_) { return to }
+    }
+    fail silent("The program that speaks TLS with this proxy didn't begin. Is stunnel4 installed? ${clip((std.sys.Fs.read_text("$dir/log") ?? "").trim(), 300)}")
 }
 
 /// Our own certificate, which signs those of the sites with a rule. It is made once, and its key never leaves this server.

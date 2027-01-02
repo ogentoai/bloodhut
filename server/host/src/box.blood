@@ -316,10 +316,12 @@ pub shareable service Post {
     fn changed(b: Box, old: str)
     fn write(l: Letter)
     fn next() -> Option<Letter>
+    /// A letter to this address has arrived, or not.
+    fn done(hook: str)
 }
 
 /// Something that somebody's own server wants to hear.
-pub struct Letter { pub hook: str, pub id: str, pub body: str, pub at: u64, pub kind: str = "" }
+pub struct Letter { pub hook: str, pub id: str, pub body: str, pub at: u64, pub kind: str = "", pub tries: u64 = 0, pub due: u64 = 0 }
 
 /// Work that nobody waits for. One thing after the other, each only once.
 pub shareable service Work {
