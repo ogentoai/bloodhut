@@ -73,7 +73,7 @@ On an M1 Max, from asking until the first command has answered:
 
 After that a command takes 0.08 ms in the simulation. In Linux, bash takes 2.2 ms, Python some 10 ms and Node 18 ms.
 
-Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Agent37 2.1 s ([aisandboxbench](https://aisandboxbench.com), read on 31 December 2026). With 100 at once it is 7.2 s and 4.2 s, and 0.04 s for the fastest, Kedge ([ComputeSDK](https://www.computesdk.com/benchmarks/sandboxes/burst-tti), 25 December 2026). Bloodhut has no internet in between here, so this is not a fair race yet.
+Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Agent37 2.1 s ([aisandboxbench](https://aisandboxbench.com), read on 31 December 2026). With 100 at once it is 7.2 s and 4.2 s, and 0.04 s for the fastest, Kedge ([ComputeSDK](https://www.computesdk.com/benchmarks/sandboxes/burst-tti), 25 December 2026).
 
 `bench/speed.py` measures this over HTTP on the same computer, and `bench/memory.py` the memory. A hut takes 12 KB while it is simulated, 21 MB as Linux after one command, and nothing but disk while it sleeps.
 
@@ -86,11 +86,11 @@ Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Age
 ## What it can't do yet
 
 - **Servers.** What you read about here runs on a Mac. [On a server](server/README.md) every sandbox is real Linux from the start, and nothing is simulated.
-- **Keeping huts.** When you stop Bloodhut all huts are gone, also those that sleep. Get your files out first.
+- **Keeping huts.** They live for as long as Bloodhut runs, also those that sleep.
 - **More than one processor per machine.** On a Mac, Mitosis then answers 10 ms later.
 - About 120 machines at once, which is what macOS allows.
 - No terminal programs such as `vim`, no output while a command still runs, and no ports to the outside. A server has all three.
-- A copy of a hut has everything that was in its memory, also secrets, and the programs that run in the background. It doesn't have the command that is still running at that moment.
+- A copy of a hut has its memory and the programs that run in the background, but not the command that is still running at that moment.
 - `find` and `grep -r` list files by name in the simulation. Linux lists them in the order of its disk, which can be any order.
 
 ## Where it comes from

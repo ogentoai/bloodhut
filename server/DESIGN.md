@@ -16,7 +16,8 @@ One server with KVM becomes a home for sandboxes. It has a small API of its own,
 | Caddy | downloaded | HTTPS in front, and the program that adds keys on the way out |
 | stunnel, certbot | from the distribution | TLS with a proxy that wants it, and certificates |
 
-Firecracker and not Mitosis: it has filters for system calls and a jailer. Both speak the same API, so this can change later.
+Firecracker and not Mitosis: it has filters for system calls and a jailer. Both speak the same API, so this can change later. What else a
+server can be set to, like turning hyperthreading off, is in [its own guide](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md).
 
 ## A machine
 
@@ -56,7 +57,7 @@ gone, which is only so for the copy. Our change in the kernel (`kernel/copies.pa
 copy, and only the copy lets go. So commands and visitors of the original don't notice.
 
 **A disk grows while it is in use.** The file gets larger, Firecracker tells the machine, and the file system follows with the call that
-`resize2fs` uses. This server never looks into a disk of a sandbox, because what is in there can't be trusted.
+`resize2fs` uses. This server never looks into a disk of a sandbox.
 
 ## A build
 
