@@ -22,6 +22,7 @@ priv const HELP: str = "bloodhut-server: a home for sandboxes on a server of you
   bloodhut-server template add NAME IMAGE [ALSO…]   make a template for everybody, from an image or from a folder with a Dockerfile
   bloodhut-server template add agent37-hermes  one that Agent37 publishes, by its name
   bloodhut-server template list                what templates there are for everybody
+  bloodhut-server template drop NAME           take one away. Sandboxes that began with it go on
   bloodhut-server status                       what is going on
   bloodhut-server rest                         let everybody sleep, because this whole server starts again
   bloodhut-server back                         let them wake up again. They also do when the server begins

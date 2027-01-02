@@ -319,7 +319,10 @@ pub fn turn(id: str, status: str, change: (mut Box) -> () from { change }) -> Op
         change(mut b)
         if old != status && b.boat is .Some(x) { b.boat = .Some(clocked(x, status == "running", old == "running")) }
     })
-    if b is .Some(x) && old != status { Post.changed(x, old) }
+    if b is .Some(x) && old != status {
+        happened(x)
+        Post.changed(x, old)
+    }
     b
 }
 

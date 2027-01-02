@@ -376,6 +376,50 @@ def test_webhooks():
     for h in hooks.values(): ok(ask('DELETE', f'/v1/webhooks/{h["id"]}'))
 
 
+GATEWAY = """
+require('http').createServer((q, r) => { let b = ''; q.on('data', d => b += d); q.on('end', () => {
+  if (q.url !== '/v1/responses') { r.statusCode = 404; return r.end(); }
+  const j = JSON.parse(b); require('fs').appendFileSync('/tmp/said', JSON.stringify({ ...j, heads: q.headers }) + '\\n');
+  r.writeHead(200, { 'content-type': 'application/json' }); r.write(' '); setTimeout(() => r.end(JSON.stringify({ id: 'r', session_id: j.session_id || 'its-own', status: 'completed' })), 500); }); }).listen(3737)
+"""
+
+
+def crony():
+    """A sandbox with something in it that takes messages the way the agents of Agent37's templates do."""
+    i = make(); out(i, f'echo {base64.b64encode(GATEWAY.encode()).decode()} | base64 -d > /tmp/gateway.js; (setsid node /tmp/gateway.js > /tmp/gateway.log 2>&1 &); sleep 0.5; cat /tmp/gateway.log'); return i
+
+
+def test_crons():
+    """A message for the agent at set times. Here it is sent at once, and slow_crons waits for the clock."""
+    i = crony(); at = f'/v1/instances/{i}/crons'; cron = lambda **b: ask('POST', at, {'prompt': 'hello', 'schedule': '0 9 * * 1-5', **b})
+    c = ok(cron(name='c', timezone='America/New_York', colour=1), 201); is_({k: c[k] for k in ('name', 'agent', 'profile', 'timezone', 'enabled', 'last_run')}, {'name': 'c', 'agent': None, 'profile': None, 'timezone': 'America/New_York', 'enabled': True, 'last_run': None})
+    w = time.gmtime(c['next_run']); is_((w.tm_wday < 5, w.tm_hour in (13, 14), w.tm_min), (True, True, 0), 'nine in New York')
+    for b, word in (({'prompt': ''}, 'prompt is required.'), ({'schedule': '0 0 9 * * 1'}, 'five-field'), ({'schedule': '0 0 30 2 *'}, 'five-field'), ({'timezone': 'Mars/Base'}, 'IANA'), ({'agent': 'nobody'}, 'agent must be one of'), ({'agent': 'codex', 'profile': 'two'}, 'only supported with'), ({'enabled': 'yes'}, 'must be a boolean'), ({'name': 'n' * 81}, '80 characters')):
+        r = cron(**b); is_(r[0], 400, str(b)); has(r[1]['error']['message'], word)
+    is_(ok(ask('PATCH', f'{at}/{c["id"]}', {'enabled': False}))['next_run'], None); is_(ok(ask('PATCH', f'{at}/{c["id"]}', {'enabled': True}))['next_run'], c['next_run'])
+
+    def fired(c, **more):
+        r = ok(ask('POST', f'{at}/{c["id"]}/run'), 202)
+        for _ in range(60):
+            now = [x for x in ok(ask('GET', f'{at}/{c["id"]}/runs'))['data'] if x['id'] == r['id']][0]
+            if now['session_id'] and len(out(i, 'cat /tmp/said 2> /dev/null').splitlines()) >= more.get('said', 1) or now['reason']: return r, now
+            time.sleep(0.25)
+        raise Bad(f'nothing came of it: {now}')
+    r, now = fired(c); is_((r['status'], r['session_id'], r['reason']), ('triggered', None, None)); is_(now['session_id'], 'its-own')
+    said = json.loads(out(i, 'cat /tmp/said')); is_((said['input'], 'agent' in said, 'x-agent37-internal' in said['heads'], 'x-agent37-key' in said['heads']), ('hello', False, False, False))
+    do(i, 'sleep'); d = ok(cron(agent='hermes', profile='two', prompt='again'), 201); r, now = fired(d, said=2); is_(len(r['session_id']), 32); is_(now['session_id'], r['session_id'])
+    said = json.loads(out(i, 'tail -n 1 /tmp/said')); is_((said['input'], said['session_id'], said['agent'], said['profile']), ('again', r['session_id'], 'hermes', 'two'))
+    is_(len(ok(ask('GET', at))['data']), 2); do(i, 'stop'); r = ok(ask('POST', f'{at}/{d["id"]}/run'), 202); is_((r['status'], r['reason']), ('skipped', 'instance_stopped'))
+    ok(ask('DELETE', f'{at}/{d["id"]}')); is_(ask('DELETE', f'{at}/{d["id"]}')[0], 404)
+    is_([e['type'].split('.')[1] for e in ok(ask('GET', f'/v1/instances/{i}/events'))['events']], ['started', 'slept', 'woke', 'stopped']); is_(ask('GET', f'/v1/instances/{i}/events?from=oops')[0], 400)
+
+
+def slow_crons():
+    """Within a minute, by itself, and it wakes the sandbox for that."""
+    i = crony(); c = ok(ask('POST', f'/v1/instances/{i}/crons', {'prompt': 'tick', 'schedule': '* * * * *'}), 201); do(i, 'sleep'); time.sleep(max(0, c['next_run'] - time.time()) + 4)
+    c2 = ok(ask('GET', f'/v1/instances/{i}/crons/{c["id"]}')); is_((c['next_run'] <= c2['last_run'] <= c['next_run'] + 3, c2['next_run'] - c['next_run']), (True, 60)); is_(ok(ask('GET', f'/v1/instances/{i}'))['status'], 'running'); has(out(i, 'cat /tmp/said'), 'tick')
+
+
 def test_refusals():
     for body, word in (({'template': 'nope-nope'}, 'Unknown template'), ({'type': 'big'}, 'type must be'), ({'region': 'mars'}, 'region must be'), ({'idle_timeout_seconds': 5}, 'idle_timeout_seconds'), ({'env': {'bad-name': 'x'}}, 'not a valid name'), ({'resources': {'cpu': 1, 'memory': 100000}}, 'Unsupported resource')):
         r = ask('POST', '/v1/instances', body); is_(r[0], 400, str(body)); has(r[1]['error']['message'], word)
@@ -428,4 +472,6 @@ def go(tests, want, away, many):
 
 
 if __name__ == '__main__':
-    sys.exit(go({k[5:]: v for k, v in list(globals().items()) if k.startswith('test_')}, sys.argv[1:], lambda i: ask('DELETE', f'/v1/instances/{i}'), 5) > 0)
+    # What only waits for a clock runs when somebody asks for it by its name.
+    tests = {k.removeprefix('test_'): v for k, v in list(globals().items()) if k.startswith('test_') or k in sys.argv}
+    sys.exit(go(tests, sys.argv[1:], lambda i: ask('DELETE', f'/v1/instances/{i}'), 5) > 0)

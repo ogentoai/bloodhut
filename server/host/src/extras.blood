@@ -313,7 +313,7 @@ pub fn usage(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
     reply(200, "{\"from\":\"$from\",\"to\":\"$to\",\"total_micros\":$sum,\"by_integration\":{\"compute\":{\"cost_micros\":$sum,\"cpu_micros\":${price(all.cpu, 1, 2_000_000)},\"memory_micros\":${price(all.memory, 1, 1_750_000)},\"disk_micros\":${price(all.disk, 1, 80_000)},\"awake_minutes\":${all.awake / 60}},\"llm\":{\"cost_micros\":0,\"calls\":0,\"input_tokens\":0,\"output_tokens\":0},\"brave\":{\"cost_micros\":0},\"composio\":{\"cost_micros\":0},\"perflo\":{\"cost_micros\":0}},\"by_model\":[],\"days\":${list(rows)},\"instances\":${list(boxes_)}}")
 }
 
-priv fn from_day(s: str) -> u64 { if (try std.time.parse_date(s)) is .Ok(d) { (std.time.days_from_civil(d) * 86_400).to_u64() } else { 0 } }
+pub fn from_day(s: str) -> u64 { if (try std.time.parse_date(s)) is .Ok(d) { (std.time.days_from_civil(d) * 86_400).to_u64() } else { 0 } }
 
 priv fn show_used(u: Used, day: Option<str>, id: str) -> str {
     let j = js()

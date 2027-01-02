@@ -277,7 +277,8 @@ priv fn erase(id: str) needs { World } {
     std.sys.Fs.remove_tree(disks_of(id)) ?? ()
     std.sys.Fs.remove_tree("${Book.home()}/backups/$id") ?? ()
     for f in ["log", "log.1", "marks"] { std.sys.Fs.remove("${Book.home()}/logs/$id.$f") ?? () }
-    for k in Book.ids("backups") { if k.starts_with("$id/") { Book.drop("backups", k) } }
+    for w in ["backups", "crons"] { for k in Book.ids(w) { if k.starts_with("$id/") { Book.drop(w, k) } } }
+    Book.drop("happened", id)
     Book.drop(BOXES, id)
     Now.forget(id)
 }

@@ -69,6 +69,13 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                     if some.len() == 0 && a.parts.len() > 2 { fail fault(404, "not_found", "There is no such template.") }
                     return reply(200, "{\"data\":${quoted([t.name.clone() for t in some])}}")
                 }
+                if a.method == "DELETE" && a.parts.len() == 3 {
+                    let t = find<Template>(TEMPLATES, "system/${a.parts[2]}") ?? fail fault(404, "not_found", "There is no such template.")
+                    if t.name.starts_with("hut-") { fail bad("This server needs that one itself.") }
+                    Book.drop(TEMPLATES, "system/${t.name}")
+                    for r in t.revisions { drop_image(r.image.disk) }
+                    return reply(200, "{\"name\":\"${t.name}\",\"deleted\":true}")
+                }
                 let q = wish(l.body(a, 65_536)?)?
                 let name = q.text("name", "name must be a string.")? ?? fail bad("name is required.")
                 let port = q.whole("default_port", 1, 65_535, "default_port must be a port.")? ?? 0
@@ -152,6 +159,7 @@ pub fn errand(words: Vec<str>, set: Setting) -> u8 needs { std.sys.Fs, std.sys.P
             for x in ["-X", if what == "proof add" { "POST" } else { "DELETE" }, "-d", j.end(), "$at/proof"] { args.push(x.clone()) }
         }
         "template list" => args.push("$at/templates")
+        "template drop" => for x in ["-X", "DELETE", "$at/templates/${if words.len() > 2 { words[2].clone() } else { "" }}"] { args.push(x.clone()) }
         "template add" => {
             let j = js()
             let name = if words.len() > 2 { words[2].clone() } else { "" }

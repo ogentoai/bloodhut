@@ -28,6 +28,7 @@ pub fn care() needs { World } {
                 _ => {}
             }
         }
+        mind_crons(now)
         if turns % 5 == 0 { look_at_space() }
         if turns % 60 == 0 {
             at_night(now)
@@ -69,6 +70,8 @@ priv fn tidy(now: u64) needs { World } {
         if find<Once>(kind, id) is .Some(o) && o.at + most < now { Book.drop(kind, id) }
     } }
     forget_commands(now)
+    // A message of a cron whose sender ended with this server.
+    let _ = try shell("cd ${sh("${Book.home()}/crons")} 2> /dev/null && find . -type f -mmin +60 -delete; true")
     for id in Book.ids("stops") { if find<Stop>("stops", id) is .Some(s) && s.asked + 7 * 86_400_000 < now * 1000 { Book.drop("stops", id) } }
     for b in every<Build>("builds") {
         let old = std.num.max(b.created, b.finished)
@@ -105,6 +108,7 @@ pub fn chores() needs { World } {
                 }
                 "archive" => archive(w[1])?
                 "rest" => rest(w[1])
+                "cron" => send_cron(w[1], w[2], w[3])
                 "until" => time_is_up(w[1])?
                 "setup" => look_at_setup(w[1])
                 _ => {}

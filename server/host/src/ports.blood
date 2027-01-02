@@ -150,6 +150,8 @@ priv fn door(a: Ask, g: Goal) -> Door needs { Book, std.sys.Random, std.sys.Cloc
         return .In { add: "X-Agent37-Proxied: $id\r\nReferrer-Policy: same-origin\r\n", query: a.query.clone() }
     }
     let key = a.head("x-agent37-key")
+    // This server itself, with the message of a cron.
+    if a.head("x-agent37-internal").len() > 0 && same(a.head("x-agent37-internal"), Book.get("marks", "admin") ?? "-") { return .In { add: "", query: a.query.clone() } }
     if key.len() > 0 {
         let .Some(w) = who(if key.starts_with("Bearer ") { key[7..].trim() } else { key }, "") else { return .Out(flat(401, "invalid_api_key", BAD_KEY)) }
         if w.home != g.box.home { return .Out(flat(404, "not_found", "")) }
