@@ -1,11 +1,11 @@
 # Bloodhut on a server of your own
 
-One rented server becomes a home for sandboxes. Each one is a virtual machine of its own. You use them from your terminal, from JavaScript and from Python with [Bloodhut's own tools](../sdk/js/README.md). The server also speaks the APIs of [Agent37](https://www.agent37.com/docs/agents-api/overview.md) and of [boat.dev](https://docs.boat.dev), so what works with one of those works here with another address: their command line tools, their libraries, and your own code. Neither of the two has anything to do with Bloodhut.
+One rented server becomes a home for sandboxes. Each one is a virtual machine of its own. You use them from your terminal, from JavaScript and from Python with [Bloodhut's own tools](../sdk/js/README.md). The server also speaks the APIs of [Agent37](https://www.agent37.com/docs/agents-api/overview.md) and of [boat.dev](https://docs.boat.dev), so what works with one of those works here with another address: their command line tools, their libraries, and your own code.
 
 ## What you need
 
 - **A server with x86-64 and `/dev/kvm`.** A real machine (Hetzner's AX and EX, OVH, Latitude and the like), or a virtual one that lets others run in it (Vultr's VX1, Amazon's C8i, M8i and R8i, Google's and Azure's with nested virtualization on). Hetzner's *cloud* servers can't do this.
-- **Debian 12 or newer, or Ubuntu 22.04 or newer**, and nothing else of importance on it.
+- **Debian 12 or newer, or Ubuntu 22.04 or newer**, with nothing else on it.
 - **Open ports:** 80 and 443, 53 (TCP and UDP, for certificates), and 24000 to 24999 if you use boat's SSH.
 - **A domain, if you like.** Without one the server uses `<its address>.sslip.io`, and you can start at once.
 
@@ -127,9 +127,8 @@ Everybody makes templates of their own through the API, from a Dockerfile or fro
 
 - **A sandbox** is a Firecracker machine with a kernel of its own. The process of that machine runs as a user without rights, in a jail, with limits on memory and processor, in a network of its own. It can't reach this server, other sandboxes, or private addresses. The server believes nothing that comes out of one: it never mounts their disks and never follows their links.
 - **A key** is good for one workspace, and for everything in it. Keys can be taken back with `bloodhut-server key drop ID`.
-- **The owner** is root on the server, and can read everything on it. What a sandbox sends to the world comes from this server's address, so you are the one who hears about it.
+- **The owner** is root on the server, and can read everything on it. What a sandbox sends to the world comes from this server's address.
 - **Fair shares.** Every sandbox gets its processors and its memory, and not more. The disk and the network are shared, and nobody is held back there.
-- If people you don't know run things here, also turn off [hyperthreading](https://github.com/firecracker-microvm/firecracker/blob/main/docs/prod-host-setup.md) and keep Linux up to date, as Firecracker advises.
 
 ## How fast
 
@@ -158,6 +157,6 @@ The tests run against a server. [DESIGN.md](DESIGN.md) says how it works inside.
 | `tests/all.py`, `tests/boat.py` | ask everything of both APIs. `../sdk/js/test.mjs` and `../sdk/python/test.py` do that with Bloodhut's own |
 | `tests/cli.sh`, `tests/boat-cli.sh`, `tests/boat-sdk.*`, `tests/agent37-libs.sh` | use the tools of both services as they are |
 | `tests/odd.py` | sends what nobody expects, everywhere where something can be sent |
-| `tests/breaks.py` | ends the server in the middle of everything, hands over to a newer one, and cuts the power. Only for a server that nobody uses |
+| `tests/breaks.py` | ends the server in the middle of everything, hands over to a newer one, and cuts the power. For a test server |
 | `tests/install.sh`, `tests/update.sh` | install on a fresh Linux, and bring a newer version |
 | `tests/quick.py`, `tests/many.py`, `tests/lots.py` | measure how long things take, also with many at once and with hundreds of sandboxes |
