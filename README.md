@@ -4,9 +4,7 @@ Sandboxes for agents, in [Blood](https://github.com/anomalyco/blood). A hut star
 
 [![Watch it in 28 seconds, with sound](docs/film.jpg)](https://ogentoai.github.io/bloodhut/)
 
-> **This is a first version, for Macs with Apple silicon.** Nobody has reviewed its security, so don't let strangers in.
->
-> **For a server there is another one:** [`server`](server/README.md) turns a rented machine into a home for the same huts, which also speaks the APIs of Agent37 and boat.dev. The [command line tool and the libraries](#use-it) work with both.
+> **This one runs on a Mac with Apple silicon.** For a server there is another: [`server`](server/README.md) turns a rented machine into a home for the same huts, which also speaks the APIs of Agent37 and boat.dev. The [command line tool and the libraries](#use-it) work with both.
 
 ## Try it
 
@@ -89,11 +87,10 @@ Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Age
 
 - **Servers.** What you read about here runs on a Mac. [On a server](server/README.md) every sandbox is real Linux from the start, and nothing is simulated.
 - **Keeping huts.** When you stop Bloodhut all huts are gone, also those that sleep. Get your files out first.
-- **Security.** Nobody reviewed it. A copy of a machine also has the secrets that were in its memory.
 - **More than one processor per machine.** On a Mac, Mitosis then answers 10 ms later.
 - About 120 machines at once, which is what macOS allows.
 - No terminal programs such as `vim`, no output while a command still runs, and no ports to the outside. A server has all three.
-- A copy of a hut has the programs that run in the background, but not the command that is still running at that moment.
+- A copy of a hut has everything that was in its memory, also secrets, and the programs that run in the background. It doesn't have the command that is still running at that moment.
 - `find` and `grep -r` list files by name in the simulation. Linux lists them in the order of its disk, which can be any order.
 
 ## Where it comes from

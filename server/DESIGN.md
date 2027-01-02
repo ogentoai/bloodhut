@@ -16,8 +16,7 @@ One server with KVM becomes a home for sandboxes. It has a small API of its own,
 | Caddy | downloaded | HTTPS in front, and the program that adds keys on the way out |
 | stunnel, certbot | from the distribution | TLS with a proxy that wants it, and certificates |
 
-Firecracker and not Mitosis: it is audited, has filters for system calls and a jailer. Mitosis says about itself that it isn't ready for
-code you don't trust. Both speak the same API, so this can change later.
+Firecracker and not Mitosis: it has filters for system calls and a jailer. Both speak the same API, so this can change later.
 
 ## A machine
 

@@ -2,8 +2,6 @@
 
 One rented server becomes a home for sandboxes. Each one is a virtual machine of its own. You use them from your terminal, from JavaScript and from Python with [Bloodhut's own tools](../sdk/js/README.md). The server also speaks the APIs of [Agent37](https://www.agent37.com/docs/agents-api/overview.md) and of [boat.dev](https://docs.boat.dev), so what works with one of those works here with another address: their command line tools, their libraries, and your own code. Neither of the two has anything to do with Bloodhut.
 
-> **Nobody outside has reviewed the security of this yet.** The walls around a sandbox are Firecracker's, which Amazon uses for Lambda. What stands in front of them is new. Read [Who can do what](#who-can-do-what) before you let strangers in.
-
 ## What you need
 
 - **A server with x86-64 and `/dev/kvm`.** A real machine (Hetzner's AX and EX, OVH, Latitude and the like), or a virtual one that lets others run in it (Vultr's VX1, Amazon's C8i, M8i and R8i, Google's and Azure's with nested virtualization on). Hetzner's *cloud* servers can't do this.
