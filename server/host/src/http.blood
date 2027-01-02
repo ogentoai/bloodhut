@@ -18,6 +18,8 @@ pub struct Ask {
     pub size: u64
     pub chunked: bool
     pub stay: bool
+    /// Where the connection comes from, if no program stands in front that says so in the head.
+    pub peer: str = ""
 }
 
 pub fn Ask.head(a: Ask, name: str) -> str {

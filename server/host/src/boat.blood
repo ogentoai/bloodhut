@@ -218,7 +218,7 @@ pub fn show_boat(b: Box, include: str) -> str needs { Book, std.sys.Clock } {
     j.raw("billingMultiplier", multiplier(x.type_))
     j.s("machineProvider", "baremetal")
     j.raw("url", if up && !closed { std.json.encode(url_of(x.subdomain)) } else { "null" })
-    j.raw("ip", "null")
+    j.so("ip", if up { inner_ip(b.id) } else { "" })
     j.raw("sshEndpoint", if up && x.ssh > 0 && (!closed || b.network.inbound_allow.len() > 0) { std.json.encode("${ssh_host()}:${x.ssh}") } else { "null" })
     j.raw("createdAt", when(x.created_ms))
     j.raw("updatedAt", when(std.num.max(x.updated_ms, b.since * 1000)))
@@ -275,6 +275,12 @@ pub fn label_map(m: Map<str, str>) -> str {
     keys.sort()
     for k in keys { j.s(k, m.lookup(k) ?? "") }
     j.end()
+}
+
+/// The address of a sandbox as boat has it where machines have none of their own in the world. Its tools then use the endpoint for SSH.
+pub fn inner_ip(id: str) -> str {
+    let d = digest(id)
+    "fdb0:a7:${d[..4]}:${d[4..8]}:${d[8..12]}::1"
 }
 
 /// Where SSH for boat's sandboxes comes in.
@@ -439,7 +445,7 @@ priv fn new_boat(q: Wish, w: Who) -> (Box, str, str) needs { World } fails { Fau
     let from = q.text("from", "from must be the name of a saved snapshot.") catch { Fault { why, .. } => fail no(400, ask_, why) }
     let kind = q.text("type", "type must be small, default, large or xlarge.") catch { Fault { why, .. } => fail no(400, ask_, why) }
     let now = now_ms()
-    let x = Boat { subdomain: three_words(), created_ms: now, updated_ms: now, by: w.key.id.clone(), ssh: ssh_port() }
+    let x = Boat { subdomain: three_words(), created_ms: now, updated_ms: now, by: w.key.id.clone() }
     let (image, source) = if from is .Some(name) {
         let s = saved_by(w.home, name)?
         x.from = name.clone()
@@ -735,7 +741,7 @@ priv fn fork_boat(b: Box, q: Wish, w: Who, a: Ask) -> Reply needs { World } fail
     if x.erased { fail no(409, "snapshots_disabled", "This sandbox was made without snapshots, so its disk went when it stopped.") }
     if b.status != "running" && b.status != "stopped" { fail no(409, "sandbox_starting", "The sandbox can be forked when it runs or is stopped.") }
     let now = now_ms()
-    let y = Boat { subdomain: three_words(), created_ms: now, updated_ms: now, by: w.key.id.clone(), ssh: ssh_port(), type_: x.type_.clone(), environment: x.environment.clone(), version: x.version, no_env: x.no_env || (q.flag("noEnv", "noEnv must be a boolean.")? ?? false), monitoring: q.flag("monitoring", "monitoring must be a boolean.")? ?? x.monitoring, own_policy: x.own_policy, policy_ms: x.policy_ms, keys: x.keys.clone() }
+    let y = Boat { subdomain: three_words(), created_ms: now, updated_ms: now, by: w.key.id.clone(), type_: x.type_.clone(), environment: x.environment.clone(), version: x.version, no_env: x.no_env || (q.flag("noEnv", "noEnv must be a boolean.")? ?? false), monitoring: q.flag("monitoring", "monitoring must be a boolean.")? ?? x.monitoring, own_policy: x.own_policy, policy_ms: x.policy_ms, keys: x.keys.clone() }
     y.ttl = ttl_of(q.v.get_view("ttlSeconds"), 3600)?
     if q.get("labels") is .Some(v) { y.labels = labels_of(v)? }
     let c = Box { id: "bx-${boat_word(8)}", name: b.name.clone(), env: if y.no_env && !x.no_env { Map.new() } else { b.env.clone() }, ports: [], created: now / 1000, jail: "", pid: 0, slot: 0, runs: 0, restarts: 0, slept: 0, reason: .None, dozes: false, fresh: false, ..b.clone() }

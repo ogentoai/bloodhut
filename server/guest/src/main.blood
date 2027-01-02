@@ -225,9 +225,11 @@ priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
                 h.asked = conn
                 stays = true
             }
-            'r' => {
-                grow(mount_of(h))
-                let _ = say(conn, 'd', b"")
+            'r' => if Sys.fork() == 0 {
+                let ok = grow_to(mount_of(h), std.num.parse_u64(std.text.from_utf8_lossy(f.body)) ?? 0)
+                let _ = if ok { say(conn, 'd', b"") } else { say(conn, 'n', b"The machine doesn't see that its disk is larger.") }
+                part(conn)
+                Sys.exit(0)
             }
             _ => {
                 if Sys.fork() == 0 {

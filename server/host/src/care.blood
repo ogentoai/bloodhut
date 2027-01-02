@@ -28,7 +28,14 @@ pub fn care() needs { World } {
                 _ => {}
             }
         }
-        if turns % 60 == 0 { at_night(now) }
+        if turns % 60 == 0 {
+            at_night(now)
+            // Another firewall on this server may have cleared everything away, and ours with it.
+            if (try shell("nft list table inet bloodhut > /dev/null 2>&1")) is .Err(_) {
+                note("The rules of our network were gone. They are there again.")
+                ground(Book.set().net) catch { Silent { why } => note(why) }
+            }
+        }
         if turns % 1800 == 30 { tidy(now) }
     }
 }

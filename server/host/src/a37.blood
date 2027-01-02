@@ -67,8 +67,9 @@ pub fn url_of(label: str) -> str needs { Book } {
     "${s.scheme}://$label.${s.domain}"
 }
 
+/// A domain that somebody brought. `certified` is when it got its certificate.
 @derive(std.Json)
-pub struct Domain { pub home: str, pub name: str, pub active: bool, pub created: u64 }
+pub struct Domain { pub home: str, pub name: str, pub active: bool, pub created: u64, pub certified: u64 = 0 }
 
 pub fn domains_of(home: str) -> Vec<str> needs { Book } {
     let all: Vec<Domain> = [d.clone() for d in every<Domain>("domains") if d.home == home && d.active]
@@ -180,8 +181,9 @@ priv fn answered(r: Result<Reply, Fault>) -> Reply {
     }
 }
 
-/// The address of whoever asks, as the program in front of us says it.
+/// The address of whoever asks, as the program in front of us says it. Without one, nobody is believed about that.
 pub fn visitor(a: Ask) -> str {
+    if a.peer.len() > 0 { return a.peer.clone() }
     let all = a.head("x-forwarded-for")
     let parts = all.split(",")
     parts[parts.len() - 1].trim()

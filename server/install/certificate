@@ -1,0 +1,28 @@
+#!/bin/sh
+# Gets a certificate for a domain and for everything below it from Let's Encrypt. The server itself proves in DNS that the domain leads
+# here. Certbot keeps every certificate fresh from then on, by its own timer.
+#   certificate [NAME]       for this domain, or else for the domain of this server
+#   certificate drop NAME    lets go of one
+set -eu
+KIT=$(dirname "$(readlink -f "$0")"); CONF=/etc/bloodhut; FRONT=bloodhut-front; to=$CONF/certificates
+# OPTIONS and DOMAIN, and maybe EMAIL and ACME
+. $CONF/server.conf
+case ${1:-} in
+  ready)
+    # Certbot calls this when there is a new one. The program in front wants the certificate and its key in one file.
+    n=$(basename "$RENEWED_LINEAGE"); umask 027
+    cat "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/privkey.pem" > "$to/$n.new"
+    chgrp $FRONT "$to/$n.new"; mv "$to/$n.new" "$to/$n.pem"
+    systemctl reload $FRONT ;;
+  drop)
+    certbot delete --non-interactive --cert-name "$2" || true
+    [ ! -f "$to/$2.pem" ] || unlink "$to/$2.pem"
+    systemctl reload $FRONT ;;
+  *)
+    d=${1:-$DOMAIN}; who=--register-unsafely-without-email; [ -z "${EMAIL:-}" ] || who="--email $EMAIL"
+    certbot certonly --non-interactive --agree-tos $who --keep-until-expiring --cert-name "$d" -d "$d" -d "*.$d" ${ACME:+--server "$ACME"} \
+      --manual --preferred-challenges dns --manual-auth-hook "$KIT/bloodhut-server proof add $OPTIONS" \
+      --manual-cleanup-hook "$KIT/bloodhut-server proof drop $OPTIONS" --deploy-hook "$KIT/certificate ready"
+    # It may have been there already, from before the program in front.
+    [ -f "$to/$d.pem" ] || RENEWED_LINEAGE=/etc/letsencrypt/live/$d "$KIT/certificate" ready ;;
+esac

@@ -3,7 +3,7 @@
 # libelf-dev libssl-dev xz-utils kmod. About five minutes on eight cores. Gives vmlinux and modules.tar in the folder $1.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=${1:-$here/out}; work=${WORK:-$out/work}
-VERSION=6.18.71 SUM=
+VERSION=6.18.71
 BASE=https://raw.githubusercontent.com/firecracker-microvm/firecracker/v1.19.0/resources/guest_configs/microvm-kernel-ci-x86_64-6.18.config
 mkdir -p "$out" "$work"; cd "$work"
 if [ ! -d "linux-$VERSION" ]; then

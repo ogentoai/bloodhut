@@ -99,11 +99,16 @@ pub fn furnish(g: hut.wire.Go) needs { Sys } fails { Trouble } {
     for d in ["bin", "etc", "ca", "empty"] { folder("$ROOT/.hut/$d", 0o755) }
     folder("$ROOT/.hut/run", 0o755)
     let _ = mount("$TOOLS/bin", "$ROOT/.hut/bin", "", BIND, "")
+    folders("$ROOT${parts()}", 0o755)
+    let _ = mount("$TOOLS/modules", "$ROOT${parts()}", "", BIND, "")
     name_it(g.name)
     resolve(g.dns, g.fresh)
     let_in(g.ssh, g.ssh_key, environment(g, Person {}, []))
     trust(g.ca)
 }
+
+/// Where programs look for parts of the kernel. They are all built in, and the lists in there say so.
+priv fn parts() -> str needs { Sys } { "/lib/modules/${text_of("/proc/sys/kernel/osrelease").trim()}" }
 
 /// The name of the machine, and how it finds itself.
 pub fn name_it(name: str) needs { Sys } {
@@ -188,6 +193,18 @@ pub fn grow(data: str) needs { Sys } {
     if data.len() > 1 { fill("vdc", "$ROOT$data") }
 }
 
+/// The same as soon as the disk has this many bytes. Linux hears of that a moment after the server did it.
+pub fn grow_to(data: str, want: u64) -> bool needs { Sys } {
+    let disk = if data.len() > 1 { "vdc" } else { "vdb" }
+    let none: [u64; 1] = [0]
+    for _ in 0..5_000u64 {
+        if size_of(disk) >= want { break }
+        let _ = Sys.poll(mut none, 0, 1)
+    }
+    grow(data)
+    size_of(disk) >= want
+}
+
 priv fn fill(disk: str, at: str) needs { Sys } {
     let fd = open("/dev/$disk", 0, 0)
     let head: [u8; 1536] = [0; 1536]
@@ -223,7 +240,7 @@ pub fn hold(still: bool, data: str) needs { Sys } {
 pub fn let_go(data: str) needs { Sys } {
     Sys.sync()
     provide { std.mem.Arena } {
-        for p in ["/.hut/bin", "/.hut", if data.len() > 1 { data.clone() } else { "/.hut" }, ""] {
+        for p in [parts(), "/.hut/bin", "/.hut", if data.len() > 1 { data.clone() } else { "/.hut" }, ""] {
             // Detached if something still holds it. Everything is written by then.
             if Sys.umount(c("$ROOT$p"), 0) != 0 { let _ = Sys.umount(c("$ROOT$p"), 2) }
         }

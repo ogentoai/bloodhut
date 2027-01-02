@@ -90,6 +90,10 @@ priv fn sit(mut ear: std.sys.Poller, mut waits: Map<i32, u64>, raw: i32, now: u6
 pub fn greet(door: std.sync.Channel<i32>) needs { World, Names, Pumps, Lobby } {
     while true {
         let .Ok(raw) = try door.recv() else { return }
+        if Now.whose(raw) is .Some(id) {
+            let_in_by_ssh(id, std.os.from_raw(raw))
+            continue
+        }
         let .Some(l) = Line.open(std.os.from_raw(raw)) else { continue }
         help(move l)
     }
@@ -115,8 +119,10 @@ priv fn help_once(move l: Line) -> Option<Line> needs { World, Names, Pumps } {
         l.close()
         return .None
     }
-    let label = label_of(a.host) ?? ""
-    if label.len() > 0 && label != "api" && label != "sandbox" && label != "boat" && label != "www" { return visit(move l, a, label) }
+    // Without a program in front, who comes along can only be seen at the connection itself.
+    if Book.set().public { a.peer = peer_of(l.fd.borrow().raw_fd()) }
+    let (label, home) = label_of(a.host) ?? ("", "")
+    if label.len() > 0 && label != "api" && label != "sandbox" && label != "boat" && label != "www" { return visit(move l, a, label, home) }
     let r = front(mut l, a)
     // What they still sent along is read, so that the next question begins where it begins.
     if l.unread && !a.chunked && a.size <= 1 << 20 { let _ = try l.body(a, 1 << 20) }

@@ -24,12 +24,8 @@ pub fn new_key(home: str, name: str) -> (str, Key) needs { Book, std.sys.Random,
 
 pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
     let what = if a.parts.len() > 1 { a.parts[1].clone() } else { "" }
-    // Caddy asks here if it may get a certificate for a name. That is no secret.
-    if what == "ask" {
-        let d = small(a.q("domain") ?? "")
-        let ok = d == Book.set().domain || label_of(d) is .Some(x) && (x == "api" || x == "sandbox" || goal(x) is .Some(_))
-        return if ok { reply(200, "{}") } else { reply(404, "{}") }
-    }
+    // The owner is on this server itself. Who comes from outside has an address of their own, and the program in front says so.
+    if visitor(a).len() > 0 && !visitor(a).starts_with("127.") { return wrong(fault(404, "not_found", "Resource not found.")) }
     if !same(a.head("x-admin"), Book.get("marks", "admin") ?? "-") { return wrong(fault(401, "invalid_api_key", "This is for the owner of the server.")) }
     let r: Result<Reply, Fault> = try {
         match what {
@@ -65,6 +61,11 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
             }
             "templates" => {
                 // Templates for everybody on this server.
+                if a.method == "GET" {
+                    let some = [t.clone() for t in every<Template>(TEMPLATES) if t.home == "system" && !t.name.starts_with("hut-") && (a.parts.len() == 2 || t.name == a.parts[2])]
+                    if some.len() == 0 && a.parts.len() > 2 { fail fault(404, "not_found", "There is no such template.") }
+                    return reply(200, "{\"data\":${quoted([t.name.clone() for t in some])}}")
+                }
                 let q = wish(l.body(a, 65_536)?)?
                 let name = q.text("name", "name must be a string.")? ?? fail bad("name is required.")
                 let port = q.whole("default_port", 1, 65_535, "default_port must be a port.")? ?? 0
@@ -91,6 +92,26 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
         .Ok(x) => x.clone()
         .Err(f) => wrong(f)
     }
+}
+
+/// The templates that Agent37 has for everybody, and the port of each. They publish these images themselves, under the MIT license.
+priv fn known(name: str) -> Option<(str, u64, str)> {
+    if !name.starts_with("agent37-") { return .None }
+    let short = name[8..].clone()
+    let (port, about): (u64, str) = match short {
+        "base" => (0, "A plain Linux sandbox: Node, Python, git, build tools, and a terminal on port 7681.")
+        "ubuntu" => (0, "Ubuntu with Docker, Compose and buildx, and a desktop on port 6080.")
+        "hermes" => (3737, "Hermes, the general agent: chat, browsing, code, files.")
+        "openclaw" => (3737, "OpenClaw, the general agent: chat, headless browsing, code, files.")
+        "claude-code" => (3737, "Claude Code, Anthropic's coding agent, on your own account.")
+        "codex" => (3737, "Codex, OpenAI's coding agent, on your own account.")
+        "grok" => (3737, "Grok, xAI's coding agent, on your own key.")
+        "opencode" => (3737, "OpenCode, the open-source coding agent, on your own key.")
+        "pi" => (3737, "Pi, the minimal open-source agent, on your own key.")
+        "n8n" => (5678, "n8n, the workflow automation tool.")
+        _ => return .None
+    }
+    .Some(("ghcr.io/agent37-platform/$short:latest", port, about))
 }
 
 /// What the command line does when it isn't the server: it asks the one that runs.
@@ -120,12 +141,22 @@ pub fn errand(words: Vec<str>, set: Setting) -> u8 needs { std.sys.Fs, std.sys.P
             j.s("word", std.sys.Env.var("CERTBOT_VALIDATION") ?? "")
             for x in ["-X", if what == "proof add" { "POST" } else { "DELETE" }, "-d", j.end(), "$at/proof"] { args.push(x.clone()) }
         }
+        "template list" => args.push("$at/templates")
         "template add" => {
             let j = js()
-            j.s("name", if words.len() > 2 { words[2].clone() } else { "" })
+            let name = if words.len() > 2 { words[2].clone() } else { "" }
+            j.s("name", name)
             let from = if words.len() > 3 { words[3].clone() } else { "" }
-            // A folder with a Dockerfile, or the name of an image.
-            if std.sys.Fs.exists("$from/Dockerfile") ?? false { j.s("folder", std.sys.Fs.resolve(from) ?? from) } else { j.s("image_ref", from) }
+            // A folder with a Dockerfile, or the name of an image. Those of Agent37 are known.
+            if from.len() == 0 {
+                let .Some(k) = known(name) else {
+                    std.sys.Stdio.eprintln("Say from what: the name of an image, or a folder with a Dockerfile. Without that there are agent37-base, -ubuntu, -hermes, -openclaw, -claude-code, -codex, -grok, -opencode, -pi and -n8n.")
+                    return 2
+                }
+                j.s("image_ref", k.0)
+                if k.1 > 0 { j.n("default_port", k.1) }
+                j.s("description", k.2)
+            } else if std.sys.Fs.exists("$from/Dockerfile") ?? false { j.s("folder", std.sys.Fs.resolve(from) ?? from) } else { j.s("image_ref", from) }
             if words.len() > 4 { j.raw("aliases", quoted(words.slice(4, words.len()))) }
             for x in ["-d", j.end(), "$at/templates"] { args.push(x.clone()) }
         }

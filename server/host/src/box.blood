@@ -171,6 +171,12 @@ pub shareable service Now {
     /// Adds figures about a sandbox, one for each minute.
     fn measure(id: str, m: Mark)
     fn measured(id: str) -> Vec<Mark>
+    /// The ports for SSH that are open now, and if one is.
+    fn opened(ports: Vec<u64>)
+    fn is_open(port: u64) -> bool
+    /// This connection came by the port of that sandbox. Asked for once.
+    fn meant(raw: i32, id: str)
+    fn whose(raw: i32) -> Option<str>
 }
 
 /// How a sandbox was at some moment.
@@ -182,6 +188,8 @@ priv struct Desk {
     touched: Map<str, u64> = Map.new()
     inside: Map<str, u64> = Map.new()
     marks: Map<str, Vec<Mark>> = Map.new()
+    ports: Vec<u64> = []
+    meant: Map<i32, str> = Map.new()
 }
 
 priv fn desk() -> Shared<Mutex<Desk>> { std.sync.Shared.new_mutex<Desk>(Desk {}) }
@@ -239,6 +247,10 @@ pub layer Now.Here: Now needs { std.sys.Clock } {
         })
     }
     fn measured(id: str) -> Vec<Mark> { std.sync.Shared.with_mutex(book, { b => b.marks.lookup(id) ?? [] }) }
+    fn opened(ports: Vec<u64>) { std.sync.Shared.with_mutex(book, { mut b => b.ports = ports.clone() }) }
+    fn is_open(port: u64) -> bool { std.sync.Shared.with_mutex(book, { b => b.ports.contains(port) }) }
+    fn meant(raw: i32, id: str) { std.sync.Shared.with_mutex(book, { mut b => b.meant.insert(raw, id.clone()) }) }
+    fn whose(raw: i32) -> Option<str> { std.sync.Shared.with_mutex(book, { mut b => b.meant.remove(raw) }) }
 }
 
 pub fn box(id: str) -> Option<Box> needs { Book } { find<Box>(BOXES, id) }

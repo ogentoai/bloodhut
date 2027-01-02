@@ -2,23 +2,32 @@ namespace hut.server
 
 // Every sandbox of boat that has a key for SSH gets a port of this server, and who connects there speaks with its SSH server.
 
-/// Opens and closes those ports as sandboxes come and go, and lets visitors in.
-pub fn ssh_doors() needs { World, Pumps } {
+/// Opens and closes those ports as sandboxes come and go. Who comes in is helped by the same hands as everybody else, so that nobody
+/// here waits for a sandbox that is slow.
+pub fn ssh_doors(door: std.sync.Channel<i32>) needs { World } {
     let .Some(ear) = (try std.sys.Poll.open()).ok() else { return }
     // The port, its number here, and whose it is.
     let open_: Map<u64, (i32, str)> = Map.new()
     let events: Vec<std.sys.PollEvent> = []
     let looked: u64 = 0
+    let seen: u64 = std.u64.MAX
     while true {
-        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(200_000_000)) ?? 0
+        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(20_000_000)) ?? 0
         for e in events {
             let .Some(o) = open_.lookup(e.token.raw) else { continue }
             let l = std.os.from_raw(o.0)
-            while (try std.sys.Net.accept(l)) is .Ok(fd) { let_in_by_ssh(o.1, move fd) }
+            while (try std.sys.Net.accept(l)) is .Ok(fd) {
+                let raw = std.os.into_raw(move fd)
+                Now.meant(raw, o.1)
+                if door.send(raw) is .Err(_) { hang_up(raw) }
+            }
             let _ = std.os.into_raw(move l)
         }
+        // A port that couldn't be opened is tried again after a while.
         let now = now_ms()
-        if now < looked + 200 { continue }
+        let turns = Book.turns(BOXES)
+        if turns == seen && now < looked + 5_000 { continue }
+        seen = turns
         looked = now
         let want: Map<u64, str> = Map.new()
         for b in boxes() { if b.boat is .Some(x) && x.ssh > 0 && x.keys.len() > 0 && b.status == "running" && (b.network.inbound == "open" || b.network.inbound_allow.len() > 0) { want.insert(x.ssh, b.id.clone()) } }
@@ -40,11 +49,12 @@ pub fn ssh_doors() needs { World, Pumps } {
             }
             open_.insert(p, (raw, want.lookup(p) ?? ""))
         }
+        Now.opened(open_.keys())
     }
 }
 
 /// Brings a visitor to the SSH server of a sandbox, if they may come from where they are.
-priv fn let_in_by_ssh(id: str, move fd: std.os.Fd) needs { World, Pumps } {
+pub fn let_in_by_ssh(id: str, move fd: std.os.Fd) needs { World, Pumps } {
     let raw = std.os.into_raw(move fd)
     let .Some(b) = box(id) else {
         hang_up(raw)
@@ -75,7 +85,7 @@ priv fn let_in_by_ssh(id: str, move fd: std.os.Fd) needs { World, Pumps } {
 }
 
 /// The address at the other end of a connection.
-priv fn peer_of(raw: i32) -> str needs { Os } {
+pub fn peer_of(raw: i32) -> str needs { Os } {
     let a: [u8; 28] = [0; 28]
     let n: [u32; 1] = [28]
     if Os.peer(raw, mut a, mut n) != 0 { return "" }

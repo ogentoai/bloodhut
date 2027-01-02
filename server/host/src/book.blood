@@ -10,6 +10,8 @@ pub shareable service Book {
     fn drop(kind: str, id: str)
     fn ids(kind: str) -> Vec<str>
     fn all(kind: str) -> Vec<str>
+    /// How often anything of this kind changed. Who waits for something only has to look when this is another number.
+    fn turns(kind: str) -> u64
     /// The folder of this server.
     fn home() -> str
     /// The settings it was started with.
@@ -40,9 +42,13 @@ pub struct Setting {
     pub ssh: u64 = 24000
     /// The address on which it answers questions for names, for certificates. Nothing means that it does not.
     pub dns: str = ""
+    /// The address at which the outside finds this server. Nothing means that its own domain says so.
+    pub address: str = ""
 }
 
-priv struct Shelf { kinds: Map<str, std.OrderedMap<str, str>> = Map.new() }
+priv struct Shelf { kinds: Map<str, std.OrderedMap<str, str>> = Map.new(), turns: Map<str, u64> = Map.new() }
+
+priv fn turn_page(mut s: Shelf, kind: str) { s.turns.insert(kind.clone(), (s.turns.lookup(kind) ?? 0) + 1) }
 
 /// The name of a file for this thing. What isn't safe in a name is written out.
 priv fn file_of(data: str, kind: str, id: str) -> str { "$data/state/$kind/${encoded(id)}.json" }
@@ -61,6 +67,7 @@ pub layer Book.Kept(move setting: Setting): Book needs { std.sys.Fs, std.sys.Std
                     done = true
                 }
             })
+            if done { turn_page(mut s, kind) }
             done
         })
         if ok && old != text { write(setting.data, kind, id, text, shelf) }
@@ -70,15 +77,20 @@ pub layer Book.Kept(move setting: Setting): Book needs { std.sys.Fs, std.sys.Std
         std.sync.Shared.with_mutex(shelf, { mut s =>
             if !s.kinds.contains(kind) { s.kinds.insert(kind.clone(), std.OrderedMap.new<str, str>()) }
             let _ = s.kinds.modify(kind, { mut k => k.insert(id.clone(), text.clone()) })
+            turn_page(mut s, kind)
         })
         write(setting.data, kind, id, text, shelf)
     }
     fn drop(kind: str, id: str) {
-        std.sync.Shared.with_mutex(shelf, { mut s => { let _ = s.kinds.modify(kind, { mut k => { let _ = k.remove(id) } }) } })
+        std.sync.Shared.with_mutex(shelf, { mut s =>
+            let _ = s.kinds.modify(kind, { mut k => { let _ = k.remove(id) } })
+            turn_page(mut s, kind)
+        })
         std.sys.Fs.remove(file_of(setting.data, kind, id)) ?? ()
     }
     fn ids(kind: str) -> Vec<str> { std.sync.Shared.with_mutex(shelf, { s => if s.kinds.get_view(kind) is .Some(k) { k.keys() } else { [] } }) }
     fn all(kind: str) -> Vec<str> { std.sync.Shared.with_mutex(shelf, { s => if s.kinds.get_view(kind) is .Some(k) { k.values() } else { [] } }) }
+    fn turns(kind: str) -> u64 { std.sync.Shared.with_mutex(shelf, { s => s.turns.lookup(kind) ?? 0 }) }
     fn home() -> str { setting.data.clone() }
     fn set() -> Setting { setting.clone() }
 }

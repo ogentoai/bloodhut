@@ -181,7 +181,7 @@ pub fn domains(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fau
         let why = "domain must be a domain name of your own, like acme-agents.com."
         let name = small(wish(l.body(a, 65536)?)?.text("domain", why)? ?? fail bad(why))
         if (site_of(name) ?? "") != name || name.starts_with("*") { fail bad(why) }
-        let ours = Book.set().domain
+        let ours = our_name()
         if name == ours || ours.ends_with(".$name") || name.ends_with(".$ours") { fail bad("$name is the domain of this server itself.") }
         if find<Domain>("domains", name) is .Some(_) { fail fault(409, "domain_exists", "$name is already registered.") }
         if mine.len() >= 5 { fail bad("A workspace can have up to 5 domains.") }
@@ -195,26 +195,31 @@ pub fn domains(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fau
     if n == 3 && a.method == "GET" { return reply(200, show_domain(d)) }
     if n == 3 && a.method == "DELETE" {
         Book.drop("domains", d.name)
+        if d.certified > 0 { Book.put("gone", d.name, "") }
         return reply(200, "{\"domain\":\"${d.name}\",\"deleted\":true}")
     }
     if n == 4 && a.parts[3] == "verify" && a.method == "POST" {
         // Any name below it has to lead here. One that nobody asked for before can't be remembered by somebody in between.
         let probe = "hut-${hex_of(6)}.${d.name}"
-        let here = shell("getent ahostsv4 ${sh("api.${Book.set().domain}")} | cut -d' ' -f1 | sort -u") ?? ""
-        let there = shell("getent ahostsv4 ${sh(probe)} | cut -d' ' -f1 | sort -u") ?? ""
-        if there.trim().len() > 0 && there.trim() == here.trim() { d.active = true }
+        let there = (shell("getent ahostsv4 ${sh(probe)} | cut -d' ' -f1 | sort -u") ?? "").trim()
+        if there.len() > 0 && there == own_address() { d.active = true }
         keep("domains", d.name, d)
         return reply(200, show_domain(d))
     }
     fail fault(404, "not_found", "Resource not found.")
 }
 
-priv fn show_domain(d: Domain) -> str needs { Book } {
+priv fn show_domain(d: Domain) -> str needs { Book, std.sys.Fs } {
+    let us = our_name()
+    let answers = Book.set().dns.len() > 0
+    // Who doesn't want to give away the whole domain can also make these two records, and the names below it lead here as well.
+    let records: Vec<str> = ["{\"type\":\"CNAME\",\"name\":\"*.${d.name}\",\"value\":\"api.$us\"}"]
+    if answers { records.push("{\"type\":\"CNAME\",\"name\":\"_acme-challenge.${d.name}\",\"value\":\"${proof_key(d.name)}._acme-challenge.$us\"}") }
     let j = js()
     j.s("domain", d.name)
     j.s("status", if d.active { "active" } else { "pending" })
-    // Here a star record is enough. Nobody has to give away the whole domain.
-    j.raw("dns", "{\"type\":\"CNAME\",\"name\":\"*.${d.name}\",\"value\":\"api.${Book.set().domain}\",\"nameservers\":[]}")
+    j.raw("dns", if answers { "{\"type\":\"NS\",\"name\":\"${d.name}\",\"nameservers\":[\"ns1.$us\",\"ns2.$us\"],\"records\":${list(records)}}" } else { "{\"type\":\"CNAME\",\"name\":\"*.${d.name}\",\"value\":\"api.$us\",\"nameservers\":[],\"records\":${list(records)}}" })
+    if certifies() { j.s("certificate", if d.certified > 0 { "ready" } else { "pending" }) }
     j.n("created", d.created)
     j.end()
 }

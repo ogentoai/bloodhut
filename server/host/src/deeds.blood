@@ -131,6 +131,8 @@ pub fn announce(move b: Box) needs { World } fails { Fault } {
     queue_for_room()
     defer Now.free(ROOM)
     room_for(b.memory, 0)?
+    // Two that come at the same moment are one after the other here, so they can't get the same port.
+    if b.boat is .Some(x) { b.boat = .Some(Boat { ssh: ssh_port(), ..x.clone() }) }
     keep(BOXES, b.id, b)
     let _ = Now.hold(b.id, "create")
     Post.changed(b, "")
@@ -386,7 +388,7 @@ pub fn resize(id: str, cpu: u64, memory: u64, disk: u64) needs { World } fails {
         try {
             grow_file(f, disk << 30)?
             look_again(Book.home(), b.jail)?
-            let _ = answer_to(talk_of(Book.home(), b.jail), 'r', [], 120_000)?
+            let _ = answer_to(talk_of(Book.home(), b.jail), 'r', std.bytes.of_str("${disk << 30}"), 120_000)?
         } catch { Silent { why } => fail fault(502, "provisioning_failed", "The disk didn't grow: $why") }
         let _ = amend(id, { mut x => x.disk = disk })
     }

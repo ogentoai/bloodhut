@@ -15,19 +15,15 @@ pub struct Goal {
     pub embed: str = ""
 }
 
-/// What stands before the domain of this server, or before a domain that somebody brought. Nothing if it is another name.
-pub fn label_of(host: str) -> Option<str> needs { Book } {
-    let ours = Book.set().domain
-    let all: Vec<str> = [ours.clone()]
-    // Most visitors come for our own name, and then nobody has to look at the others.
-    if !host.ends_with(".$ours") { for d in every<Domain>("domains") { if d.active { all.push(d.name.clone()) } } }
-    for d in all {
-        if d.len() > 0 && host.len() > d.len() + 1 && host.ends_with(".$d") {
-            let l = host[..host.len() - d.len() - 1].clone()
-            return if l.contains(".") { .None } else { .Some(l) }
-        }
-    }
-    .None
+/// What stands before the domain of this server, or before a domain that somebody brought, and then also whose domain it is. Nothing if
+/// it is another name.
+pub fn label_of(host: str) -> Option<(str, str)> needs { Book } {
+    let dot = host.find(".") ?? return .None
+    let label = host[..dot].clone()
+    let rest = host[dot + 1..].clone()
+    if rest == our_name() { return .Some((label, "")) }
+    let d = find<Domain>("domains", rest)?
+    if d.active { .Some((label, d.home.clone())) } else { .None }
 }
 
 pub fn goal(label: str) -> Option<Goal> needs { Book } {
@@ -217,9 +213,14 @@ pub fn for_program(a: Ask, port: u64, query: str, scheme: str, from: str) -> str
     out
 }
 
-/// Brings a visitor to a port. Gives the connection back if that didn't work, and they heard why.
-pub fn visit(move l: Line, a: Ask, label: str) -> Option<Line> needs { World, Pumps } {
+/// Brings a visitor to a port. Gives the connection back if that did not work, and they heard why. With `home`, they came by the domain of
+/// that workspace, and only its own sandboxes are there.
+pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs { World, Pumps } {
     let .Some(g) = goal(label) else {
+        let ok = l.answer(a, flat(404, "not_found", ""))
+        return back(move l, a, ok)
+    }
+    if home.len() > 0 && g.box.home != home {
         let ok = l.answer(a, flat(404, "not_found", ""))
         return back(move l, a, ok)
     }

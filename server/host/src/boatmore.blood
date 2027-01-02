@@ -520,17 +520,19 @@ pub fn boat_about(mut l: Line, a: Ask, w: Who, b: Box) -> Reply needs { World } 
             let done = amend(b.id, { mut z => if z.boat is .Some(y) && !y.keys.contains(k.line) {
                 let o = y.clone()
                 o.keys.push(k.line.clone())
-                if o.ssh == 0 { o.ssh = ssh_port() }
                 z.boat = .Some(o)
             } }) ?? b.clone()
             answer_to_json(talk_of(Book.home(), done.jail), 'u', hut.wire.Change { ssh: .Some("${std.text.join(boat_of(done).keys, "\n")}\n") }, 10_000) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
             let f = "/tmp/hut-${hex_of(8)}"
             let public = (shell("umask 077; cat > $f <<'END'\n${b.ssh_key}\nEND\n${sh("${Book.set().kit}/ssh-keygen")} -y -f $f; rm -f $f") ?? "").trim()
-            // The door for it opens within half a second.
-            std.sys.Clock.sleep(std.time.millis(500))
+            // The door for it opens within a moment.
+            for _ in 0..200u64 {
+                if Now.is_open(boat_of(done).ssh) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
             let j = fine("sshkey.added")
             j.b("success", true)
-            j.raw("machineIp", "null")
+            j.s("machineIp", inner_ip(b.id))
             j.s("sshUser", "user")
             j.s("sshEndpoint", "${ssh_host()}:${boat_of(done).ssh}")
             j.s("hostKey", public)
