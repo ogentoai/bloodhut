@@ -56,7 +56,7 @@ if [ -n "${TEMPLATES-x}" ]; then
   api POST /v1/domains -d "{\"domain\":\"$OWN\"}" > "$W/domain"; grep -q "ns1.$D" "$W/domain" || { cat "$W/domain"; exit 1; }
   inside sh -c "cp /etc/resolv.conf /root/resolv.conf; echo nameserver $ip > /etc/resolv.conf"
   api POST "/v1/domains/$OWN/verify" | grep -q '"active"' || { echo "the domain isn't active"; exit 1; }
-  i=0; until api GET "/v1/domains/$OWN" | grep -q '"certificate":"ready"'; do i=$((i+1)); [ $i -lt 120 ] || { inside journalctl -u bloodhut -n 5 --no-pager -o cat; echo "no certificate for $OWN"; exit 1; }; sleep 0.5; done
+  i=0; until api GET "/v1/domains/$OWN" | grep -q '"certificate":"ready"'; do i=$((i+1)); [ $i -lt 240 ] || { inside journalctl -u bloodhut -n 5 --no-pager -o cat; echo "no certificate for $OWN"; exit 1; }; sleep 0.5; done
   r=$(curl -sS --cacert "$W/root.pem" --resolve "$id-8000.$OWN:443:$ip" -H "X-Agent37-Key: $key" "https://$id-8000.$OWN/"); [ "$r" = "still here" ] || { echo "$r"; exit 1; }
   say "a domain of one's own" "ok, its certificate after $i half seconds: $r"
   inside sh -c 'cat /root/resolv.conf > /etc/resolv.conf'

@@ -183,7 +183,8 @@ pub fn certifies() -> bool needs { Book, std.sys.Fs } { std.sys.Fs.exists(certif
 
 /// Gets certificates for domains that people brought, one after the other, and lets go of those that are gone.
 pub fn certify_all() needs { World } {
-    let tried: Map<str, u64> = Map.new()
+    // When each is asked for again, and how often it was in vain.
+    let again: Map<str, (u64, u64)> = Map.new()
     while certifies() {
         std.sys.Clock.sleep(std.time.millis(1000))
         for name in Book.ids("gone") {
@@ -191,12 +192,16 @@ pub fn certify_all() needs { World } {
             Book.drop("gone", name)
         }
         for d in every<Domain>("domains") {
-            // Let's Encrypt stops listening to who asks for the same again and again in vain.
-            if !d.active || d.certified > 0 || (if tried.get_view(d.name) is .Some(t) { t + 900 > now_s() } else { false }) { continue }
-            let _ = tried.insert(d.name.clone(), now_s())
+            let (at, times) = again.lookup(d.name) ?? (0u64, 0u64)
+            if !d.active || d.certified > 0 || at > now_s() { continue }
             match try shell("${sh(certifier())} ${sh(d.name)}") {
                 .Ok(_) => revise<Domain>("domains", d.name, { mut x => x.certified = now_s() })
-                .Err(e) => note("${d.name} has no certificate yet: ${clip(e.why, 300)}")
+                .Err(e) => {
+                    // Something small can go wrong once. But Let's Encrypt stops listening to who asks in vain five times in an hour.
+                    let wait: u64 = if times == 0 { 60 } else if times == 1 { 300 } else if times == 2 { 900 } else { 3600 }
+                    again.insert(d.name.clone(), (now_s() + wait, times + 1))
+                    note("${d.name} has no certificate yet, and is asked for again in ${wait / 60} minutes: ${clip(e.why, 300)}")
+                }
             }
         }
     }

@@ -284,7 +284,8 @@ if [ $WITH_FRONT = yes ] && ! [ -f "$CONF/certificates/$DOMAIN.pem" ]; then
   for n in "$DOMAIN" "any.$DOMAIN"; do [ -n "$ACME" ] || ask "$n" A | grep -qxF "$ADDRESS" || missing=yes; done
   [ -n "$ACME" ] || ask "_acme-challenge.$DOMAIN" TXT | grep -qF "$word" || missing=yes
   CERTBOT_DOMAIN=$DOMAIN CERTBOT_VALIDATION=$word bloodhut-server proof drop --data $DATA > /dev/null
-  if [ -z "$missing" ] && $KIT/certificate > $LOG/certificate 2>&1; then :; else ready=no; fi
+  # Something small can go wrong once.
+  if [ -z "$missing" ] && { $KIT/certificate > $LOG/certificate 2>&1 || { sleep 5; $KIT/certificate >> $LOG/certificate 2>&1; }; }; then :; else ready=no; fi
 fi
 
 for t in $TEMPLATES; do
