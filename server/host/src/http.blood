@@ -57,6 +57,10 @@ pub struct Line {
     pub ear: std.sys.Poller
     /// A body is still on its way, and nobody took it yet.
     pub unread: bool
+    /// An answer that was given piece by piece came to its end, so the connection can be used again.
+    pub whole: bool = false
+    /// How much of the body somebody took already.
+    pub taken: u64 = 0
 }
 
 pub fn Line.open(move fd: std.os.Fd) -> Option<Line> needs { std.sys.Net, std.sys.Poll } {
@@ -86,6 +90,13 @@ pub fn Line.more(mut l: Line, wait_ms: u64) -> bool needs { std.sys.Net, std.sys
     (std.sys.Net.recv_upto(l.fd, mut l.input, 262_144) ?? 0) > 0
 }
 
+/// Did they hang up while they waited for an answer? What they say meanwhile is the beginning of their next request, and is kept.
+pub fn Line.gone(mut l: Line) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    if (std.sys.Poll.wait(mut l.ear, mut events, .Some(0)) ?? 0) == 0 || l.input.len() > HEAD { return false }
+    (std.sys.Net.recv_upto(l.fd, mut l.input, 65_536) ?? 0) == 0
+}
+
 /// The next request, or nothing if they left, make no sense, or take longer than this to say what they want.
 pub fn Line.hear(mut l: Line, wait_ms: u64) -> Option<Ask> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let end: u64 = 0
@@ -99,6 +110,8 @@ pub fn Line.hear(mut l: Line, wait_ms: u64) -> Option<Ask> needs { std.sys.Net, 
     let a = read_head(l.input.view_range(0, end))?
     l.input.consume(end + 4)
     l.unread = a.size > 0 || a.chunked
+    l.whole = false
+    l.taken = 0
     if a.head("expect") == "100-continue" { std.sys.Net.send(l.fd, "HTTP/1.1 100 Continue\r\n\r\n") ?? return .None }
     .Some(a)
 }
@@ -161,12 +174,15 @@ pub fn Line.pour(mut l: Line, a: Ask, most: u64, into: ([u8]) -> bool from { int
     let total: u64 = 0
     if !a.chunked {
         if a.size > most { fail fault(413, "invalid_request", "The body is larger than ${most} bytes.") }
+        // Somebody may have stopped in the middle of it, and this is for the rest.
+        total = l.taken
         while total < a.size {
             if l.input.len() == 0 && !l.more(60_000) { fail bad("The body ended early.") }
             let n = std.num.min(l.input.len(), a.size - total)
             if !into(l.input.view_range(0, n)) { fail fault(500, "internal_error", "The body couldn't be kept.") }
             l.input.consume(n)
             total += n
+            l.taken = total
         }
         l.unread = false
         return total
@@ -286,7 +302,10 @@ pub fn Line.piece(mut l: Line, data: [u8]) -> bool needs { std.sys.Net } {
     (try std.sys.Net.send(l.fd, out)).is_ok()
 }
 
-pub fn Line.end(mut l: Line) -> bool needs { std.sys.Net } { (try std.sys.Net.send(l.fd, "0\r\n\r\n")).is_ok() }
+pub fn Line.end(mut l: Line) -> bool needs { std.sys.Net } {
+    l.whole = (try std.sys.Net.send(l.fd, "0\r\n\r\n")).is_ok()
+    l.whole
+}
 
 test "heads" {
     let a = read_head(b"GET /v1/a%20b/c?x=1&y=a%2Bb+c HTTP/1.1\r\nHost: API.Example.com:80\r\nX-Key: k\r\nContent-Length: 5") ?? return

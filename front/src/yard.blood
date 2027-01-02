@@ -79,6 +79,30 @@ pub shareable service Yard {
     fn discarded() -> Vec<str>
 }
 
+/// Who waits for the end of a command hears something now and then, because programs on the way give up otherwise.
+pub shareable service Hearts {
+    fn begin(raw: i32)
+    fn end(raw: i32)
+    fn beat()
+}
+
+priv fn hearts() -> Shared<Mutex<Vec<i32>>> { std.sync.Shared.new_mutex<Vec<i32>>([]) }
+
+pub layer Hearts.Here: Hearts needs { std.sys.Net } {
+    let book: Shared<Mutex<Vec<i32>>> = hearts()
+
+    fn begin(raw: i32) { std.sync.Shared.with_mutex(book, { mut b => b.push(raw) }) }
+    /// From here on nobody else writes to this connection.
+    fn end(raw: i32) { std.sync.Shared.with_mutex(book, { mut b => b.retain({ x => x != raw }) }) }
+    fn beat() {
+        std.sync.Shared.with_mutex(book, { mut b => for raw in b {
+            let fd = std.os.from_raw(raw)
+            std.sys.Net.send(fd, "\n") ?? ()
+            let _ = std.os.into_raw(move fd)
+        } })
+    }
+}
+
 priv struct Book {
     huts: Map<str, Hut> = Map.new<str, Hut>()
     stories: Map<str, Story> = Map.new<str, Story>()

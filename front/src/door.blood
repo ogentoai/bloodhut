@@ -35,6 +35,15 @@ priv struct NewHut {
 priv struct Command {
     cmd: str
     timeout_ms: u64 = 0
+    /// Where this one command begins, what it finds in its environment and what it can read. The next one knows nothing of that.
+    cwd: str = ""
+    env: Map<str, str> = Map.new<str, str>()
+    @std.Json(omit_empty)
+    stdin: Option<str> = .None
+    /// Here everybody is root.
+    user: str = ""
+    /// The answer begins at once, so that nobody in between thinks that this takes too long. What the command says comes at its end.
+    stream: bool = false
 }
 
 @derive(std.Json)
@@ -45,6 +54,8 @@ priv struct Seen {
     id: str
     lives: str
     cwd: str
+    /// The hut's own folder. What has no slash in front lies below it.
+    folder: str = "/work"
     runs: u64
     simulated_runs: u64
 }
@@ -53,26 +64,41 @@ priv struct Seen {
 priv struct First {
     id: str
     lives: str
+    cwd: str
+    folder: str = "/work"
     @std.Json(omit_empty)
     first: Option<Said> = .None
 }
+
+/// What lies in a folder.
+@derive(std.Json)
+priv struct Inside { name: str, kind: str, size: u64, mode: str, changed: u64 }
+
+@derive(std.Json)
+priv struct Folder { files: Vec<Inside>, cut: bool = false }
 
 @derive(std.Json)
 priv struct List { huts: Vec<Seen>, ready: u64 }
 
 @derive(std.Json)
-priv struct Wrong { error: str }
+priv struct Wrong { error: str, code: str }
 
 priv struct Answer { status: u64, kind: str, body: Vec<u8> }
 
 priv fn json<T: std.Json>(status: u64, v: T) -> Answer { Answer { status, kind: "application/json", body: std.bytes.of_str("${std.json.encode(v)}\n") } }
 
-priv fn wrong(status: u64, why: str) -> Answer { json(status, Wrong { error: why.clone() }) }
+priv fn wrong(status: u64, why: str) -> Answer { no(status, if status == 404 { "not_found" } else if status < 500 { "invalid_request" } else { "failed" }, why) }
+
+/// The same, with a word for programs.
+priv fn no(status: u64, code: str, why: str) -> Answer { json(status, Wrong { error: why.clone(), code: code.clone() }) }
+
+/// What only a Bloodhut on a server can do. It has the same addresses for everything that is here.
+priv fn elsewhere(what: str) -> Answer { no(501, "only_on_a_server", "$what, and this one runs on a Mac.") }
 
 priv fn seen(h: Hut) -> Seen { Seen { id: h.id.clone(), lives: h.where_(), cwd: h.cwd.clone(), runs: h.runs, simulated_runs: h.quick_runs } }
 
 /// Takes visitors, one after the other, until the server stops.
-pub fn hold_door(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { Yard, Shells, Where, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll } {
+pub fn hold_door(listener: std.os.Fd, stop: std.sync.Atomic<bool>) needs { Yard, Hearts, Shells, Where, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll } {
     let input = std.bytes.Bytes.with_capacity(16384)
     let out = std.bytes.Bytes.with_capacity(16384)
     let ear = std.sys.Poll.open() ?? return
@@ -97,11 +123,22 @@ priv fn listen(fd: std.os.Fd, mut ear: std.sys.Poller, mut input: std.bytes.Byte
     (std.sys.Net.recv_upto(fd, mut input, most) ?? 0) > 0
 }
 
-priv fn visit(fd: std.os.Fd, mut ear: std.sys.Poller, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Yard, Shells, Where, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll } {
+priv fn visit(fd: std.os.Fd, mut ear: std.sys.Poller, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Yard, Hearts, Shells, Where, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll } {
     while true {
         let r = match hear(fd, mut ear, mut input) {
             .Some(r) => r
             .None => return
+        }
+        if !r.foreign && waits(r) {
+            // The head says that the answer ends when the connection does.
+            std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n") ?? return
+            Hearts.begin(fd.borrow().raw_fd())
+            let a = answer(r)
+            Hearts.end(fd.borrow().raw_fd())
+            out.clear()
+            out.push_bytes(a.body)
+            std.sys.Net.send(fd, out) ?? ()
+            return
         }
         let a = if r.foreign { wrong(403, "Only this computer may ask.") } else { answer(r) }
         out.clear()
@@ -110,6 +147,13 @@ priv fn visit(fd: std.os.Fd, mut ear: std.sys.Poller, mut input: std.bytes.Bytes
         std.sys.Net.send(fd, out) ?? return
         if !r.stay { return }
     }
+}
+
+/// Is this a command of which the answer should begin at once?
+priv fn waits(r: Asked) -> bool needs { Yard } {
+    if r.method != "POST" || r.parts.len() != 3 || r.parts[2] != "run" || Yard.look(r.parts[1]) is .None { return false }
+    let c: Option<Command> = try std.json.decode_bytes<Command>(r.body)
+    if c is .Some(x) { x.stream } else { false }
 }
 
 /// Reads one request, or nothing if the visitor left or made no sense.
@@ -147,7 +191,16 @@ priv fn hear(fd: std.os.Fd, mut ear: std.sys.Poller, mut input: std.bytes.Bytes)
             _ => {}
         }
     }
-    if size > MOST_BODY { return .None }
+    if size > MOST_BODY {
+        let text = "{\"error\":\"On a Mac one request can have 200 MB at most.\",\"code\":\"too_large\"}\n"
+        std.sys.Net.send(fd, "HTTP/1.1 413 No\r\nContent-Type: application/json\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text") ?? return .None
+        // Whoever still sends would otherwise lose the answer.
+        for _ in 0..20_000u64 {
+            input.clear()
+            if !listen(fd, mut ear, mut input, 1 << 20) { break }
+        }
+        return .None
+    }
     let from = end + 4
     while input.len() < from + size { if !listen(fd, mut ear, mut input, from + size - input.len()) { return .None } }
     a.body = input.view_range(from, from + size).to_vec()
@@ -165,7 +218,7 @@ priv fn is_here(host: str) -> bool {
 
 priv fn answer(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Random, std.sys.Net, std.sys.Unix, std.sys.Clock } {
     try { route(r)? } catch {
-        Gone {} => wrong(404, "There is no such hut.")
+        Gone {} => no(404, "no_such_hut", "There is no such hut.")
         Trouble { why } => wrong(500, why)
         std.json.Bad { .. } => wrong(400, "That isn't the JSON I expected.")
     }
@@ -177,10 +230,16 @@ priv fn route(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Random, s
     let n = r.parts.len()
     if n == 0 && get { return Answer { status: 200, kind: "text/html; charset=utf-8", body: std.bytes.of_str(PAGE) } }
     if n == 1 && r.parts[0] == "health" && get { return json(200, List { huts: [], ready: Yard.warm() }) }
+    if n > 0 && r.parts[0] == "templates" { return elsewhere("Templates are for a server") }
+    if n > 0 && r.parts[0] == "ssh-keys" { return elsewhere("SSH is for a server") }
     if n == 0 || r.parts[0] != "huts" { return wrong(404, "There is nothing here.") }
     if n == 1 {
         if get { return json(200, List { huts: [seen(h) for h in Yard.all()], ready: Yard.warm() }) }
         if !post { return wrong(405, "GET or POST.") }
+        if r.body.len() > 0 && (try std.json.Value.parse_bytes(r.body)) is .Ok(v) {
+            for k in ["template", "name", "cpu", "memory", "disk", "sleep_after", "delete_after", "ports"] { if v.get_view(k) is .Some(_) { return elsewhere("Only on a server a hut has a $k of its own") } }
+            if v.get_view("internet") is .Some(i) && i.is_array() { return elsewhere("Only on a server a hut can reach some sites and not others") }
+        }
         let w = if r.body.len() == 0 { NewHut {} } else { std.json.decode_bytes<NewHut>(r.body)? }
         let env: Vec<str> = []
         for k in w.env.keys_view() { env.push("$k=${w.env.lookup(k) ?? ""}") }
@@ -193,13 +252,15 @@ priv fn route(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Random, s
             }
             Gone {} => fail Gone {}
         }
-        return json(201, First { id: h.id, lives: if Yard.look(h.id) is .Some(now) { now.where_() } else { h.where_() }, first })
+        let now = Yard.look(h.id) ?? h.clone()
+        return json(201, First { id: h.id, lives: now.where_(), cwd: now.cwd.clone(), first })
     }
     let id = r.parts[1].clone()
     if n == 2 {
         if get {
             return json(200, seen(Yard.look(id) ?? fail Gone {}))
         }
+        if r.method == "PATCH" { return elsewhere("Only on a server a hut can be changed") }
         if r.method != "DELETE" { return wrong(405, "GET or DELETE.") }
         end_hut(id)?
         return Answer { status: 204, kind: "application/json", body: [] }
@@ -207,28 +268,101 @@ priv fn route(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Random, s
     match r.parts[2] {
         "run" if post => {
             let c = std.json.decode_bytes<Command>(r.body)?
-            json(200, run_in(id, c.cmd, c.timeout_ms)?)
+            if c.user.len() > 0 && c.user != "root" { return elsewhere("Only on a server a command can be somebody else's") }
+            for k in c.env.keys_view() { if !is_name(k) { return wrong(400, "\"$k\" can't be the name of a variable.") } }
+            let file = ""
+            if c.stdin is .Some(text) {
+                file = "/tmp/.hut-in-${Yard.next()}"
+                put_file(id, file, std.bytes.of_str(text))?
+            }
+            let said = run_in(id, dressed(c, file), c.timeout_ms)?
+            if file.len() > 0 { let _: Option<Said> = try run_in(id, "rm -f $file", 10_000) }
+            json(200, said)
         }
         "fork" if post => {
             let c = if r.body.len() == 0 { HowMany {} } else { std.json.decode_bytes<HowMany>(r.body)? }
             json(201, List { huts: [seen(h) for h in fork_hut(id, c.count)?], ready: Yard.warm() })
         }
         "sleep" if post => json(200, seen(sleep_hut(id)?))
+        "wake" if post => {
+            // Whatever is asked of a hut wakes it up.
+            if (Yard.look(id) ?? fail Gone {}).place is .Asleep { .. } { let _ = run_in(id, "true", 60_000)? }
+            json(200, seen(Yard.look(id) ?? fail Gone {}))
+        }
         "files" => {
             if !r.query.starts_with("path=") { return wrong(400, "Say which file, with ?path=") }
-            let path = decoded(r.query[5..])
+            // Behind the name may stand how the file can be used, as in &mode=755.
+            let asked = r.query[5..].clone()
+            let cut = asked.find("&") ?? asked.len()
+            let path = decoded(asked[..cut])
+            let mode = if asked[cut..].starts_with("&mode=") { decoded(asked[cut + 6..]) } else { "" }
             if path.len() == 0 || path.contains("\0") { return wrong(400, "That can't be the name of a file.") }
             if r.method == "PUT" {
+                for ch in std.bytes.of_str(mode) { if ch < '0' || ch > '7' { return wrong(400, "mode is a number like 755.") } }
                 put_file(id, path, r.body)?
+                if mode.len() > 0 { let _ = run_in(id, "(cd /work; chmod $mode -- ${quoted(path)})", 10_000)? }
                 return Answer { status: 204, kind: "application/json", body: [] }
+            }
+            if r.method == "DELETE" {
+                let d = run_in(id, "(cd /work; [ -e ${quoted(path)} ] || [ -L ${quoted(path)} ] || exit 44; rm -rf -- ${quoted(path)})", 60_000)?
+                return if d.code == 44 { no(404, "no_such_file", "There is no such file.") } else if d.code != 0 { wrong(400, d.err) } else { Answer { status: 204, kind: "application/json", body: [] } }
             }
             match get_file(id, path)? {
                 .Some(data) => Answer { status: 200, kind: "application/octet-stream", body: data }
-                .None => wrong(404, "There is no such file.")
+                .None => folder(id, path)?
             }
         }
+        "ports" => elsewhere("The ports of a hut can only be reached on a server")
+        "connect" => elsewhere("SSH and ports are for a server")
+        "save" => elsewhere("Templates are for a server")
+        "logs" => elsewhere("Only on a server a hut has a program of its own")
+        "restart" => elsewhere("Only on a server a hut can begin again")
         _ => wrong(404, "There is nothing here.")
     }
+}
+
+/// Can this be the name of a variable?
+priv fn is_name(k: str) -> bool {
+    if k.len() == 0 || k.byte(0) >= '0' && k.byte(0) <= '9' { return false }
+    for c in std.bytes.of_str(k) { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return false } }
+    true
+}
+
+priv fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
+
+/// A command with its own folder, variables and input. With a folder of its own it also gets a shell of its own, so that the next one doesn't
+/// begin there. Variables are gone with the command as it is.
+priv fn dressed(c: Command, file: str) -> str {
+    if c.cwd.len() == 0 && c.env.len() == 0 && file.len() == 0 { return c.cmd.clone() }
+    let alone = c.cwd.len() > 0
+    let s = if alone { "(" } else { "{ " }
+    if alone { s.push("cd ${quoted(c.cwd)} 2> /dev/null || { echo ${quoted("There is no folder ${c.cwd} to run this in.")} >&2; exit 1; }; ") }
+    for k in c.env.keys_view() { s.push("export $k=${quoted(c.env.lookup(k) ?? "")}; ") }
+    s.push("${c.cmd}\n${if alone { ")" } else { "}" }}")
+    if file.len() > 0 { s.push(" < $file") }
+    s
+}
+
+/// What lies in a folder. The simulation doesn't know everything about files, so this is a question for Linux.
+priv fn folder(id: str, path: str) -> Answer needs { Yard, Shells, Where, std.sys.Net, std.sys.Unix, std.sys.Clock } fails { Gone, Trouble } {
+    let d = run_in(id, "(cd /work; [ -d ${quoted(path)} ] || exit 44; find -H ${quoted(path)} -mindepth 1 -maxdepth 1 -printf '%y %s %m %T@ %f\\0' | sort -z -k5)", 60_000)?
+    if d.code == 44 { return no(404, "no_such_file", "There is no such file.") }
+    if d.code != 0 { return wrong(400, d.err) }
+    let files: Vec<Inside> = []
+    for line in d.out.split("\0") {
+        let w = line.split(" ")
+        if w.len() < 5 { continue }
+        let kind = match w[0] {
+            "f" => "file"
+            "d" => "folder"
+            "l" => "link"
+            _ => "other"
+        }
+        let parts = w[3].split(".")
+        let ms = (std.num.parse_u64(parts[0]) ?? 0) * 1000 + (if parts.len() > 1 && parts[1].len() >= 3 { std.num.parse_u64(parts[1][..3]) ?? 0 } else { 0 })
+        files.push(Inside { name: std.text.join(w.slice(4, w.len()), " "), kind, size: std.num.parse_u64(w[1]) ?? 0, mode: if w[2].len() < 4 { "0${w[2]}" } else { w[2].clone() }, changed: ms })
+    }
+    json(200, Folder { files })
 }
 
 /// The first files of a hut, and its first command.

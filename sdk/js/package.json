@@ -1,0 +1,16 @@
+{
+  "name": "bloodhut",
+  "version": "0.3.0",
+  "description": "Huts for agents: small Linux machines, on your Mac or on a server of your own. A library and a command line tool.",
+  "license": "MIT",
+  "type": "module",
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" } },
+  "types": "./index.d.ts",
+  "bin": { "bloodhut": "cli.js" },
+  "files": ["index.js", "index.d.ts", "cli.js", "README.md", "LICENSE"],
+  "engines": { "node": ">=20" },
+  "sideEffects": false,
+  "repository": { "type": "git", "url": "git+https://github.com/ogentoai/bloodhut.git", "directory": "sdk/js" },
+  "homepage": "https://github.com/ogentoai/bloodhut/tree/main/sdk/js",
+  "keywords": ["sandbox", "agents", "ai", "microvm", "firecracker", "code-execution"]
+}

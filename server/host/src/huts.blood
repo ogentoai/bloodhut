@@ -1,0 +1,837 @@
+namespace hut.server
+
+// Bloodhut's own API: huts, with the same addresses and words as on a Mac. A hut is what Agent37's API calls an instance, so whoever uses both
+// sees the same ones. What a Mac doesn't have is here as well: templates, sizes, names and ports. ../../../sdk/API.md says how it is used.
+
+/// What a hut begins with if nobody says otherwise. Then it has nothing running in it, and its owner works as root in /work, like on a Mac.
+priv const PLAIN: str = "agent37-base"
+priv const WORK: str = "/work"
+
+/// So much may come along with one request. Larger files come in one by one, and never as a whole in the memory of this server.
+priv const PARCEL: u64 = 64 << 20
+
+/// A command that says nothing for this long gives a sign of life, in milliseconds. Programs on the way would give up otherwise.
+priv const BEAT: u64 = 15_000
+
+/// So often we look if somebody is still waiting for a command that says nothing.
+priv const GLANCE: u64 = 250
+
+/// The words of an error. What others call an instance is a hut here.
+priv fn sorry(f: Fault) -> Reply {
+    let why = f.why.clone()
+    for w in [("an instance", "a hut"), ("An instance", "A hut"), ("instances", "huts"), ("Instances", "Huts"), ("instance", "hut"), ("Instance", "Hut")] { why = why.replace(w.0, w.1) }
+    let j = js()
+    j.s("error", why)
+    j.s("code", f.code)
+    if f.detail.len() > 0 { j.s("detail", f.detail) }
+    reply(f.status, j.end())
+}
+
+priv fn nowhere() -> Fault { fault(404, "not_found", "There is nothing here.") }
+
+/// Everything below /huts, /templates and /ssh-keys. Nothing if the answer has been given already, piece by piece.
+pub fn huts(mut l: Line, a: Ask) -> Option<Reply> needs { World, Names } {
+    let r: Result<Option<Reply>, Fault> = try {
+        let w = guest(a)?
+        Now.enter("@hands ${w.home}")
+        defer Now.leave("@hands ${w.home}")
+        huts_route(mut l, a, w)?
+    }
+    match r {
+        .Ok(x) => x.clone()
+        .Err(f) => .Some(sorry(f))
+    }
+}
+
+/// Who asks, with the key that they show.
+priv fn guest(a: Ask) -> Who needs { Book, Now, std.sys.Clock } fails { Fault } {
+    let shown = a.head("authorization")
+    if !shown.starts_with("Bearer ") { fail fault(401, "no_key", "Show a key, as in \"Authorization: Bearer KEY\". On the server, \"bloodhut-server key new NAME\" makes one.") }
+    let w = who(shown[7..].trim(), "") ?? fail fault(401, "wrong_key", "This key opens nothing here. It may have been taken back.")
+    if !is_whole(w.key) { fail fault(403, "limited_key", "This key has limits, and is only good for boat's API.") }
+    let from = visitor(a)
+    if !let_through(w.key.from, from) { fail fault(403, "wrong_address", "This key can't be used from $from.") }
+    if crowded(w.home) { fail fault(429, "too_many_requests", "Too many requests of yours are going on at the same time. Try again in a second.") }
+    w
+}
+
+priv fn huts_route(mut l: Line, a: Ask, w: Who) -> Option<Reply> needs { World, Names } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    if a.parts[0] == "templates" { return shelf(mut l, a, w)? }
+    if a.parts[0] == "ssh-keys" {
+        if n != 1 || m != "POST" { fail nowhere() }
+        return .Some(let_me_in(wish(l.body(a, 65_536)?)?, w)?)
+    }
+    if n == 1 {
+        if m == "POST" { return .Some(new_hut(mut l, a, w)?) }
+        if m != "GET" { fail fault(405, "wrong_method", "GET or POST.") }
+        let all: Vec<Box> = [b.clone() for b in boxes() if b.home == w.home && b.boat is .None]
+        all.sort_by({ x, y => if y.created == x.created { y.id.cmp(x.id) } else { y.created.cmp(x.created) } })
+        return .Some(reply(200, "{\"huts\":${list([show_hut(b) for b in all])}}"))
+    }
+    let b = hut_of(a.parts[1], w)?
+    if n == 2 {
+        if m == "GET" { return .Some(reply(200, show_hut(b))) }
+        if m == "PATCH" { return .Some(change_hut(b, wish(l.body(a, 1 << 20)?)?)?) }
+        if m != "DELETE" { fail fault(405, "wrong_method", "GET, PATCH or DELETE.") }
+        delete(b.id)?
+        return .Some(Reply { status: 204 })
+    }
+    let what = a.parts[2].clone()
+    if n == 3 && what == "files" { return hut_files(mut l, a, b)? }
+    if n == 3 && m == "GET" && what == "logs" {
+        let text = log_of(b.id)
+        let lines = text.split("\n")
+        let most = std.num.min(amount(a.q("lines") ?? "") ?? 500, 100_000) + 1
+        return .Some(Reply { status: 200, kind: "text/plain; charset=utf-8", body: std.bytes.of_str(std.text.join(lines.slice(lines.len().saturating_sub(most), lines.len()), "\n")) })
+    }
+    if n == 3 && m == "POST" {
+        match what {
+            "run" => {
+                let q = wish(l.body(a, PARCEL)?)?
+                return run_hut(mut l, a, b, q)?
+            }
+            "fork" => return .Some(reply(201, "{\"huts\":${list([show_hut(x) for x in fork_hut(b, wish(l.body(a, 65_536)?)?)?])}}"))
+            "sleep" => {
+                if b.status != "sleeping" && b.status != "stopped" { sleep(b.id)? }
+                return .Some(reply(200, show_hut(box(b.id) ?? b)))
+            }
+            "wake" => return .Some(reply(200, show_hut(up(b)?)))
+            "restart" => {
+                if b.status == "stopped" || b.status == "failed" { start(b.id)? } else { restart(b.id)? }
+                return .Some(reply(200, show_hut(box(b.id) ?? b)))
+            }
+            "save" => {
+                let q = wish(l.body(a, 65_536)?)?
+                let why = "A template has a name of 2 to 63 small letters, digits and hyphens, and begins with a letter."
+                let name = q.text("name", why)? ?? fail bad(why)
+                if !template_name(name) { fail bad(why) }
+                let t = save_as(b, b.home, name, q.text("description", "description has to be text.")?, q.flag("memory", "memory is true or false.")? ?? false)?
+                return .Some(reply(201, show_shelf(t)))
+            }
+            "ports" => {
+                let q = wish(l.body(a, 65_536)?)?
+                let want = q.whole("port", 1, 65_535, "port is a number from 1 to 65535.")? ?? fail bad("Say which port.")
+                for p in b.ports { if p.port == want && p.token.len() == 0 { return .Some(reply(200, show_hut_port(p))) } }
+                let copy = b.clone()
+                let p = add_port(mut copy, q)?
+                let _ = amend(b.id, { mut x => x.ports.push(p.clone()) })
+                return .Some(reply(201, show_hut_port(p)))
+            }
+            _ => {}
+        }
+    }
+    if n == 4 && what == "ports" && m == "DELETE" {
+        let want = amount(a.parts[3]) ?? 0
+        let _ = amend(b.id, { mut x => x.ports.retain({ p => p.port != want || p.token.len() > 0 }) })
+        return .Some(Reply { status: 204 })
+    }
+    fail nowhere()
+}
+
+priv fn hut_of(id: str, w: Who) -> Box needs { Book } fails { Fault } {
+    let b = box(id) ?? fail fault(404, "no_such_hut", "There is no such hut.")
+    if b.home != w.home || b.boat is .Some(_) { fail fault(404, "no_such_hut", "There is no such hut.") }
+    b
+}
+
+/// Makes sure that a hut runs, whatever it was doing, and gives it as it is then.
+priv fn up(b: Box) -> Box needs { World } fails { Fault } {
+    if b.status == "stopped" || b.status == "failed" { start(b.id)? } else { wake(b.id, true)? }
+    box(b.id) ?? fail fault(404, "no_such_hut", "There is no such hut.")
+}
+
+/// The folder that is a hut's own. What has no slash in front lies below it.
+priv fn own_folder(b: Box) -> str { if b.image.cwd.len() > 1 { b.image.cwd.clone() } else { WORK } }
+
+/// Where a file lies.
+priv fn place_in(b: Box, path: str) -> str { if path.starts_with("/") || path == "~" || path.starts_with("~/") { path.clone() } else { std.path.normalize("${own_folder(b)}/$path") } }
+
+priv fn show_hut_port(p: Port) -> str needs { Book } {
+    let j = js()
+    j.n("port", p.port)
+    j.s("url", url_of(p.host))
+    j.end()
+}
+
+pub fn show_hut(b: Box) -> str needs { Book } { show_hut_and(b, "") }
+
+/// A hut, and how its first command went if it had one.
+priv fn show_hut_and(b: Box, first: str) -> str needs { Book } {
+    let j = js()
+    j.s("id", b.id)
+    j.so("name", b.name)
+    j.s("lives", match b.status {
+        "running" => "linux"
+        "sleeping" => "asleep"
+        "stopped" | "stopping" => "stopped"
+        "failed" => "broken"
+        "deleting" => "going"
+        _ => "starting"
+    })
+    if b.reason is .Some(r) { j.s("trouble", r.message) }
+    j.s("cwd", if b.cwd.len() > 0 { b.cwd.clone() } else { own_folder(b) })
+    j.s("folder", own_folder(b))
+    j.s("user", if b.image.user.len() > 0 { b.image.user.clone() } else { "root" })
+    j.s("template", b.template)
+    j.n("cpu", b.cpu)
+    j.n("memory", b.memory)
+    j.n("disk", b.disk)
+    j.raw("internet", if b.network.mode == "shut" { "false" } else if b.network.mode == "list" { quoted(b.network.allow) } else { "true" })
+    j.n("sleep_after", if b.auto_sleep { b.idle } else { 0 })
+    j.n("delete_after", b.auto_delete)
+    j.raw("ports", list([show_hut_port(p) for p in b.ports if p.token.len() == 0]))
+    j.n("created", b.created)
+    if first.len() > 0 { j.raw("first", first) }
+    j.end()
+}
+
+/// People and programs find a hut by its name, so there is only one with it.
+priv fn alone_with(b: Box) needs { Book } fails { Fault } {
+    if b.name.len() == 0 { return }
+    for x in boxes() { if x.home == b.home && x.id != b.id && x.name == b.name && x.boat is .None && x.status != "deleting" { fail fault(409, "name_taken", "There is a hut called ${b.name} already.") } }
+}
+
+/// Who wants a name waits here for who was first, until that one is written down.
+priv fn queue_for_names(home: str) needs { Now, std.sys.Clock } { while !Now.hold("@names $home", "name") { std.sys.Clock.sleep(std.time.nanos(500_000)) } }
+
+/// Makes a hut as it is described. If that doesn't work nothing stays of it, because nobody would hear what it is called.
+priv fn raise(move b: Box, from: str) -> Box needs { World } fails { Fault } {
+    let id = b.id.clone()
+    let home = b.home.clone()
+    if b.name.len() > 0 {
+        queue_for_names(home)
+        defer Now.free("@names $home")
+        alone_with(b)?
+        announce(move b)?
+    } else { announce(move b)? }
+    complete(id, from) catch { Fault { status, code, why, detail } => {
+        let _ = try delete(id)
+        fail Fault { status, code, why, detail }
+    } }
+}
+
+/// Reads what can be said about a hut at its start, and later.
+priv fn habits(mut b: Box, q: Wish) needs { Book } fails { Fault } {
+    if q.says("name") {
+        let v = q.text("name", "name is a text of up to 200 letters.")? ?? ""
+        if v.len() > 200 { fail bad("name is a text of up to 200 letters.") }
+        b.name = v
+        alone_with(b)?
+    }
+    if q.get("env") is .Some(v) {
+        if !v.is_object() { fail bad("env is an object with the value of each name.") }
+        for m in members(v) {
+            if !env_name(m.0) { fail bad("\"${clip(m.0, 80)}\" can't be the name of a variable.") }
+            if m.1.is_null() {
+                let _ = b.env.remove(m.0)
+                continue
+            }
+            let t = m.1.as_str() ?? fail bad("The value of ${m.0} has to be text.")
+            if t.len() > 128 * 1024 || t.contains("\0") { fail bad("The value of ${m.0} is too long, or has a zero byte in it.") }
+            b.env.insert(m.0.clone(), t)
+        }
+        let all: u64 = 0
+        for k in b.env.keys_view() { all += k.len() + (b.env.lookup(k) ?? "").len() }
+        if all > 256 * 1024 { fail bad("env has more than 256 KB in it.") }
+    }
+    if q.get("internet") is .Some(v) {
+        if v.as_bool() is .Some(yes) { b.network = Network { mode: if yes { "open" } else { "shut" } } } else {
+            let why = "internet is true, false, or a list of up to 100 sites and addresses that may be reached."
+            if !v.is_array() || v.len() > 100 { fail bad(why) }
+            let n = Network { mode: "list" }
+            for e in items(v) {
+                let t = e.as_str() ?? fail bad(why)
+                n.allow.push(entry_of(t) catch { Fault { .. } => fail bad("\"${clip(t, 80)}\" is neither a site nor an address.") })
+            }
+            b.network = n
+        }
+    }
+    if q.whole("sleep_after", 0, 2_592_000, "sleep_after is how many seconds a hut that nobody uses stays awake. 0 is for ever.")? is .Some(n) {
+        if n > 0 && n < 10 { fail bad("A hut stays awake for at least 10 seconds.") }
+        b.auto_sleep = n > 0
+        if n > 0 { b.idle = n }
+    }
+    if q.whole("delete_after", 0, 31_536_000, "delete_after is after how many seconds of sleep a hut goes. 0 is never.")? is .Some(n) { b.auto_delete = n }
+}
+
+priv fn change_hut(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
+    for k in q.keys() { if !one_of(k, ["name", "env", "internet", "sleep_after", "delete_after"]) { fail bad("The ${clip(k, 80)} of a hut can't be changed. Its name, env, internet, sleep_after and delete_after can.") } }
+    // Once to see if it is right, and then on the newest version.
+    let copy = b.clone()
+    if q.says("name") { queue_for_names(b.home) }
+    defer if q.says("name") { Now.free("@names ${b.home}") }
+    habits(mut copy, q)?
+    let done = amend(b.id, { mut x =>
+        if q.says("name") { x.name = copy.name.clone() }
+        if q.says("env") { x.env = copy.env.clone() }
+        if q.says("internet") { x.network = copy.network.clone() }
+        if q.says("sleep_after") {
+            x.auto_sleep = copy.auto_sleep
+            x.idle = copy.idle
+        }
+        if q.says("delete_after") { x.auto_delete = copy.auto_delete }
+    }) ?? fail fault(404, "no_such_hut", "There is no such hut.")
+    if q.says("internet") && done.pid > 0 { connect(done, done.slot, true) catch { Silent { why } => fail fault(503, "try_again", "This is written down, and holds within two minutes: $why") } }
+    if q.says("env") && done.status == "running" { let _ = try greet_again(done) }
+    reply(200, show_hut(box(b.id) ?? done))
+}
+
+/// Makes a hut, with its first files and maybe its first command, so that one request is enough.
+priv fn new_hut(mut l: Line, a: Ask, w: Who) -> Reply needs { World, Names } fails { Fault } {
+    let q = wish(l.body(a, PARCEL)?)?
+    let known: Vec<str> = ["template", "name", "cpu", "memory", "disk", "env", "internet", "sleep_after", "delete_after", "files", "ports", "cmd", "timeout_ms", "only"]
+    for k in q.keys() { if !known.contains(k) { fail bad("A hut has no ${clip(k, 80)}. What it can have: ${std.text.join(known, ", ")}.") } }
+    if q.text("only", "only is \"linux\".")? is .Some(o) && o != "linux" { fail bad("On a server every hut is real Linux. Only a Mac has simulated ones.") }
+    let want = q.text("template", "template is the name of a template.")? ?? ""
+    let (b, r) = from_template(w.home, if want.len() > 0 { want } else { PLAIN }) catch { Fault { why, .. } => fail bad(why) }
+    let saved = r.snapshot.len() > 0
+    if want.len() == 0 && !saved {
+        b.image.argv = []
+        b.image.user = "root"
+        b.image.cwd = WORK
+    }
+    // Everything of a hut is on one disk, and stays there for as long as the hut is there.
+    if !saved {
+        b.mount = ""
+        b.disk = b.image.size
+    }
+    let least = b.disk
+    let size = std.json.object()
+    for k in ["cpu", "memory", "disk"] { if q.get(k) is .Some(v) { size.push(k, v) } }
+    size_for(mut b, .Some(size.finish()))?
+    b.disk = std.num.max(b.disk, least)
+    b.auto_sleep = true
+    b.idle = 900
+    habits(mut b, q)?
+    if q.get("ports") is .Some(v) {
+        if !v.is_array() { fail bad("ports is a list of numbers.") }
+        for p in items(v) {
+            let one = std.json.object()
+            one.push("port", p)
+            let _ = add_port(mut b, Wish { v: one.finish() })?
+        }
+    }
+    let first: Vec<(str, Vec<u8>)> = []
+    if q.get("files") is .Some(v) {
+        if !v.is_object() { fail bad("files is an object with the text of each file.") }
+        for m in members(v) { first.push((m.0.clone(), std.bytes.of_str(m.1.as_str() ?? fail bad("The text of ${clip(m.0, 200)} has to be text.")))) }
+    }
+    let todo: Option<Todo> = if q.has("cmd") { .Some(todo_of(q)?) } else { .None }
+    b.dozes = r.mode == "full" && b.cpu == r.cpu && b.memory == r.memory && b.disk == r.disk
+    b.kit = r.image.kit.clone()
+    let id = b.id.clone()
+    let now = raise(b, if saved { image_at(r.image.disk) } else { "" })?
+    let said_ = ""
+    try {
+        if !saved && own_folder(now) == WORK { let _ = about(now, hut.wire.File { what: "folder", path: WORK, user: "root" })? }
+        for f in first { put_into(now, place_in(now, f.0), f.1)? }
+        if todo is .Some(t) { said_ = show_did(run_one(now, t, { _e, _t => true })?, true) }
+    } catch { Fault { status, code, why, detail } => {
+        // Nobody would know the name of a hut that didn't get what it was asked to begin with.
+        let _ = try delete(id)
+        fail Fault { status, code, why, detail }
+    } }
+    reply(201, show_hut_and(box(id) ?? now, said_))
+}
+
+/// Copies of a hut as it is now: its files, and if it is awake or asleep also its memory, with the programs that run in it.
+priv fn fork_hut(b0: Box, q: Wish) -> Vec<Box> needs { World } fails { Fault } {
+    let count = q.whole("count", 1, 100, "count is a number from 1 to 100.")? ?? 1
+    // The name stays with the one that had it.
+    let like = Box { id: "", name: "", ..b0.clone() }
+    if q.has("name") && count > 1 { fail bad("Only one copy can have that name.") }
+    habits(mut like, q)?
+    if b0.status == "sleeping" || b0.status == "waking" { let _ = up(b0)? }
+    let b = hold_as(b0.id, "fork", ["running", "stopped"])?
+    defer Now.free(b.id)
+    let from = "${Book.home()}/disks/.copy-${word_of(10)}"
+    defer std.sys.Fs.remove_tree(from) ?? ()
+    let alive = b.status == "running"
+    let r: Result<(), Silent> = try { if alive { copy_alive(b, from)? } else { copy_disks(b, from)? } }
+    if r is .Err(e) { fail fault(502, "provisioning_failed", "The copy couldn't be made: ${e.why}") }
+    let out: Vec<Box> = []
+    for _ in 0..count {
+        let c = Box { id: word_of(10), name: like.name.clone(), env: like.env.clone(), network: like.network.clone(), auto_sleep: like.auto_sleep, idle: like.idle, auto_delete: like.auto_delete, created: now_s(), jail: "", pid: 0, slot: 0, runs: 0, restarts: 0, slept: 0, metered: 0, reason: .None, ports: [], dozes: alive, ..b.clone() }
+        let made: Result<Box, Fault> = try { raise(c, from)? }
+        match made {
+            .Ok(x) => out.push(x.clone())
+            .Err(f) => {
+                // All of them or none.
+                for x in out { let _ = try delete(x.id) }
+                fail Fault { status: f.status, code: f.code.clone(), why: f.why.clone(), detail: f.detail.clone() }
+            }
+        }
+    }
+    out
+}
+
+// Commands
+
+/// What somebody wants to run.
+priv struct Todo { cmd: str, cwd: str = "", env: Vec<str> = [], user: str = "", input: str = "", has_input: bool = false, wait_ms: u64 = 0 }
+
+priv fn todo_of(q: Wish) -> Todo fails { Fault } {
+    let cmd = q.text("cmd", "cmd has to be text.")? ?? fail bad("Say what to run, in cmd.")
+    if cmd.contains("\0") { fail bad("There can be no zero byte in a command.") }
+    let t = Todo { cmd, cwd: q.text("cwd", "cwd is the name of a folder.")? ?? "", user: q.text("user", "user is the name of somebody in the hut.")? ?? "", input: q.text("stdin", "stdin has to be text.")? ?? "", has_input: q.has("stdin"), wait_ms: q.whole("timeout_ms", 0, 604_800_000, "timeout_ms is a number of thousandths of a second.")? ?? 0 }
+    if q.get("env") is .Some(v) && v.is_object() {
+        for m in members(v) {
+            let x = m.1.as_str() ?? fail bad("The value of ${clip(m.0, 80)} has to be text.")
+            if !env_name(m.0) || x.contains("\0") { fail bad("\"${clip(m.0, 80)}\" can't be the name of a variable.") }
+            t.env.push("${m.0}=$x")
+        }
+    }
+    t
+}
+
+/// What a command did.
+priv struct Did_ { code: i64, out: Said, err: Said, cwd: str, late: bool, us: u64 }
+
+priv fn show_did(d: Did_, texts: bool) -> str {
+    let j = js()
+    j.i("code", d.code)
+    if texts {
+        j.s("out", d.out.text())
+        j.s("err", d.err.text())
+    }
+    j.s("cwd", d.cwd)
+    j.s("ran", "linux")
+    j.n("us", d.us)
+    j.b("timed_out", d.late)
+    j.b("cut", texts && (d.out.cut() || d.err.cut()))
+    j.end()
+}
+
+/// The way a command runs: in the folder $1. If that one is gone, it runs in $2, but only when nobody asked for $1: then there is no $2, and a
+/// command never runs anywhere else than where somebody wanted it. This shell waits for it, so that there is somebody whose errors the last
+/// words below can go to.
+priv const AROUND: str = "if ! cd \"$$1\" 2> /dev/null; then if [ -z \"$$2\" ]; then echo \"There is no folder $$1 to run this in.\" >&2; exit 1; fi; cd \"$$2\" 2> /dev/null || cd /; fi; if command -v bash > /dev/null; then bash -c \"$$3\"; else sh -c \"$$3\"; fi; exit $$?"
+
+/// Linux takes no longer text than this as part of a command.
+priv const LONG: u64 = 100_000
+
+/// Runs a command as `bash -c` does, and passes on what it says: if it is an error, and what. Without words it only asks if somebody is still
+/// there. Whoever listens says false when they have gone, and then the command ends as well.
+priv fn run_one(b: Box, t: Todo, tell: (bool, str) -> bool from { tell }) -> Did_ needs { World } fails { Fault } {
+    let began = now_ms()
+    let talk = talk_of(Book.home(), b.jail)
+    let word = hex_of(8)
+    // At its end it says where it is, in the errors of the shell around it. It opens those only then, so a program that stays behind never has
+    // them, and nobody waits for that one.
+    let last = "trap '{ set +x; } 2> /dev/null; { printf \"\\036$word\"; pwd; printf \"\\036\"; } 2> /dev/null > /proc/$$PPID/fd/2' EXIT; "
+    let script = "$last${t.cmd}"
+    let file = ""
+    if script.len() > LONG {
+        file = "/tmp/.hut-$word"
+        put_into(b, file, std.bytes.of_str(t.cmd))?
+        script = "$last. $file"
+    }
+    let now = if b.cwd.len() > 0 { b.cwd.clone() } else { own_folder(b) }
+    let at = if t.cwd.len() == 0 { now.clone() } else if t.cwd.starts_with("/") { t.cwd.clone() } else { std.path.normalize("$now/${t.cwd}") }
+    let c = ask(talk, 'x', std.bytes.of_str(std.json.encode(hut.wire.Exec { argv: ["sh", "-c", AROUND, "hut", at, if t.cwd.len() > 0 { "" } else { own_folder(b) }, script], env: t.env.clone(), cwd: "/", user: t.user.clone(), input: t.has_input }))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
+    defer c.close()
+    if t.has_input {
+        if t.input.len() > 0 { let _ = c.say('i', std.bytes.of_str(t.input)) }
+        let _ = c.say('j', [])
+    }
+    let until = if t.wait_ms == 0 { std.u64.MAX } else { began + t.wait_ms }
+    let sieve = Sieve { begin: std.bytes.of_str("\u{1e}$word"), held: std.bytes.Bytes.new() }
+    let d = Did_ { code: -1, out: said(LOUD), err: said(LOUD), cwd: "", late: false, us: 0 }
+    let rest = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    while true {
+        let now_ = now_ms()
+        if now_ >= until {
+            d.late = true
+            d.code = 124
+            break
+        }
+        let .Some(f) = c.next(std.num.min(until - now_, GLANCE)) else {
+            let over = now_ms()
+            if over >= until { continue }
+            if over + 50 < now_ + GLANCE { fail fault(502, "hut_silent", "The hut hung up before the command ended.") }
+            if !tell(false, "") { break }
+            continue
+        }
+        match f.kind {
+            'o' | 'e' => {
+                let wrong_ = f.kind == 'e'
+                let more: Vec<u8> = if wrong_ { sieve.pass(f.body, false) } else { f.body.clone() }
+                if more.len() == 0 { continue }
+                if wrong_ { d.err.add(more) } else { d.out.add(more) }
+                let i: u64 = if wrong_ { 1 } else { 0 }
+                rest[i].push_bytes(more)
+                let n = whole_letters(rest[i])
+                if n == 0 { continue }
+                let text = std.text.from_utf8_lossy(rest[i].view_range(0, n))
+                rest[i].consume(n)
+                if !tell(wrong_, text) { break }
+            }
+            'x' => {
+                d.code = (std.json.decode_bytes<hut.wire.Exit>(f.body) ?? hut.wire.Exit { code: -1 }).code
+                break
+            }
+            'n' => fail fault(409, "try_again", std.text.from_utf8_lossy(f.body))
+            _ => {}
+        }
+    }
+    // What was held back wasn't a last word after all.
+    let left = sieve.pass([], true)
+    if left.len() > 0 {
+        d.err.add(left)
+        rest[1].push_bytes(left)
+    }
+    for i in 0..2u64 { if rest[i].len() > 0 { let _ = tell(i == 1, std.text.from_utf8_lossy(rest[i].view_of())) } }
+    // Who says where a command begins only means that one.
+    d.cwd = if t.cwd.len() > 0 || sieve.cwd.len() == 0 { now.clone() } else { sieve.cwd.clone() }
+    if d.cwd != now { let _ = amend(b.id, { mut x => x.cwd = d.cwd.clone() }) }
+    if file.len() > 0 { let _ = try about(b, hut.wire.File { what: "delete", path: file }) }
+    d.us = (now_ms() - began) * 1000
+    d
+}
+
+/// Takes the last words out of what a command says.
+priv struct Sieve { begin: Vec<u8>, held: std.bytes.Bytes, cwd: str = "" }
+
+/// What may be passed on by now. The rest may still turn out to be the last words.
+priv fn Sieve.pass(mut s: Sieve, more: [u8], over: bool) -> Vec<u8> {
+    s.held.push_bytes(more)
+    let out: Vec<u8> = []
+    while s.held.len() > 0 {
+        let at = std.bytes.find_byte(s.held, 0, s.held.len(), 0x1e)
+        out.push_bytes(s.held.view_range(0, at))
+        s.held.consume(at)
+        let n = std.num.min(s.held.len(), s.begin.len())
+        if n == 0 { break }
+        let fits = s.held.view_range(0, n).eq(s.begin.view_of()[..n])
+        let end = if fits && n == s.begin.len() { std.bytes.find_byte(s.held, n, s.held.len(), 0x1e) } else { s.held.len() }
+        if end < s.held.len() {
+            s.cwd = std.text.from_utf8_lossy(s.held.view_range(n, end)).trim()
+            s.held.consume(end + 1)
+            continue
+        }
+        // No folder has a longer name.
+        if fits && !over && s.held.len() < 8192 { break }
+        out.push_byte(0x1e)
+        s.held.consume(1)
+    }
+    out
+}
+
+/// Runs a command, and gives all that it said at its end, or with `stream` everything as it says it, a line of JSON each time.
+priv fn run_hut(mut l: Line, a: Ask, b0: Box, q: Wish) -> Option<Reply> needs { World } fails { Fault } {
+    let t = todo_of(q)?
+    let streams = q.flag("stream", "stream is true or false.")? ?? false
+    // Counted before it wakes, so that it isn't put to sleep again right between the two.
+    if Now.inside("run:${b0.id}") >= 48 { fail fault(503, "try_again", "48 commands are running in this hut already. Try again in a moment.") }
+    Now.enter("run:${b0.id}")
+    Now.touch(b0.id)
+    defer {
+        Now.leave("run:${b0.id}")
+        Now.touch(b0.id)
+    }
+    let b = up(b0)?
+    if !streams { return .Some(reply(200, show_did(run_one(b, t, { _e, text => text.len() > 0 || !l.gone() })?, true))) }
+    if !l.begin(a, 200, "application/x-ndjson", []) { return .None }
+    let here = true
+    let told = now_ms()
+    let r: Result<Did_, Fault> = try { run_one(b, t, { wrong_, text =>
+        let line = ""
+        if text.len() > 0 {
+            let j = js()
+            j.s(if wrong_ { "err" } else { "out" }, text)
+            line = j.end()
+        }
+        if text.len() > 0 || now_ms() > told + BEAT {
+            told = now_ms()
+            here = l.piece(std.bytes.of_str("$line\n"))
+        } else { here = !l.gone() }
+        here
+    })? }
+    if !here { return .None }
+    let last = match r {
+        .Ok(d) => show_did(d, false)
+        .Err(f) => std.text.from_utf8_lossy((sorry(f)).body)
+    }
+    let _ = l.piece(std.bytes.of_str("$last\n"))
+    let _ = l.end()
+    .None
+}
+
+// Files
+
+/// Asks the agent of a hut for something with a file, as the one who works there.
+priv fn about(b: Box, f: hut.wire.File) -> hut.wire.Done needs { World } fails { Fault } {
+    let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(f))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
+    let x = c.next(120_000)
+    c.close()
+    let .Some(y) = x else { fail fault(502, "hut_silent", "The hut didn't answer.") }
+    if y.kind == 'd' { return std.json.decode_bytes<hut.wire.Done>(y.body) ?? hut.wire.Done {} }
+    fail about_wrong(std.text.from_utf8_lossy(y.body))
+}
+
+priv fn about_wrong(why: str) -> Fault {
+    let low = small(why)
+    if low.contains("there is no") || low.contains("no such file") || low.contains("not found") { fault(404, "no_such_file", "There is no such file.") } else if low.contains("is a folder") { fault(400, "is_a_folder", why) } else { fault(400, "file_failed", why) }
+}
+
+/// Writes a file. The folders above it are made if they aren't there, and a program stays a program.
+priv fn put_into(b: Box, path: str, data: [u8]) needs { World } fails { Fault } {
+    let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "write", path: path.clone() }))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
+    defer c.close()
+    if data.len() > 0 { let _ = c.say('i', data) }
+    let _ = c.say('j', [])
+    let f = c.next(120_000) ?? fail fault(502, "hut_silent", "The hut didn't answer.")
+    if f.kind != 'd' { fail about_wrong(std.text.from_utf8_lossy(f.body)) }
+}
+
+/// Brings files in and out. GET gives a file, or says what is in a folder.
+priv fn hut_files(mut l: Line, a: Ask, b0: Box) -> Option<Reply> needs { World } fails { Fault } {
+    let given = a.q("path") ?? ""
+    if given.len() == 0 || given.contains("\0") { fail bad("Say which file, with ?path=") }
+    if a.method != "GET" && a.method != "PUT" && a.method != "DELETE" { fail fault(405, "wrong_method", "GET, PUT or DELETE.") }
+    Now.enter("run:${b0.id}")
+    Now.touch(b0.id)
+    defer {
+        Now.leave("run:${b0.id}")
+        Now.touch(b0.id)
+    }
+    let b = up(b0)?
+    let path = place_in(b, given)
+    if a.method == "DELETE" {
+        if std.path.normalize(path) == "/" || path == "~" { fail bad("Not this one.") }
+        let _ = about(b, hut.wire.File { what: "delete", path, deep: true })?
+        return .Some(Reply { status: 204 })
+    }
+    if a.method == "PUT" {
+        let mode: u64 = 0
+        if a.q("mode") is .Some(t) { mode = from_octal(t) ?? fail bad("mode is a number like 755.") }
+        let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "write", path, mode }))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
+        defer c.close()
+        let sent = try l.pour(a, std.u64.MAX, { piece => c.say('i', piece) })
+        if sent is .Err(e) {
+            // It stopped listening, and has said why. Or the one who sends has gone.
+            if e.status == 500 && c.next(2_000) is .Some(f) && f.kind == 'n' { fail about_wrong(std.text.from_utf8_lossy(f.body)) }
+            fail Fault { status: e.status, code: e.code.clone(), why: e.why.clone() }
+        }
+        let _ = c.say('j', [])
+        let f = c.next(600_000) ?? fail fault(502, "hut_silent", "The hut didn't answer.")
+        if f.kind != 'd' { fail about_wrong(std.text.from_utf8_lossy(f.body)) }
+        return .Some(Reply { status: 204 })
+    }
+    let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "read", path: path.clone() }))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
+    defer c.close()
+    let begun = false
+    while true {
+        let f = c.next(120_000) ?? break
+        if f.kind == 'n' {
+            let e = about_wrong(std.text.from_utf8_lossy(f.body))
+            if e.code == "is_a_folder" { return .Some(folder_of(b, path)?) }
+            fail Fault { status: e.status, code: e.code.clone(), why: e.why.clone() }
+        }
+        if !begun {
+            begun = true
+            if !l.begin(a, 200, "application/octet-stream", []) { return .None }
+        }
+        if f.kind == 'd' {
+            let _ = l.end()
+            return .None
+        }
+        if !l.piece(f.body) { return .None }
+    }
+    // Half a file must not look like a whole one, so this answer has no end.
+    if begun {
+        l.unread = true
+        return .None
+    }
+    fail fault(502, "hut_silent", "The hut didn't answer.")
+}
+
+priv fn folder_of(b: Box, path: str) -> Reply needs { World } fails { Fault } {
+    let d = about(b, hut.wire.File { what: "list", path: path.clone(), most: 100_000 })?
+    let rows: Vec<str> = []
+    for e in d.entries {
+        let j = js()
+        j.s("name", e.name)
+        j.s("kind", e.kind)
+        j.n("size", e.size)
+        j.s("mode", octal(e.mode))
+        j.n("changed", e.changed)
+        rows.push(j.end())
+    }
+    reply(200, "{\"files\":${list(rows)},\"cut\":${if d.more { "true" } else { "false" }}}")
+}
+
+// Templates
+
+priv fn show_shelf(t: Template) -> str {
+    let j = js()
+    j.s("name", t.name)
+    j.so("description", t.description)
+    j.b("yours", t.home != "system")
+    if t.newest() is .Some(r) {
+        if t.home != "system" {
+            j.n("version", r.n)
+            j.n("created", r.created)
+        }
+        if r.snapshot.len() > 0 { j.b("memory", r.mode == "full") }
+    }
+    j.end()
+}
+
+/// What huts can begin from.
+priv fn shelf(mut l: Line, a: Ask, w: Who) -> Option<Reply> needs { World } fails { Fault } {
+    let n = a.parts.len()
+    if n == 1 && a.method == "GET" {
+        let out: Vec<str> = []
+        for mine in [true, false] { for t in every<Template>(TEMPLATES) {
+            if mine && t.home == w.home && t.newest() is .Some(_) { out.push(show_shelf(t)) }
+            if !mine && t.home == "system" && t.alias.len() == 0 && t.name != BUILDER && !t.name.starts_with("hut-") { out.push(show_shelf(t)) }
+        } }
+        return .Some(reply(200, "{\"templates\":${list(out)}}"))
+    }
+    if n != 2 { fail nowhere() }
+    let name = a.parts[1].clone()
+    if a.method == "DELETE" {
+        let t = find<Template>(TEMPLATES, "${w.home}/$name") ?? fail fault(404, "no_such_template", "There is no such template of yours.")
+        Book.drop(TEMPLATES, "${w.home}/$name")
+        for r in t.revisions { drop_image(r.image.disk) }
+        return .Some(Reply { status: 204 })
+    }
+    if a.method != "PUT" { fail fault(405, "wrong_method", "PUT or DELETE.") }
+    if !template_name(name) { fail bad("A template has a name of 2 to 63 small letters, digits and hyphens, and begins with a letter.") }
+    if is_full() { fail fault(409, "capacity_unavailable", DISK_FULL) }
+    let running: u64 = 0
+    for x in every<Build>("builds") { if x.home == w.home && (x.status == "building" || x.status == "ingesting") { running += 1 } }
+    if running >= 10 { fail fault(409, "try_again", "Ten templates of yours are being made already.") }
+    let b = Build { id: "tb_${hex_of(10)}", home: w.home.clone(), name: name.clone(), size: 0, port: 0, about: a.q("description") ?? "", status: "building", token: "", created: now_s(), started: now_s() }
+    std.sys.Fs.make_dir_all(build_at(b.id)) ?? fail fault(500, "internal_error", "There is no room for this.")
+    if small(a.head("content-type")).starts_with("application/json") {
+        let why = "Say which image, as in {\"image\": \"python:3.13\"}, or send a folder with a Dockerfile, as a tar file."
+        b.ref_ = (wish(l.body(a, 65_536)?)?).text("image", why)? ?? fail bad(why)
+        if b.ref_.len() > 255 || b.ref_.contains(" ") || b.ref_.contains("'") || b.ref_.contains("\n") || b.ref_.starts_with("-") || b.ref_.len() < 3 { fail bad("\"${clip(b.ref_, 80)}\" can't be the name of an image.") }
+    } else {
+        let at = "${build_at(b.id)}/context"
+        let fd = std.sys.Fs.open("$at.part", .Truncate) ?? fail fault(500, "internal_error", "There is no room for this.")
+        let sent = try l.pour(a, MOST, { piece => (try std.sys.Fs.write_all(fd, piece)).is_ok() })
+        std.sys.Fs.close_quiet(move fd)
+        if sent is .Err(_) { std.sys.Fs.remove_tree(build_at(b.id)) ?? () }
+        b.size = sent?
+        // Linux says by the first bytes what kind of file it is, and the builder wants it packed.
+        let _ = shell("cd ${sh(build_at(b.id))} && if gzip -t context.part 2> /dev/null; then mv context.part context; else gzip -1 < context.part > context && rm context.part; fi && tar tzf context > /dev/null") catch { Silent { .. } => {
+            std.sys.Fs.remove_tree(build_at(b.id)) ?? ()
+            fail bad("This isn't a tar file.")
+        } }
+    }
+    keep("builds", b.id, b)
+    watch_build(mut l, a, b)
+    .None
+}
+
+/// Says what happens while a template is made, a line of JSON each time, and how it ended.
+priv fn watch_build(mut l: Line, a: Ask, b: Build) needs { World } {
+    if !l.begin(a, 200, "application/x-ndjson", []) { return }
+    let at: u64 = 0
+    let told = now_ms()
+    while true {
+        std.sys.Clock.sleep(std.time.millis(100))
+        // Whether it ended comes before what it said, so that nothing is missed.
+        let x = find<Build>("builds", b.id)
+        let all = std.sys.Fs.read("${build_at(b.id)}/log") ?? []
+        if all.len() > at {
+            let n = at + whole_letters(all.view_of()[at..])
+            if n > at {
+                let j = js()
+                j.s("log", std.text.from_utf8_lossy(all.view_of()[at..n]))
+                at = n
+                told = now_ms()
+                if !l.piece(std.bytes.of_str("${j.end()}\n")) { return }
+            }
+        }
+        let last = ""
+        if x is .Some(y) {
+            if y.status == "failed" {
+                let j = js()
+                j.s("error", y.why)
+                j.s("code", y.code)
+                last = j.end()
+            }
+            if y.status == "succeeded" { last = if find<Template>(TEMPLATES, "${b.home}/${b.name}") is .Some(t) { show_shelf(t) } else { "{\"error\":\"It was made, and somebody took it away.\",\"code\":\"not_found\"}" } }
+        } else { last = "{\"error\":\"It was taken away.\",\"code\":\"not_found\"}" }
+        if last.len() > 0 {
+            let _ = l.piece(std.bytes.of_str("$last\n"))
+            let _ = l.end()
+            return
+        }
+        if now_ms() > told + BEAT {
+            told = now_ms()
+            if !l.piece(b"\n") { return }
+        }
+    }
+}
+
+// Ways in
+
+/// Takes the key with which somebody comes in over SSH. Sending one that is known already changes nothing.
+priv fn let_me_in(q: Wish, w: Who) -> Reply needs { World } fails { Fault } {
+    let why = "key is a line like those in ~/.ssh/id_ed25519.pub."
+    let k = read_ssh_key(w.home, (q.text("key", why)? ?? fail bad(why)).trim(), q.text("name", "name has to be text.")? ?? "") ?? fail bad(why)
+    let count: u64 = 0
+    for x in every<SshKey>("ssh-keys") {
+        if x.home != w.home { continue }
+        count += 1
+        if x.fingerprint == k.fingerprint { return Reply { status: 204 } }
+    }
+    if count >= 20 { fail bad("There are 20 keys for SSH already. Agent37's API can take one away.") }
+    keep("ssh-keys", k.id, k)
+    pass_on_keys(w.home)
+    Reply { status: 204 }
+}
+
+/// Is this somebody who wants a line to a port of a hut, or to its SSH server, for bytes of any kind?
+pub fn wants_line(a: Ask) -> bool { a.parts.len() == 4 && a.parts[0] == "huts" && a.parts[2] == "connect" && a.head("upgrade").len() > 0 }
+
+/// Gives them that line. From here on it is only bytes, both ways.
+pub fn give_line(move l: Line, a: Ask) -> Option<Line> needs { World, Pumps } {
+    let r: Result<(str, i32, Vec<u8>, bool), Fault> = try {
+        let w = guest(a)?
+        let b = hut_of(a.parts[1], w)?
+        let ssh = a.parts[3] == "ssh"
+        let port = if ssh { 22022 } else { amount(a.parts[3]) ?? 0 }
+        if port == 0 || port > 65_535 { fail bad("Say which port, or ssh.") }
+        if Now.inside("@door ${b.id}") >= WAITING { fail fault(429, "too_many_requests", "Too many are at the door of this hut. Try again in a moment.") }
+        Now.enter("@door ${b.id}")
+        defer Now.leave("@door ${b.id}")
+        let x = program_of(Goal { box: up(b)?, port, label: "" }) catch { Fault { .. } => fail fault(502, "nobody_there", if ssh { "SSH doesn't answer in this hut." } else { "Nothing listens on port $port in this hut." }) }
+        (b.id.clone(), x.0, x.1, !ssh)
+    }
+    match r {
+        .Err(f) => {
+            let _ = l.answer(a, sorry(f))
+            l.close()
+        }
+        .Ok(x) => {
+            let p = pipe(x.0, x.1, .Bytes, x.3)
+            p.down.push_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ${clip(a.head("upgrade"), 40)}\r\n\r\n")
+            if x.3 { p.hear_first(x.2) } else { p.down.push_bytes(x.2) }
+            p.up.push_bytes(l.input)
+            p.stay()
+            let Line { fd, ear, .. } = move l
+            std.sys.Poll.close(mut ear) ?? ()
+            p.visitor = std.os.into_raw(move fd)
+            Now.enter(x.0)
+            Pumps.give(move p)
+        }
+    }
+    .None
+}
+
+test "the last words of a command" {
+    let s = Sieve { begin: std.bytes.of_str("\u{1e}ab"), held: std.bytes.Bytes.new() }
+    assert s.pass(b"oops\n", false).view_of().eq(b"oops\n") && s.cwd == ""
+    // In pieces, and with something of a program that stays behind after it.
+    assert s.pass(b"x\x1ea", false).view_of().eq(b"x") && s.pass(b"b/wo", false).len() == 0 && s.pass(b"rk\n\x1elate", false).view_of().eq(b"late") && s.cwd == "/work"
+    // Something else that begins like it.
+    assert s.pass(b"\x1e\x1eaz", false).view_of().eq(b"\x1e\x1eaz") && s.pass(b"\x1eab", false).len() == 0 && s.pass([], true).view_of().eq(b"\x1eab") && s.held.len() == 0
+}

@@ -1,6 +1,6 @@
 namespace hut.server
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 /// Why something can't be done: an HTTP status, a word for programs, and a sentence for people.
 pub struct Fault {

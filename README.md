@@ -6,7 +6,7 @@ Sandboxes for agents, in [Blood](https://github.com/anomalyco/blood). A hut star
 
 > **This is a first version, for Macs with Apple silicon.** Nobody has reviewed its security, so don't let strangers in.
 >
-> **For a server there is another one:** [`server`](server/README.md) turns a rented machine into a home for sandboxes that speaks the APIs of Agent37 and boat.dev.
+> **For a server there is another one:** [`server`](server/README.md) turns a rented machine into a home for the same huts, which also speaks the APIs of Agent37 and boat.dev. The [command line tool and the libraries](#use-it) work with both.
 
 ## Try it
 
@@ -27,7 +27,30 @@ curl "localhost:7474/huts/ID/files?path=a.txt"                                  
 curl localhost:7474/huts/ID -X DELETE
 ```
 
-A new hut also takes `files`, `env`, `internet: false` and `only: "linux"`. A command takes `timeout_ms`.
+A new hut also takes `files`, `env`, `internet: false` and `only: "linux"`. A command takes `timeout_ms`, `cwd`, `env` and `stdin`. [Here is everything](sdk/API.md).
+
+## Use it
+
+From your terminal, from JavaScript and from Python. The same commands and the same code work with the Bloodhut on your Mac and with one on a server.
+
+```sh
+npm install -g https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+bloodhut run 'echo hello from $(hostname)'
+bloodhut login boxes.example.com KEY     # from now on the huts are on your server
+```
+
+```js
+import { Bloodhut } from "bloodhut";     // npm install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+const hut = await new Bloodhut().create({ files: { "sum.py": "print(1 + 1)" } });
+console.log((await hut.run("python3 sum.py")).out);
+```
+
+```python
+from bloodhut import Bloodhut            # pip install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut-python.tar.gz
+with Bloodhut().create(files={"sum.py": "print(1 + 1)"}) as hut: print(hut.run("python3 sum.py").out)
+```
+
+More about them: [JavaScript and the terminal](sdk/js/README.md), [Python](sdk/python/README.md), [the API](sdk/API.md).
 
 ## The one rule
 
@@ -69,7 +92,7 @@ Hosted sandboxes, measured over the internet by others: boat takes 1.1 s and Age
 - **Security.** Nobody reviewed it. A copy of a machine also has the secrets that were in its memory.
 - **More than one processor per machine.** On a Mac, Mitosis then answers 10 ms later.
 - About 120 machines at once, which is what macOS allows.
-- No terminal programs such as `vim`, no output while a command still runs, and no ports to the outside.
+- No terminal programs such as `vim`, no output while a command still runs, and no ports to the outside. A server has all three.
 - A copy of a hut has the programs that run in the background, but not the command that is still running at that moment.
 - `find` and `grep -r` list files by name in the simulation. Linux lists them in the order of its disk, which can be any order.
 

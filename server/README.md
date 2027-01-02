@@ -1,6 +1,6 @@
 # Bloodhut on a server of your own
 
-One rented server becomes a home for sandboxes. Each sandbox is a virtual machine of its own, and the server speaks the APIs of [Agent37](https://www.agent37.com/docs/agents-api/overview.md) and of [boat.dev](https://docs.boat.dev). What works with one of those works here with another address: their command line tools, their libraries, and your own code. Neither of the two has anything to do with Bloodhut.
+One rented server becomes a home for sandboxes. Each one is a virtual machine of its own. You use them from your terminal, from JavaScript and from Python with [Bloodhut's own tools](../sdk/js/README.md). The server also speaks the APIs of [Agent37](https://www.agent37.com/docs/agents-api/overview.md) and of [boat.dev](https://docs.boat.dev), so what works with one of those works here with another address: their command line tools, their libraries, and your own code. Neither of the two has anything to do with Bloodhut.
 
 > **Nobody outside has reviewed the security of this yet.** The walls around a sandbox are Firecracker's, which Amazon uses for Lambda. What stands in front of them is new. Read [Who can do what](#who-can-do-what) before you let strangers in.
 
@@ -39,6 +39,21 @@ Run it again at any time, to change an option or to get a newer version. Sandbox
 
 ## Use it
 
+**With Bloodhut's own tools**, on any computer:
+
+```sh
+npm install -g https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+bloodhut login boxes.example.com hut_…
+bloodhut new my-agent && bloodhut exec my-agent "python3 -V" && bloodhut shell my-agent
+```
+
+```python
+from bloodhut import Bloodhut            # pip install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut-python.tar.gz
+with Bloodhut("https://boxes.example.com", "hut_…").create() as hut: print(hut.run("uname -a").out)
+```
+
+There is more about them for [JavaScript and the terminal](../sdk/js/README.md), for [Python](../sdk/python/README.md), and about [the API](../sdk/API.md) below them, which is the same as on a Mac.
+
 **With Agent37's tools**
 
 ```sh
@@ -66,7 +81,7 @@ import { Configuration, Sandbox } from "@boatdev/sdk";
 const config = new Configuration({ accessToken: "boat_…", basePath: "https://api.boxes.example.com/api/v1" });
 ```
 
-**Keys.** `bloodhut-server key new NAME` makes one, in the form that each of the two services uses. `bloodhut-server key new NAME WORKSPACE` makes one for another workspace, which sees nothing of the first.
+**Keys.** `bloodhut-server key new NAME` makes one, and says it in the three forms that the three APIs use. It is the same key. `bloodhut-server key new NAME WORKSPACE` makes one for another workspace, which sees nothing of the first.
 
 ## Templates
 
@@ -89,7 +104,7 @@ Everybody makes templates of their own through the API, from a Dockerfile or fro
 | Restart the whole server | `reboot`. Every sandbox goes to sleep first, with its memory, and goes on afterwards |
 | After a power cut | what ran begins again from its disk, and what slept wakes up. The server itself forgets nothing that it has said yes to |
 | Something is left over | a disk that belongs to nobody the server knows is never thrown away at once. It is in `/var/lib/bloodhut/lost` for two weeks, and the log says so |
-| What to back up | `/var/lib/bloodhut`, and `/etc/bloodhut`. Every night each sandbox of Agent37's kind gets a copy of its data, on the same disk |
+| What to back up | `/var/lib/bloodhut`, and `/etc/bloodhut`. Every night each hut, and each sandbox of Agent37's kind, gets a copy of everything in it, on the same disk |
 | The disk gets full | nothing new begins when little is left. `bloodhut-server template drop NAME` and deleting sandboxes make room |
 | Take it all away | `systemctl disable --now bloodhut-rest bloodhut bloodhut-front`, unmount `/var/lib/bloodhut`, and delete it with `/opt/bloodhut` and `/etc/bloodhut` |
 
@@ -108,7 +123,7 @@ Everybody makes templates of their own through the API, from a Dockerfile or fro
 - Snapshots stay on this server. They can't be shared with other accounts, listed file by file, or downloaded.
 - SSH goes to a port of this server, and a sandbox has no address of its own in the world.
 
-Bloodhut's own API (`/huts`), with huts that are simulated until they need Linux, is only in the version for the Mac.
+**Bloodhut's own.** A hut and an instance of Agent37 are the same thing, so both APIs see the same ones. Sandboxes of boat are only in boat's. Huts that are simulated until they need Linux are only on a Mac.
 
 ## Who can do what
 
@@ -142,7 +157,7 @@ The tests run against a server. [DESIGN.md](DESIGN.md) says how it works inside.
 
 | | |
 |---|---|
-| `tests/all.py`, `tests/boat.py` | ask everything of both APIs |
+| `tests/all.py`, `tests/boat.py` | ask everything of both APIs. `../sdk/js/test.mjs` and `../sdk/python/test.py` do that with Bloodhut's own |
 | `tests/cli.sh`, `tests/boat-cli.sh`, `tests/boat-sdk.*`, `tests/agent37-libs.sh` | use the tools of both services as they are |
 | `tests/odd.py` | sends what nobody expects, everywhere where something can be sent |
 | `tests/breaks.py` | ends the server in the middle of everything, hands over to a newer one, and cuts the power. Only for a server that nobody uses |

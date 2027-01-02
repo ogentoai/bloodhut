@@ -36,6 +36,8 @@ pub fn command(conn: i32, mut box: hut.wire.Inbox, e: hut.wire.Exec, h: Home) ne
     let input = pipes()?
     let out = pipes()?
     let err = pipes()?
+    // Also for somebody without rights who opens /dev/stderr, as Docker has it.
+    for fd in [input[0], out[1], err[1]] { let _ = Sys.fchmod(fd, 0o666) }
     let screen = e.rows > 0 && e.cols > 0
     let master: i32 = -1
     let terminal = ""

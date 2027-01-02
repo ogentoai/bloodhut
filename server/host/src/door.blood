@@ -194,10 +194,11 @@ priv fn help_once(move l: Line) -> Option<Line> needs { World, Names, Pumps, Lob
     if Book.set().public { a.peer = peer_of(l.fd.borrow().raw_fd()) }
     let (label, home) = label_of(a.host) ?? ("", "")
     if label.len() > 0 && label != "api" && label != "sandbox" && label != "boat" && label != "www" { return visit(move l, a, label, home) }
+    if wants_line(a) { return give_line(move l, a) }
     let r = front(mut l, a)
     // What they still sent along is read, so that the next question begins where it begins.
     if l.unread && !a.chunked && a.size <= 1 << 20 { let _ = try l.body(a, 1 << 20) }
-    let ok = if r is .Some(x) { l.answer(a, x) } else { false }
+    let ok = if r is .Some(x) { l.answer(a, x) } else { l.whole }
     if ok && a.stay && !l.unread { return .Some(move l) }
     l.close()
     .None
@@ -209,6 +210,7 @@ priv fn front(mut l: Line, a: Ask) -> Option<Reply> needs { World, Names } {
     match first {
         "v1" => .Some(agent37(mut l, a))
         "api" => boat(mut l, a)
+        "huts" | "templates" | "ssh-keys" => huts(mut l, a)
         "admin" => .Some(admin(mut l, a))
         "health" => .Some(reply(200, "{\"ok\":true}"))
         "" => .Some(reply(200, "{\"name\":\"bloodhut\",\"version\":\"$VERSION\"}"))

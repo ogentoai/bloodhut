@@ -36,7 +36,7 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                     let home = small(q.text("workspace", "workspace must be a string.")? ?? "main")
                     if !is_word(home, "-") || home == "system" || home.len() > 40 { fail bad("A workspace is a word of small letters, digits and hyphens.") }
                     let (bare, k) = new_key(home, clip(name, 100))
-                    return reply(201, "{\"key\":\"sk_live_$bare\",\"boat_key\":\"boat_$bare\",\"id\":\"${k.id}\",\"workspace\":\"$home\"}")
+                    return reply(201, "{\"hut_key\":\"hut_$bare\",\"key\":\"sk_live_$bare\",\"boat_key\":\"boat_$bare\",\"id\":\"${k.id}\",\"workspace\":\"$home\"}")
                 }
                 if a.method == "DELETE" && a.parts.len() == 3 {
                     for d in Book.ids("keys") { if find<Key>("keys", d) is .Some(k) && k.id == a.parts[2] {
