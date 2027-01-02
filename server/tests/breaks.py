@@ -2,10 +2,10 @@
 """Breaks a server in every way that it may break, and looks if anything of anybody got lost. Only for a server that nobody uses, as root on that
 server itself, with the service `bloodhut` on it and nothing in front.
 
-    KEY=… DATA=/var/lib/bloodhut DOMAIN=hut.test PORT=7474 python3 breaks.py [kill] [hand] [power] [race]
+    KEY=… DATA=/var/lib/bloodhut DOMAIN=hut.test PORT=7474 python3 breaks.py [kill] [hand] [power] [race] [torn]
 
 kill: the program ends in the middle of everything. hand: a newer one takes over. power: the power goes, and only what was really on the disk
-is there afterwards. race: many people want something else from the same sandbox at the same moment."""
+is there afterwards. race: many people want something else from the same sandbox at the same moment. torn: a file that makes no sense."""
 import concurrent.futures as cf, http.client, importlib, json, os, random, re, subprocess, sys, threading, time
 A = importlib.import_module('all'); ask, ok, is_, has, Bad = A.ask, A.ok, A.is_, A.has, A.Bad
 DATA = os.environ['DATA']; BOAT = {'Authorization': 'Bearer ' + A.KEY.replace('sk_live_', 'boat_')}
@@ -201,6 +201,17 @@ def power():
     print('       ' + run('journalctl -u bloodhut -n 4 --no-pager -o cat', False).strip().replace('\n', '\n       ')[:600])
 
 
+def torn():
+    """A file of state that makes no sense, and a disk of somebody unknown. Nothing of either is thrown away."""
+    a, b = some(2); marks = {i: look(i, True) for i in (a, b)}; A.do(b, 'stop'); at = f'{DATA}/state/boxes/{b}.json'; whole = open(at).read()
+    run('systemctl stop bloodhut'); open(at, 'w').write(whole[:200]); os.makedirs(f'{DATA}/disks/nobody1234'); open(f'{DATA}/disks/nobody1234/system', 'w').write('x')
+    for _ in range(2):
+        run('systemctl restart bloodhut'); healthy(); is_(ask('GET', f'/v1/instances/{b}')[0], 404); is_(os.path.exists(at + '.unread'), True); is_(os.path.exists(f'{DATA}/disks/{b}/system'), True, 'its disk'); is_(look(a, True), marks[a])
+    is_([x.split('-', 1)[1] for x in os.listdir(f'{DATA}/lost') if 'nobody' in x], ['nobody1234'])
+    # Somebody puts it right by hand.
+    run('systemctl stop bloodhut'); os.remove(at + '.unread'); open(at, 'w').write(whole); run('systemctl start bloodhut; rm -rf ' + f'{DATA}/lost/*-nobody1234'); healthy(); up(b); is_(look(b), None); sane()
+
+
 def race():
     """Ten people want something else from the same sandbox at once, in both APIs. It never has two machines, and it is well in the end."""
     all_ = some(3); bad = []; stop = threading.Event()
@@ -241,7 +252,7 @@ def race():
 
 if __name__ == '__main__':
     random.seed(int(os.environ.get('SEED', str(int(time.time()) % 1000)))); bad = 0; healthy(); clear()
-    for name in sys.argv[1:] or ['race', 'hand', 'kill', 'power']:
+    for name in sys.argv[1:] or ['race', 'hand', 'torn', 'kill', 'power']:
         t = time.time()
         try: globals()[name](); print(f'ok     {name:6} {time.time() - t:5.1f} s', flush=True)
         except Exception as e:

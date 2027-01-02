@@ -131,6 +131,8 @@ priv fn read_all(setting: Setting) -> Shelf needs { std.sys.Fs } fails { std.sys
         let k = std.OrderedMap.new<str, str>()
         let found: Vec<(str, str)> = []
         for f in std.sys.Fs.list("$data/state/${d.name}")? {
+            // From an earlier start. As long as it is there, somebody may still need what belongs to it.
+            if f.name.ends_with(".json.unread") { s.unread.push("${d.name}/${decoded(f.name[..f.name.len() - 12], false)}") }
             if !f.name.ends_with(".json") { continue }
             let at = "$data/state/${d.name}/${f.name}"
             let id = decoded(f.name[..f.name.len() - 5], false)

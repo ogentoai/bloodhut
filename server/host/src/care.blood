@@ -226,18 +226,23 @@ priv fn set_aside(at: str, name: str) needs { World } {
 /// Everything that is left over in these folders after this program ended in the middle of something.
 priv fn sweep() needs { World } {
     let home = Book.home()
-    for d in std.sys.Fs.list("$home/disks") ?? [] { if d.name.starts_with(".") { std.sys.Fs.remove_tree("$home/disks/${d.name}") ?? () } else if Book.get(BOXES, d.name) is .None { set_aside("$home/disks/${d.name}", d.name) } }
+    let unread = Book.unread()
+    // What we only can't read belongs to somebody all the same.
+    for d in std.sys.Fs.list("$home/disks") ?? [] { if d.name.starts_with(".") { std.sys.Fs.remove_tree("$home/disks/${d.name}") ?? () } else if Book.get(BOXES, d.name) is .None && !unread.contains("$BOXES/${d.name}") { set_aside("$home/disks/${d.name}", d.name) } }
     for d in std.sys.Fs.list("$home/backups") ?? [] {
+        if unread.contains("$BOXES/${d.name}") { continue }
         if Book.get(BOXES, d.name) is .None {
             set_aside("$home/backups/${d.name}", "backups-${d.name}")
             continue
         }
-        for k in std.sys.Fs.list("$home/backups/${d.name}") ?? [] { if k.name.ends_with(".part") { std.sys.Fs.remove_tree("$home/backups/${d.name}/${k.name}") ?? () } else if Book.get("backups", "${d.name}/${k.name}") is .None { set_aside("$home/backups/${d.name}/${k.name}", "backup-${d.name}-${k.name}") } }
+        for k in std.sys.Fs.list("$home/backups/${d.name}") ?? [] { if k.name.ends_with(".part") { std.sys.Fs.remove_tree("$home/backups/${d.name}/${k.name}") ?? () } else if Book.get("backups", "${d.name}/${k.name}") is .None && !unread.contains("backups/${d.name}/${k.name}") { set_aside("$home/backups/${d.name}/${k.name}", "backup-${d.name}-${k.name}") } }
     }
     let wanted: Set<str> = Set.new()
+    let sure = every<Template>(TEMPLATES).len() == Book.ids(TEMPLATES).len() && every<Saved>("saved").len() == Book.ids("saved").len()
+    for x in unread { if x.starts_with("$TEMPLATES/") || x.starts_with("saved/") { sure = false } }
     for t in every<Template>(TEMPLATES) { for r in t.revisions { let _ = wanted.insert(r.image.disk.clone()) } }
     for s in every<Saved>("saved") { let _ = wanted.insert(s.image.disk.clone()) }
-    for h in std.sys.Fs.list("$home/templates") ?? [] { for d in std.sys.Fs.list("$home/templates/${h.name}") ?? [] { if d.name.ends_with(".part") { std.sys.Fs.remove_tree("$home/templates/${h.name}/${d.name}") ?? () } else if !wanted.contains("${h.name}/${d.name}") { set_aside("$home/templates/${h.name}/${d.name}", "template-${h.name}-${d.name}") } } }
+    for h in std.sys.Fs.list("$home/templates") ?? [] { for d in std.sys.Fs.list("$home/templates/${h.name}") ?? [] { if d.name.ends_with(".part") { std.sys.Fs.remove_tree("$home/templates/${h.name}/${d.name}") ?? () } else if sure && !wanted.contains("${h.name}/${d.name}") { set_aside("$home/templates/${h.name}/${d.name}", "template-${h.name}-${d.name}") } } }
     for w in ["first", "ran"] { for d in std.sys.Fs.list("$home/$w") ?? [] { if Book.get(BOXES, d.name) is .None { std.sys.Fs.remove_tree("$home/$w/${d.name}") ?? () } } }
     let _ = try shell("cd ${sh(home)} && rm -rf blanks/*.* cache/*.new")
 }
