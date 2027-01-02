@@ -19,7 +19,7 @@ A sandbox that does nothing takes some 60 to 100 MB of memory, and next to nothi
 curl -fsSL https://raw.githubusercontent.com/ogentoai/bloodhut/main/server/install/install.sh | sudo sh -s -- --domain boxes.example.com
 ```
 
-It takes about two minutes, and prints your first key at the end. With a domain, make these three records first:
+It takes two to four minutes, and prints your first key at the end. With a domain, make these three records first:
 
 | Name | Type | Value |
 |---|---|---|

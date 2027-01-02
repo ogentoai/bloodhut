@@ -246,9 +246,11 @@ def test_undisturbed():
 
 
 def test_full():
-    """A sandbox whose disk is full says so, and goes on."""
-    i = make(resources={'cpu': 1, 'memory': 1, 'disk': 4}); t = time.time()
-    r = sh(i, 'dd if=/dev/zero of=/root/fill bs=1M 2>&1 | tail -4; echo x > /root/more || echo no'); has(r['stdout'] + r['stderr'], 'No space left'); is_(out(i, 'echo alive'), 'alive\n')
+    """Sandboxes whose disk is full say so, and go on. These write as fast as they can, and none of them may lose its machine over that."""
+    all_ = [make(resources={'cpu': 1, 'memory': 1, 'disk': 4}) for _ in range(3)]; i = all_[0]; t = time.time()
+    with cf.ThreadPoolExecutor(3) as p:
+        for r in p.map(lambda x: sh(x, 'dd if=/dev/zero of=/root/fill bs=1M 2>&1 | tail -4; echo x > /root/more || echo no'), all_): has(r['stdout'] + r['stderr'], 'No space left')
+    for x in all_: is_(out(x, 'echo alive'), 'alive\n'); is_(ok(ask('GET', f'/v1/instances/{x}/logs'))['health']['restart_count'], 0)
     do(i, 'sleep'); is_(out(i, 'echo back'), 'back\n'); do(i, 'stop'); do(i, 'start'); is_(out(i, 'rm /root/fill; echo fine > /root/more; cat /root/more'), 'fine\n'); is_(time.time() - t < 60, True, f'{time.time() - t:.0f} s')
 
 

@@ -49,6 +49,11 @@ pub struct Start {
     pub writes: Vec<str> = []
 }
 
+/// What a machine may have on top of its own memory, in MB. From the first of these on Linux lets it write only as fast as the disk can take it,
+/// and at the second it ends it. With only the second, one that wrote very fast was ended for what was still on its way to the disk.
+priv const SOFT: u64 = 640
+priv const HARD: u64 = 1536
+
 /// Begins the process of a machine, which then waits for what to do. Gives its number.
 pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } fails { Silent } {
     let home = Book.home()
@@ -63,7 +68,7 @@ pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, st
     let kit = s.kit.clone()
     let c = std.sys.Command {
         args: ["--id", s.jail.clone(), "--exec-file", "$kit/firecracker", "--uid", "$id", "--gid", "$id", "--chroot-base-dir", "$home/jail", "--netns", "/run/netns/hut${s.slot}"
-            "--cgroup-version", "2", "--parent-cgroup", "bloodhut", "--cgroup", "cpu.max=${s.cpu * 100_000} 100000", "--cgroup", "memory.max=${(s.memory_mb + 768) * 1024 * 1024}", "--cgroup", "memory.swap.max=0"
+            "--cgroup-version", "2", "--parent-cgroup", "bloodhut", "--cgroup", "cpu.max=${s.cpu * 100_000} 100000", "--cgroup", "memory.high=${(s.memory_mb + SOFT) * 1024 * 1024}", "--cgroup", "memory.max=${(s.memory_mb + HARD) * 1024 * 1024}", "--cgroup", "memory.swap.max=0"
             "--resource-limit", "no-file=4096", "--daemonize", "--", "--api-sock", "/api", "--log-path", "/log", "--level", "Warning"]
         env: .Some([]), timeout_ns: 20_000_000_000, ..std.sys.command("$kit/jailer")
     }
