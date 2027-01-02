@@ -1031,8 +1031,13 @@ priv fn boat_keys(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { 
         let pre = q.text("preset", "preset must be a string.")?
         if may is .None && pre is .None { fail no(400, "scope_required", "Send a preset or a list of actions.") }
         let actions: Vec<str> = may ?? (preset(pre ?? "") ?? fail no(400, "invalid_preset", "preset must be read-only, full-sandbox, ci, evals or admin."))
-        for x in actions { if !ACTIONS.split(" ").contains(x) { fail no(400, "invalid_action", "There is no action \"${clip(x, 60)}\".") } }
+        for x in actions {
+            if !ACTIONS.split(" ").contains(x) { fail no(400, "invalid_action", "There is no action \"${clip(x, 60)}\".") }
+            // A key can't make another one that may do more than itself.
+            if w.key.may.len() > 0 && !w.key.may.contains(x) { fail no(403, "api_key_action_forbidden", "This API key has no right to $x, so it can't give it.") }
+        }
         let only = q.texts("sandboxIds", "sandboxIds must be a list.")?
+        if only is .None && w.key.only.len() > 0 { only = .Some(w.key.only.clone()) }
         if only is .Some(o) && o.len() == 0 { fail no(400, "invalid_request", "sandboxIds can't be empty.") }
         for x in only ?? [] { let _ = mine(w, x)? }
         if q.has("environmentIds") { fail no(501, "not_supported", "This server can limit a key to sandboxes, but not to environments.") }
@@ -1050,7 +1055,8 @@ priv fn boat_keys(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { 
         for d in Book.ids("keys") {
             let .Some(k) = find<Key>("keys", d) else { continue }
             if k.home != w.home || k.id != a.parts[3] || k.revoked { continue }
-            keep("keys", d, Key { revoked: true, ..k.clone() })
+            if !is_whole(w.key) && k.id != w.key.id { fail no(403, "api_key_action_forbidden", "This API key can only change itself.") }
+            revise<Key>("keys", d, { mut x => x.revoked = true })
             if m == "DELETE" {
                 let j = fine("apikey.revoked")
                 j.raw("apiKeys", list([show_boat_key(x) for x in keys_of(w)]))

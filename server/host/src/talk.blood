@@ -14,9 +14,11 @@ pub struct Silent { pub why: str }
 pub fn silent(why: str) -> Silent { Silent { why: why.clone() } }
 
 /// Opens a connection to the agent. `socket` is where Firecracker listens for this machine.
-pub fn reach(socket: str) -> std.os.Fd needs { Os, std.sys.Net, std.sys.Poll } fails { Silent } {
+pub fn reach(socket: str) -> std.os.Fd needs { Os, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Silent } {
     let fd = dial(socket) ?? fail silent("The machine isn't there.")
     errdefer std.sys.Net.close_quiet(move fd)
+    // A machine that stands still, or whose Linux is broken, never answers.
+    limit(fd.borrow().raw_fd(), 15, 30)
     std.sys.Net.send(fd, std.bytes.of_str("CONNECT ${hut.wire.PORT}\n")) ?? fail silent("The machine hangs up.")
     // The answer is a line. What comes after it belongs to the agent, which says nothing before it is asked.
     let got = std.bytes.Bytes.new()
@@ -26,7 +28,7 @@ pub fn reach(socket: str) -> std.os.Fd needs { Os, std.sys.Net, std.sys.Poll } f
     fd
 }
 
-pub fn ask(socket: str, kind: u8, body: [u8]) -> Call needs { Os, std.sys.Net, std.sys.Poll } fails { Silent } {
+pub fn ask(socket: str, kind: u8, body: [u8]) -> Call needs { Os, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Silent } {
     let .Some(c) = call_on(move reach(socket)?) else { fail silent("This server has too many things open.") }
     if !c.say(kind, body) {
         c.close()
@@ -83,7 +85,7 @@ pub fn Call.next(mut c: Call, wait_ms: u64) -> Option<hut.wire.Frame> needs { st
 }
 
 /// Asks something that has one answer, and waits for it.
-pub fn answer_to(socket: str, kind: u8, body: [u8], wait_ms: u64) -> Vec<u8> needs { Os, std.sys.Net, std.sys.Poll } fails { Silent } {
+pub fn answer_to(socket: str, kind: u8, body: [u8], wait_ms: u64) -> Vec<u8> needs { Os, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Silent } {
     let c = ask(socket, kind, body)?
     let f = c.next(wait_ms)
     c.close()
@@ -92,4 +94,4 @@ pub fn answer_to(socket: str, kind: u8, body: [u8], wait_ms: u64) -> Vec<u8> nee
     f_.body
 }
 
-pub fn answer_to_json<T: std.Json>(socket: str, kind: u8, v: T, wait_ms: u64) -> Vec<u8> needs { Os, std.sys.Net, std.sys.Poll } fails { Silent } { answer_to(socket, kind, std.bytes.of_str(std.json.encode(v)), wait_ms)? }
+pub fn answer_to_json<T: std.Json>(socket: str, kind: u8, v: T, wait_ms: u64) -> Vec<u8> needs { Os, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { Silent } { answer_to(socket, kind, std.bytes.of_str(std.json.encode(v)), wait_ms)? }

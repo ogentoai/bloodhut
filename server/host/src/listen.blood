@@ -16,6 +16,8 @@ priv struct Ear {
     size: u64
     dirty: bool = false
     marked: u64 = 0
+    /// When it last said that something happened.
+    heard: u64 = 0
 }
 
 priv fn log_at(id: str) -> str needs { Book } { "${Book.home()}/logs/$id" }
@@ -33,7 +35,7 @@ pub fn listen() needs { World } {
         for e in events {
             let .Some(x) = all.remove(e.token.raw) else { continue }
             buf.clear()
-            let stays = match take_in(x.raw, mut buf) {
+            let stays = match take_in(x.raw, mut buf, 262_144) {
                 .Later => true
                 .Ended => false
                 .Some(_) => {
@@ -98,6 +100,10 @@ priv fn Ear.hear(mut e: Ear, f: hut.wire.Frame) needs { World } {
         }
         'v' => {
             let v = std.json.decode_bytes<hut.wire.Event>(f.body) ?? return
+            // A program can't begin again as often as this.
+            let now = now_ms()
+            if now < e.heard + 100 { return }
+            e.heard = now
             if v.kind == "memory" { Book.put("killed", e.id, "${now_s()}") } else if v.restarts > 0 || v.kind == "ended" { let _ = amend(e.id, { mut b => b.restarts = std.num.max(b.restarts, v.restarts) }) }
         }
         'm' => {

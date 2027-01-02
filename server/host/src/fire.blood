@@ -9,9 +9,11 @@ pub fn jail_of(home: str, jail: str) -> str { "$home/jail/firecracker/$jail/root
 pub fn talk_of(home: str, jail: str) -> str { "${jail_of(home, jail)}/talk" }
 
 /// One request to Firecracker.
-pub fn tell(home: str, jail: str, method: str, path: str, body: str) -> str needs { Os, std.sys.Net } fails { Silent } {
+pub fn tell(home: str, jail: str, method: str, path: str, body: str) -> str needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
     let fd = dial("${jail_of(home, jail)}/api") ?? fail silent("The process of this machine isn't there.")
     defer std.sys.Net.close_quiet(move fd)
+    // To write a large memory down takes a while.
+    limit(fd.borrow().raw_fd(), 900, 30)
     std.sys.Net.send(fd, std.bytes.of_str("$method $path HTTP/1.1\r\nHost: m\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")) ?? fail silent("The process of this machine doesn't listen.")
     let got = std.bytes.Bytes.with_capacity(1024)
     while true {
@@ -78,7 +80,7 @@ pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, st
             break
         }
         tries += 1
-        if tries > 10_000 { fail silent("The process of this machine didn't begin: ${clip((std.sys.Fs.read_text("$root/log") ?? "").trim(), 400)}") }
+        if tries > 10_000 { fail silent("The process of this machine didn't begin: ${clip(read_plain("$root/log").trim(), 400)}") }
         std.sys.Clock.sleep(std.time.nanos(500_000))
     }
     let pid = std.num.parse_u64((std.sys.Fs.read_text("/sys/fs/cgroup/bloodhut/${s.jail}/cgroup.procs") ?? "").trim()) ?? 0
@@ -126,19 +128,19 @@ pub fn boot(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, std.
 }
 
 /// Loads a machine from saved memory. It stands still until `go_on`.
-pub fn load(home: str, jail: str) needs { Os, std.sys.Net } fails { Silent } {
+pub fn load(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
     let _ = tell(home, jail, "PUT", "/snapshot/load", "{\"snapshot_path\":\"/state\",\"mem_backend\":{\"backend_path\":\"/memory\",\"backend_type\":\"File\"},\"track_dirty_pages\":true}")?
 }
 
-pub fn go_on(home: str, jail: str) needs { Os, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Resumed\"}")? }
+pub fn go_on(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Resumed\"}")? }
 
-pub fn stand_still(home: str, jail: str) needs { Os, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Paused\"}")? }
+pub fn stand_still(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Paused\"}")? }
 
 /// Makes a machine look at its disks again: another file is behind them, or the same one grew.
-pub fn look_again(home: str, jail: str) needs { Os, std.sys.Net } fails { Silent } { for d in ["system", "data"] { let _ = tell(home, jail, "PATCH", "/drives/$d", "{\"drive_id\":\"$d\",\"path_on_host\":\"/$d\"}")? } }
+pub fn look_again(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { for d in ["system", "data"] { let _ = tell(home, jail, "PATCH", "/drives/$d", "{\"drive_id\":\"$d\",\"path_on_host\":\"/$d\"}")? } }
 
 /// Saves the memory of a machine that stands still, in its jail as `new-memory` and `new-state`. If a file of that name is there
 /// already, only what changed is written over it.
-pub fn save(home: str, jail: str) needs { Os, std.sys.Net } fails { Silent } {
+pub fn save(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
     let _ = tell(home, jail, "PUT", "/snapshot/create", "{\"snapshot_type\":\"Diff\",\"snapshot_path\":\"/new-state\",\"mem_file_path\":\"/new-memory\",\"sync_snapshot_files\":false}")?
 }

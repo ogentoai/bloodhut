@@ -102,7 +102,11 @@ pub fn deliver() needs { World } {
             let (status, why) = send_letter(h, l, l.tries + 1)
             let ok = status >= 200 && status < 300
             if !ok && l.tries < 2 { Post.write(Letter { tries: l.tries + 1, due: now_ms() + if l.tries == 0 { 1000 } else { 5000 }, ..l.clone() }) } else if !ok || h.failed_at > 0 {
-                if find<Hook>("hooks", l.hook) is .Some(x) { keep("hooks", x.id, Hook { failed_at: if ok { 0 } else { now_s() }, failed_status: if ok { 0 } else { status }, failed_error: if ok { "" } else { why.clone() }, ..x.clone() }) }
+                revise<Hook>("hooks", l.hook, { mut x =>
+                    x.failed_at = if ok { 0 } else { now_s() }
+                    x.failed_status = if ok { 0 } else { status }
+                    x.failed_error = if ok { "" } else { why.clone() }
+                })
             }
         }
         Post.done(l.hook)

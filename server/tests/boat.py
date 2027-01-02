@@ -231,6 +231,11 @@ def test_environments():
 
 def test_keys():
     k = ok(ask('POST', '/api-keys/scoped', {'name': 't', 'preset': 'read-only', 'ttl': '1h'}), 201); ro = k['secret']; has(ro, 'boat_'); ok(ask('GET', '/sandboxes', key=ro)); no(ask('POST', '/sandboxes', {}, key=ro), 403, 'api_key_action_forbidden')
+    # What is limited here is limited everywhere, and can't make something with fewer limits.
+    is_(A.ask('GET', '/v1/instances', heads={'Authorization': 'Bearer ' + ro})[0], 403); is_(A.ask('GET', '/v1/secrets', heads={'Authorization': 'Bearer ' + ro.replace('boat_', 'sk_live_')})[0], 403)
+    i = make(); j = make(); b = ok(ask('POST', '/api-keys/scoped', {'name': 'b', 'preset': 'admin', 'sandboxIds': [i]}), 201); c = ok(ask('POST', '/api-keys/scoped', {'name': 'c', 'preset': 'full-sandbox'}, key=b['secret']), 201)
+    ok(ask('GET', f'/sandboxes/{i}', key=c['secret'])); no(ask('GET', f'/sandboxes/{j}', key=c['secret']), 403, 'api_key_sandbox_forbidden'); no(ask('DELETE', f'/api-keys/{k["apiKey"]["id"]}', key=b['secret']), 403, 'api_key_action_forbidden')
+    for x in (b, c): ok(ask('DELETE', f'/api-keys/{x["apiKey"]["id"]}'))
     ok(ask('GET', '/api-keys')); ok(ask('DELETE', f'/api-keys/{k["apiKey"]["id"]}')); no(ask('GET', '/sandboxes', key=ro), 401, 'unauthorized'); no(ask('POST', '/api-keys/scoped', {'nmae': 1}), 400, 'invalid_request')
     w = ok(ask('POST', '/webhooks', {'url': 'https://example.com/x', 'events': ['sandbox.ready'], 'name': 'h'}), 201); ok(ask('PATCH', f'/webhooks/{w["webhook"]["id"]}', {'events': ['sandbox.error']})); ok(ask('POST', f'/webhooks/{w["webhook"]["id"]}/rotate')); ok(ask('GET', '/webhooks')); ok(ask('DELETE', f'/webhooks/{w["webhook"]["id"]}'))
     for p in ('/me', '/limits', '/orgs', '/caller-address', '/snapshots', '/usage?groupBy=label%3Arun', '/sandboxes/activity', '/spend', '/environments', '/named-snapshots'): ok(ask('GET', p))

@@ -16,8 +16,10 @@
 #   --templates "A B"  which templates to begin with ("agent37-base boat-ubuntu"; "" is none)
 #   --no-front         no HTTPS and no certificates: another program of yours stands in front of 127.0.0.1:7474
 #   --kit FILE         the kit, from here or from the web (the newest one)
+# All of it is read before anything happens, so that it can also come through a pipe.
+{
 set -eu
-KIT=/opt/bloodhut CONF=/etc/bloodhut DATA=/var/lib/bloodhut FRONT=bloodhut-front
+KIT=/opt/bloodhut CONF=/etc/bloodhut DATA=/var/lib/bloodhut FRONT=bloodhut-front LOG=/var/log/bloodhut
 RELEASE=https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut-server-x86_64.tar.zst
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 die() { printf '\n%s\n' "$*" >&2; exit 1; }
@@ -28,7 +30,7 @@ DOMAIN='' ADDRESS='' DISK='' SIZE='' MEMORY='' REGION='' EMAIL='' ACME='' WITH_F
 while [ $# -gt 0 ]; do
   case $1 in
     --no-front) WITH_FRONT=no; shift; continue ;;
-    --help|-h) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    --help|-h) [ -f "$0" ] && sed -n '2,/^#   --kit/p' "$0" | sed 's/^# \{0,1\}//' || echo "See https://github.com/ogentoai/bloodhut/blob/main/server/README.md"; exit 0 ;;
   esac
   [ $# -ge 2 ] || die "$1 needs a value."
   case $1 in
@@ -41,6 +43,7 @@ done
 
 say "Looking at this server"
 [ "$(id -u)" = 0 ] || die "Run this as root."
+mkdir -p -m 700 $LOG
 [ "$(uname -m)" = x86_64 ] || die "This needs a server with an x86-64 processor. This one is $(uname -m)."
 . /etc/os-release
 case "$ID ${ID_LIKE:-}" in *debian*|*ubuntu*) ;; *) die "This needs Debian or Ubuntu. This is $PRETTY_NAME." ;; esac
@@ -57,7 +60,7 @@ for p in curl:curl zstd:zstd nft:nftables ip:iproute2 openssl:openssl mkfs.xfs:x
 done
 if [ -n "$need" ]; then
   say "Getting$need"
-  apt-get update -q > /dev/null; apt-get install -y -q --no-install-recommends ca-certificates $need > /tmp/bloodhut-apt.log 2>&1 || { tail -20 /tmp/bloodhut-apt.log; die "These packages can't be installed."; }
+  apt-get update -q > /dev/null; apt-get install -y -q --no-install-recommends ca-certificates $need > $LOG/apt 2>&1 || { tail -20 $LOG/apt; die "These packages can't be installed."; }
 fi
 
 # Where it is in the world.
@@ -271,33 +274,37 @@ if [ $WITH_FRONT = yes ] && ! [ -f "$CONF/certificates/$DOMAIN.pem" ]; then
   for n in "$DOMAIN" "any.$DOMAIN"; do [ -n "$ACME" ] || ask "$n" A | grep -qxF "$ADDRESS" || missing=yes; done
   [ -n "$ACME" ] || ask "_acme-challenge.$DOMAIN" TXT | grep -qF "$word" || missing=yes
   CERTBOT_DOMAIN=$DOMAIN CERTBOT_VALIDATION=$word bloodhut-server proof drop --data $DATA > /dev/null
-  if [ -z "$missing" ] && $KIT/certificate > /tmp/bloodhut-certificate.log 2>&1; then :; else ready=no; fi
+  if [ -z "$missing" ] && $KIT/certificate > $LOG/certificate 2>&1; then :; else ready=no; fi
 fi
 
 for t in $TEMPLATES; do
   if curl -fs http://127.0.0.1:7474/admin/templates/"$t" -H "X-Admin: $(tr -d '"' < $DATA/state/marks/admin.json)" > /dev/null; then continue; fi
   say "Making the template $t"
   case $t in
-    boat-ubuntu) bloodhut-server template add boat-ubuntu $KIT/images/boat --data $DATA > /tmp/bloodhut-template.log 2>&1 || { tail -5 /tmp/bloodhut-template.log; echo "Later: bloodhut-server template add boat-ubuntu $KIT/images/boat"; } ;;
-    *) bloodhut-server template add "$t" --data $DATA > /tmp/bloodhut-template.log 2>&1 || { tail -5 /tmp/bloodhut-template.log; echo "Later: bloodhut-server template add $t"; } ;;
+    boat-ubuntu) bloodhut-server template add boat-ubuntu $KIT/images/boat --data $DATA > $LOG/template 2>&1 || { tail -5 $LOG/template; echo "Later: bloodhut-server template add boat-ubuntu $KIT/images/boat"; } ;;
+    *) bloodhut-server template add "$t" --data $DATA > $LOG/template 2>&1 || { tail -5 $LOG/template; echo "Later: bloodhut-server template add $t"; } ;;
   esac
 done
 
 echo
 if [ $ready = no ]; then
   say "Almost there. $DOMAIN doesn't lead here yet."
-  cat <<END
+  case $DOMAIN in *.sslip.io) ;; *) cat <<END
 Make these three records where the DNS of this domain is:
 
   $DOMAIN                   A    $ADDRESS
   *.$DOMAIN                 A    $ADDRESS
   _acme-challenge.$DOMAIN   NS   $DOMAIN
 
-And let the outside reach the ports 53 (TCP and UDP), 80, 443 and 24000 to 24999 of this server. Then run this again:
+END
+  esac
+  cat <<END
+Let the outside reach the ports 53 (TCP and UDP), 80, 443 and 24000 to 24999 of this server. Many providers have a firewall of their own
+in front. Then run this again:
 
   $KIT/install.sh
 END
-  [ ! -s /tmp/bloodhut-certificate.log ] || { echo; echo "What Let's Encrypt said is in /tmp/bloodhut-certificate.log"; }
+  [ ! -s $LOG/certificate ] || { echo; echo "What Let's Encrypt said is in $LOG/certificate"; }
 else
   say "Ready"
   if [ $WITH_FRONT = yes ]; then echo "The API of Agent37 is at https://api.$DOMAIN/v1, and the one of boat.dev at https://api.$DOMAIN/api/v1."
@@ -305,4 +312,6 @@ else
 fi
 [ -z "$key" ] || { echo; echo "Your first key. It is only shown now:"; echo "$key" | tr ',' '\n' | sed -n 's/.*"key":"\([^"]*\)".*/  for Agent37'"'"'s API     \1/p; s/.*"boat_key":"\([^"]*\)".*/  for boat.dev'"'"'s API    \1/p'; }
 echo; echo "More keys: bloodhut-server key new NAME. More templates: bloodhut-server template add agent37-hermes. All choices: bloodhut-server --help."
-[ $ready = yes ]
+[ $ready = yes ] || exit 1
+exit 0
+}

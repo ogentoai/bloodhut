@@ -223,16 +223,6 @@ pub fn crons(mut l: Line, a: Ask, b: Box) -> Reply needs { World } fails { Fault
     fail fault(404, "not_found", "Resource not found.")
 }
 
-/// Changes a cron, if it is still there.
-priv fn mend_cron(key: str, change: (mut Cron) -> () from { change }) needs { Book } {
-    for _ in 0..50u64 {
-        let .Some(old) = Book.get("crons", key) else { return }
-        let c = std.json.decode<Cron>(old) ?? return
-        change(mut c)
-        if Book.swap("crons", key, old, std.json.encode(c)) { return }
-    }
-}
-
 /// Its time has come, or somebody doesn't want to wait for that. The message goes its way in the background.
 priv fn fire(c: Cron) -> Firing needs { World } {
     let b = box(c.box)
@@ -244,7 +234,7 @@ priv fn fire(c: Cron) -> Firing needs { World } {
             if agent == "hermes" || agent == "openclaw" || agent == "claude-code" { f.session = hex_of(16) }
         }
     } else { f.why = "instance_stopped" }
-    mend_cron("${c.box}/${c.id}", { mut x =>
+    revise<Cron>("crons", "${c.box}/${c.id}", { mut x =>
         x.runs.push(f.clone())
         if x.runs.len() > 50 { x.runs = x.runs.slice(x.runs.len() - 50, x.runs.len()) }
     })
@@ -277,7 +267,7 @@ pub fn send_cron(box_: str, cron: str, run: str) needs { World } {
         // The agent may only just have begun, and then it is asked again for two minutes.
         if !ok || (try shell("setsid sh -c 'curl -s --retry 40 --retry-delay 3 --retry-max-time 120 --retry-all-errors -f -m 780 -H @\"$$1.heads\" --data-binary @\"$$1.body\" -o \"$$1.new\" http://127.0.0.1:${s.port}/v1/responses; echo $$? > \"$$1.code\"; mv \"$$1.code\" \"$$1.done\"' - ${sh(at)} > /dev/null 2>&1 < /dev/null &")) is .Err(_) { why = "wake_failed" }
     }
-    if why.len() > 0 { mend_cron(key, { mut x => for i in 0..x.runs.len() { if x.runs[i].id == run { x.runs[i].why = why.clone() } } }) }
+    if why.len() > 0 { revise<Cron>("crons", key, { mut x => for i in 0..x.runs.len() { if x.runs[i].id == run { x.runs[i].why = why.clone() } } }) }
 }
 
 /// Fires what is due, and reads what came back from those before.
@@ -287,7 +277,7 @@ pub fn mind_crons(now: u64) needs { World } {
         // What was missed while this server was away isn't made up for.
         let late = c.next + 120 < now
         let next = due(c, now)
-        mend_cron("${c.box}/${c.id}", { mut x =>
+        revise<Cron>("crons", "${c.box}/${c.id}", { mut x =>
             x.next = next
             if !late { x.last = now }
         })
@@ -303,7 +293,7 @@ pub fn mind_crons(now: u64) needs { World } {
             let session = if answer.get_view("session_id") is .Some(s) { s.as_str() ?? "" } else { "" }
             // 28 is that it took longer than we wait. The agent goes on with it.
             let code = (std.sys.Fs.read_text("$at.done") ?? "").trim()
-            mend_cron("${w[0]}/${w[1]}", { mut x => for i in 0..x.runs.len() { if x.runs[i].id == w[2] {
+            revise<Cron>("crons", "${w[0]}/${w[1]}", { mut x => for i in 0..x.runs.len() { if x.runs[i].id == w[2] {
                 if x.runs[i].session.len() == 0 { x.runs[i].session = clip(session, 100) }
                 if code != "0" && code != "28" { x.runs[i].why = "wake_failed" }
             } } })

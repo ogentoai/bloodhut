@@ -86,13 +86,15 @@ pub fn Line.more(mut l: Line, wait_ms: u64) -> bool needs { std.sys.Net, std.sys
     (std.sys.Net.recv_upto(l.fd, mut l.input, 262_144) ?? 0) > 0
 }
 
-/// The next request, or nothing if they left or make no sense.
-pub fn Line.hear(mut l: Line, wait_ms: u64) -> Option<Ask> needs { std.sys.Net, std.sys.Poll } {
+/// The next request, or nothing if they left, make no sense, or take longer than this to say what they want.
+pub fn Line.hear(mut l: Line, wait_ms: u64) -> Option<Ask> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let end: u64 = 0
+    let until = now_ms() + wait_ms
     while true {
         end = std.bytes.find(l.input, 0, l.input.len(), b"\r\n\r\n")
         if end < l.input.len() { break }
-        if l.input.len() > HEAD || !l.more(wait_ms) { return .None }
+        let now = now_ms()
+        if l.input.len() > HEAD || now >= until || !l.more(until - now) { return .None }
     }
     let a = read_head(l.input.view_range(0, end))?
     l.input.consume(end + 4)
@@ -115,8 +117,10 @@ priv fn read_head(raw: [u8]) -> Option<Ask> {
         // A space before the colon, or a line that goes on, is how somebody hides one request in another.
         if name.trim() != name || name.len() == 0 { return .None }
         let v = lines[i][at + 1..].trim()
+        for ch in std.bytes.of_str(lines[i]) { if ch < 32 && ch != 9 || ch == 127 { return .None } }
         match name {
             "content-length" => {
+                if !is_number(v) { return .None }
                 let n = std.num.parse_u64(v) ?? return .None
                 if a.head("content-length").len() > 0 && a.size != n { return .None }
                 a.size = n
@@ -130,6 +134,7 @@ priv fn read_head(raw: [u8]) -> Option<Ask> {
                 if low.contains("close") { a.stay = false }
             }
             "host" => {
+                if a.head("host").len() > 0 { return .None }
                 let low = small(v)
                 a.host = low[..low.find(":") ?? low.len()].clone()
             }
@@ -291,4 +296,5 @@ test "heads" {
     assert read_head(b"GET / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6") is .None
     assert read_head(b"GET / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked") is .None
     assert read_head(b"GET http://x/ HTTP/1.1") is .None
+    assert read_head(b"GET / HTTP/1.1\r\nX: a\nY: b") is .None && read_head(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b") is .None && read_head(b"GET / HTTP/1.1\r\nContent-Length: +5") is .None
 }

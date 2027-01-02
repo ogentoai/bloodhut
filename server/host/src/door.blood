@@ -5,6 +5,15 @@ namespace hut.server
 /// A connection on which nobody says anything is closed after this long, in milliseconds.
 priv const PATIENCE: u64 = 130_000
 
+/// So many things can be asked at the same time. What only carries bytes doesn't count.
+pub const HANDS: u64 = 200
+
+/// Nobody may take all the hands there are. When few are left, a workspace that has many already has to wait.
+pub fn crowded(home: str) -> bool needs { Now } { Now.inside("@hands") + 60 > HANDS && Now.inside("@hands $home") >= 60 }
+
+/// And so many visitors of one sandbox may wait for it at the same time. One that is well answers them in a moment.
+pub const WAITING: u64 = 32
+
 pub shareable service Lobby {
     fn back(raw: i32)
     fn fresh() -> Vec<i32>
@@ -46,7 +55,7 @@ pub layer Lobby.Here: Lobby {
 }
 
 /// Waits with everybody, for as long as this server lives.
-pub fn receive(l: std.os.Fd, door: std.sync.Channel<i32>) needs { Lobby, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+pub fn receive(l: std.os.Fd, door: std.sync.Channel<i32>) needs { Lobby, Os, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let .Some(ear) = (try std.sys.Poll.open()).ok() else { return }
     let .Some(w) = (try ear.waker(std.sys.Token { raw: 0 })).ok() else { return }
     Lobby.ready(move w)
@@ -64,6 +73,7 @@ pub fn receive(l: std.os.Fd, door: std.sync.Channel<i32>) needs { Lobby, std.sys
             if e.token.raw == 1 {
                 while (try std.sys.Net.accept(l)) is .Ok(fd) {
                     std.sys.Net.set_nonblocking(fd, false) ?? ()
+                    limit(fd.borrow().raw_fd(), 0, 60)
                     sit(mut ear, mut waits, std.os.into_raw(move fd), now)
                 }
                 continue
@@ -90,6 +100,8 @@ priv fn sit(mut ear: std.sys.Poller, mut waits: Map<i32, u64>, raw: i32, now: u6
 pub fn greet(door: std.sync.Channel<i32>) needs { World, Names, Pumps, Lobby } {
     while true {
         let .Ok(raw) = try door.recv() else { return }
+        Now.enter("@hands")
+        defer Now.leave("@hands")
         if Now.whose(raw) is .Some(id) {
             let_in_by_ssh(id, std.os.from_raw(raw))
             continue

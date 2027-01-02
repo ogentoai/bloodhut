@@ -356,8 +356,8 @@ pub fn know_builder() needs { World } fails { Silent } {
 /// Takes the next build that waits, and does it. False if none waits.
 pub fn do_build() -> bool needs { World } {
     for b in every<Build>("builds") {
-        if b.status != "building" || !Now.hold("build:${b.id}", "build") { continue }
-        defer Now.free("build:${b.id}")
+        if b.status != "building" || !Now.hold("build:${b.home}", "build") { continue }
+        defer Now.free("build:${b.home}")
         // Somebody else may have done it since we looked.
         let .Some(x) = find<Build>("builds", b.id) else { continue }
         if x.status != "building" { continue }
@@ -464,14 +464,19 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
         std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for the image.")
         // Most of the disk is empty, and that weighs nothing this way.
         let z = std.sys.Fs.open("$to/disk.zst", .Truncate) ?? fail silent("There is no room for the image.")
-        let c = run_in(box1, hut.wire.Exec { argv: ["sh", "-c", "tar -cS -C /data/work/out disk | zstd -q -1 -T0; rm /data/work/out/disk"], user: "root" }, [], 1_200_000, { k, d => k != 'o' || (try std.sys.Fs.write_all(z, d)).is_ok() }) catch { Fault { why, .. } => {
+        let weight: u64 = 0
+        let c = run_in(box1, hut.wire.Exec { argv: ["sh", "-c", "tar -cS -C /data/work/out disk | zstd -q -1 -T0; rm /data/work/out/disk"], user: "root" }, [], 1_200_000, { k, d =>
+            // An image has a limit, and who builds one could say anything here.
+            weight += d.len()
+            k != 'o' || weight < 24 << 30 && (try std.sys.Fs.write_all(z, d)).is_ok()
+        }) catch { Fault { why, .. } => {
             std.sys.Fs.close_quiet(move z)
             fail silent(why)
         } }
         std.sys.Fs.close_quiet(move z)
         if c.code != 0 { fail silent("The disk couldn't be packed: ${clip(c.err.text(), 300)}") }
         // Somebody else's commands ran in there, so only this one file is taken, and only if it is a real file.
-        let _ = shell("set -e; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; mv disk system; rm disk.zst")?
+        let _ = shell("set -e; ulimit -f 100000000; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; mv disk system; rm disk.zst")?
         let image = image_from(facts, std.text.from_utf8_lossy(passwd), disk, if b.ref_.len() > 0 { b.ref_.clone() } else { "" })?
         // The next build may use the layers that this one made, and nothing else of it: no files, and above all no passwords. An image
         // from somewhere else has nothing that another build needs.

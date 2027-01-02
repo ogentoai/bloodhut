@@ -953,6 +953,9 @@ pub fn boat(mut l: Line, a: Ask) -> Option<Reply> needs { World, Names } {
     let key = if shown.starts_with("Bearer ") { shown[7..].trim() } else { "" }
     let .Some(w) = who(key, "") else { return .Some(oops(no(401, "unauthorized", "Unauthorized"), id)) }
     if !let_through(w.key.from, visitor(a)) { return .Some(oops(no(403, "ip_not_allowed", "This API key can't be used from ${visitor(a)}."), id)) }
+    if crowded(w.home) { return .Some(Reply { heads: [("Retry-After", "1")], ..oops(Fault { detail: "{\"retryable\":true,\"retryAfter\":1}", ..no(429, "rate_limited", "Too many requests of this account are going on at the same time.") }, id) }) }
+    Now.enter("@hands ${w.home}")
+    defer Now.leave("@hands ${w.home}")
     let r: Result<Option<Reply>, Fault> = try { boat_route(mut l, a, w)? }
     match r {
         .Ok(x) => x.clone()

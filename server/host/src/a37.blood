@@ -33,9 +33,15 @@ pub fn who(shown: str, from: str) -> Option<Who> needs { Book, std.sys.Clock } {
     let now = now_s()
     if k.revoked || k.expires > 0 && k.expires <= now { return .None }
     let _ = from
-    if now > k.used + 60 { keep("keys", digest(bare), Key { used: now, ..k.clone() }) }
+    // Only if nobody took it back at this very moment.
+    if now > k.used + 60 { revise<Key>("keys", digest(bare), { mut x => x.used = now }) }
     .Some(Who { home: k.home.clone(), key: k })
 }
+
+/// A key that may do everything. The limited ones are made with boat's API, and only that one knows what their limits mean.
+pub fn is_whole(k: Key) -> bool { k.may.len() == 0 && k.only.len() == 0 }
+
+pub const ONLY_BOAT: str = "This API key has limits, and is only good for the API that it was made with."
 
 priv fn bare_key(shown: str) -> str {
     for p in ["sk_live_", "boat_", "box_", "hut_"] { if shown.starts_with(p) { return shown[p.len()..].clone() } }
@@ -156,6 +162,10 @@ pub fn agent37(mut l: Line, a: Ask) -> Reply needs { World, Names } {
         if on_box { return flat(401, "invalid_api_key", "The API key or signed URL you provided is invalid, expired, or revoked.") }
         return wrong(fault(401, "invalid_api_key", "Missing, malformed, or revoked API key."))
     }
+    if !is_whole(w.key) { return if on_box { flat(403, "forbidden", ONLY_BOAT) } else { wrong(fault(403, "forbidden", ONLY_BOAT)) } }
+    if crowded(w.home) { return Reply { heads: [("Retry-After", "1")], ..wrong(fault(429, "rate_limited", "Too many requests of this workspace are going on at the same time. Retry in a second.")) } }
+    Now.enter("@hands ${w.home}")
+    defer Now.leave("@hands ${w.home}")
     let from = visitor(a)
     if !let_through(w.key.from, from) {
         let why = "This API key can't be used from $from."

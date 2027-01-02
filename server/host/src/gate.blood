@@ -479,7 +479,7 @@ priv fn Guard.step(mut g: Guard, key: u64, mut w: Wire, e: std.sys.PollEvent, mu
     if e.writable && !(if inner { send_out(w.inner, mut w.down) } else if w.phase is .Bytes { send_out(w.outer, mut w.up) } else { true }) { return false }
     if e.readable || e.hangup || e.error {
         buf.clear()
-        match take_in(if inner { w.inner } else { w.outer }, mut buf) {
+        match take_in(if inner { w.inner } else { w.outer }, mut buf, g.most()) {
             .Later => {}
             .Ended => {
                 if inner { w.inner_over = true } else { w.outer_over = true }
@@ -627,12 +627,16 @@ priv fn Guard.proxy_says(mut g: Guard, mut w: Wire) -> bool needs { std.sys.Net 
     true
 }
 
+/// How much is read at once from one side. The gate has little memory, and the more connections there are, the less each gets.
+priv fn Guard.most(g: Guard) -> u64 { std.num.clamp((24 << 20) / (g.wires.len() + 1), 16_384, 262_144) }
+
 /// Tells Linux what we want to hear about.
 priv fn Guard.look(mut g: Guard, key: u64, mut w: Wire) needs { std.sys.Poll } {
     let bytes = w.phase is .Bytes
-    let want = (if !w.inner_over && w.up.len() < FULL { 1u64 } else { 0 }) | (if w.down.len() > 0 { 2u64 } else { 0 }) | (if w.outer >= 0 && !w.outer_over && !(w.phase is .Connect) && w.down.len() < FULL { 4u64 } else { 0 }) | (if w.outer >= 0 && (w.phase is .Connect || bytes && w.up.len() > 0) { 8u64 } else { 0 })
-    if want & 3 != w.wants & 3 { std.sys.Poll.modify(mut g.ear, w.inner, std.sys.Token { raw: key * 2 }, both(want & 3)) ?? () }
-    if w.outer >= 0 && want & 12 != w.wants & 12 { std.sys.Poll.modify(mut g.ear, w.outer, std.sys.Token { raw: key * 2 + 1 }, both(want >> 2)) ?? () }
+    let full = g.most() * 2
+    let want = (if !w.inner_over && w.up.len() < full { 1u64 } else { 0 }) | (if w.down.len() > 0 { 2u64 } else { 0 }) | (if w.outer >= 0 && !w.outer_over && !(w.phase is .Connect) && w.down.len() < full { 4u64 } else { 0 }) | (if w.outer >= 0 && (w.phase is .Connect || bytes && w.up.len() > 0) { 8u64 } else { 0 })
+    hear_about(mut g.ear, w.inner, key * 2, w.wants & 3, want & 3)
+    if w.outer >= 0 { hear_about(mut g.ear, w.outer, key * 2 + 1, w.wants >> 2 & 3, want >> 2 & 3) }
     w.wants = want
 }
 

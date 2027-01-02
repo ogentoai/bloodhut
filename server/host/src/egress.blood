@@ -12,8 +12,25 @@ priv fn gate_at(slot: u64) -> str needs { Book } { "${Book.home()}/egress/$slot"
 priv fn guard_of(slot: u64) -> u64 { 500_000 + slot }
 
 /// Gives a machine the rules of its sandbox for where it may go. `again` is for a machine that runs already: then what isn't allowed
-/// any more is cut off, and everything is in force when this comes back.
+/// any more is cut off, and everything is in force when this comes back. Two changes at once are one after the other, and the last counts.
 pub fn connect(b: Box, slot: u64, again: bool) needs { World } fails { Silent } {
+    if !again {
+        connect_now(b, slot, false)?
+        return
+    }
+    let key = "net:${b.id}"
+    let until = now_ms() + 60_000
+    while !Now.hold(key, "network") {
+        if now_ms() > until { fail silent("Another change of this network takes too long.") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    defer Now.free(key)
+    let now = box(b.id) ?? b.clone()
+    if now.slot != slot { return }
+    connect_now(now, slot, true)?
+}
+
+priv fn connect_now(b: Box, slot: u64, again: bool) needs { World } fails { Silent } {
     let n = b.network
     if n.mode == "open" && n.proxy.len() == 0 && n.rules.len() == 0 {
         // That is how every network begins.
@@ -61,6 +78,33 @@ pub fn end_egress(slot: u64) needs { World } {
     std.sys.Fs.remove_tree(gate_at(slot)) ?? ()
 }
 
+/// How many programs guard a network with this policy.
+priv fn guards(n: Network) -> u64 {
+    if n.mode == "shut" { return 0 }
+    let named = n.rules.len() > 0
+    for e in n.allow { if addresses_of(e) is .None { named = true } }
+    if !named && n.proxy.len() == 0 { return 0 }
+    1 + (if n.rules.len() > 0 { 1u64 } else { 0 }) + (if n.proxy.starts_with("https://") { 1u64 } else { 0 })
+}
+
+/// Are they all there? Without them a sandbox can't go anywhere.
+pub fn is_guarded(b: Box) -> bool needs { std.sys.Fs } {
+    let want = guards(b.network)
+    want == 0 || (std.sys.Fs.read_text("${group_of(b.slot)}/cgroup.procs") ?? "").trim().split("\n").len() >= want && (std.sys.Fs.read_text("${group_of(b.slot)}/cgroup.procs") ?? "").len() > 0
+}
+
+/// Begins again what ended by itself.
+pub fn guard_again(id: str) needs { World } {
+    // While somebody changes it, they aren't all there. So this looks twice.
+    std.sys.Clock.sleep(std.time.millis(400))
+    if !Now.hold("net:$id", "network") { return }
+    defer Now.free("net:$id")
+    let .Some(b) = box(id) else { return }
+    if b.status != "running" || b.pid == 0 || Now.busy(id).len() > 0 || is_guarded(b) { return }
+    note("$id: what guards its network ended by itself, and begins again.")
+    connect_now(b, b.slot, true) catch { Silent { why } => note("$id: $why") }
+}
+
 /// Begins a program in the network of a machine, as a user of its own, in the group of that network.
 priv fn begin_there(slot: u64, memory_mb: u64, what: str) needs { World } fails { Silent } {
     let id = guard_of(slot)
@@ -97,7 +141,9 @@ priv fn gate(slot: u64, g: Gate) needs { World } fails { Silent } {
     let text = std.json.encode(g)
     leave(slot, "gate.json", text)?
     if tell_gate(dir, text) { return }
-    begin_there(slot, 96, "${sh(std.sys.Process.self_path() ?? "bloodhut-server")} gate ${sh(dir)}")?
+    // One that ended by itself left its door behind.
+    std.sys.Fs.remove("$dir/gate.sock") ?? ()
+    begin_there(slot, 192, "${sh(std.sys.Process.self_path() ?? "bloodhut-server")} gate ${sh(dir)}")?
     for _ in 0..400u64 {
         std.sys.Clock.sleep(std.time.millis(5))
         if tell_gate(dir, text) { return }
@@ -105,9 +151,10 @@ priv fn gate(slot: u64, g: Gate) needs { World } fails { Silent } {
     fail silent("The gate of this network didn't begin: ${clip((std.sys.Fs.read_text("$dir/log") ?? "").trim(), 300)}")
 }
 
-priv fn tell_gate(dir: str, text: str) -> bool needs { Os, std.sys.Net } {
+priv fn tell_gate(dir: str, text: str) -> bool needs { Os, std.sys.Fs, std.sys.Net } {
     let .Some(fd) = dial("$dir/gate.sock") else { return false }
     defer std.sys.Net.close_quiet(move fd)
+    limit(fd.borrow().raw_fd(), 10, 10)
     std.sys.Net.send(fd, std.bytes.of_str("$text\n")) ?? return false
     let b = std.bytes.Bytes.new()
     while !std.bytes.ends_with(b, b"\n") { if (std.sys.Net.recv_upto(fd, mut b, 16) ?? 0) == 0 { return false } }
@@ -225,6 +272,7 @@ priv fn keys(b: Box, slot: u64) needs { World } fails { Silent } {
     leave(slot, "caddy.json", keys_config(b.network.rules, opened_, b.network.proxy, ["1.1.1.1", "8.8.8.8"]))?
     let load_ = "curl -sS -f -m 15 --unix-socket ${sh(dir)}/caddy.sock -H 'Content-Type: application/json' -H 'Host: 127.0.0.1' --data-binary @${sh(dir)}/caddy.json http://127.0.0.1/load"
     if std.sys.Fs.exists("$dir/caddy.sock") ?? false { if (try shell(load_)) is .Ok(_) { return } }
+    std.sys.Fs.remove("$dir/caddy.sock") ?? ()
     begin_there(slot, 320, "sh -c 'cd ${sh(dir)} && exec ${sh("${Book.set().kit}/caddy")} run --config caddy.json'")?
     for _ in 0..600u64 {
         std.sys.Clock.sleep(std.time.millis(10))

@@ -155,6 +155,7 @@ priv fn door(a: Ask, g: Goal) -> Door needs { Book, std.sys.Random, std.sys.Cloc
     if key.len() > 0 {
         let .Some(w) = who(if key.starts_with("Bearer ") { key[7..].trim() } else { key }, "") else { return .Out(flat(401, "invalid_api_key", BAD_KEY)) }
         if w.home != g.box.home { return .Out(flat(404, "not_found", "")) }
+        if !is_whole(w.key) { return .Out(flat(403, "forbidden", ONLY_BOAT)) }
         if !let_through(w.key.from, visitor(a)) { return .Out(flat(403, "ip_not_allowed", "This API key can't be used from ${visitor(a)}.")) }
         return .In { add: "X-Agent37-Proxied: $id\r\n", query: a.query.clone() }
     }
@@ -248,6 +249,16 @@ pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs 
     if n.https_allow.len() > 0 && from.len() > 0 && !let_through(n.https_allow, from) {
         let ok = l.answer(a, Reply { status: 403, kind: "text/plain", body: std.bytes.of_str("source address not allowed\n") })
         return back(move l, a, ok)
+    }
+    if Now.inside("@door $id") >= WAITING || crowded(g.box.home) {
+        let ok = l.answer(a, Reply { heads: [("Retry-After", "1"), ("Cache-Control", "no-store")], ..reply(503, "{\"error\": \"too_many_requests\", \"message\": \"Too many visitors wait for this sandbox. Try again in a moment.\"}") })
+        return back(move l, a, ok)
+    }
+    Now.enter("@door $id")
+    Now.enter("@hands ${g.box.home}")
+    defer {
+        Now.leave("@door $id")
+        Now.leave("@hands ${g.box.home}")
     }
     let r: Result<(i32, Vec<u8>), Fault> = try { program_of(g)? }
     match r {

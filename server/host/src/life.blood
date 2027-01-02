@@ -101,8 +101,8 @@ pub fn opened(home: str, v: str) -> str needs { Book } {
 pub struct Secret { pub home: str, pub name: str, pub value: str, pub created: u64, pub updated: u64 }
 
 /// The last words of a machine.
-priv fn last_words(jail: str) -> str needs { Book, std.sys.Fs } {
-    let text = (std.sys.Fs.read_text("${jail_of(Book.home(), jail)}/log") ?? "").trim()
+priv fn last_words(jail: str) -> str needs { Book, Os, std.sys.Fs } {
+    let text = read_plain("${jail_of(Book.home(), jail)}/log").trim()
     clip(if text.len() > 2000 { text[text.floor_char_boundary(text.len() - 2000)..].clone() } else { text }, 2000)
 }
 
@@ -201,8 +201,7 @@ priv fn save_over(b: Box) needs { World } fails { Silent } {
     let root = jail_of(Book.home(), b.jail)
     for from in ["saved", "memory"] {
         if !(std.sys.Fs.exists("$root/$from") ?? false) { continue }
-        clone_file("$root/$from", "$root/new-memory")?
-        let _ = own("$root/new-memory", user_of(b.slot))
+        clone_for("$root/$from", "$root/new-memory", user_of(b.slot))?
         break
     }
     save(Book.home(), b.jail)?
@@ -218,8 +217,8 @@ pub fn doze(id: str) needs { World } fails { Silent } {
     try {
         save_over(b)?
         let at = disks_of(id)
-        std.sys.Fs.rename("$root/new-state", "$at/state") ?? fail silent("The memory can't be kept.")
-        std.sys.Fs.rename("$root/saved", "$at/memory") ?? fail silent("The memory can't be kept.")
+        take_out("$root/new-state", "$at/state")?
+        take_out("$root/saved", "$at/memory")?
     } catch { Silent { why } => {
         let _ = try go_on(home, b.jail)
         fail silent(why)
@@ -312,7 +311,7 @@ pub fn copy_alive(b: Box, to: str) needs { World } fails { Silent } {
         clone_file("$at/system", "$to/system")?
         clone_file("$at/data", "$to/data")?
         clone_file("$root/saved", "$to/memory")?
-        std.sys.Fs.rename("$root/new-state", "$to/state") ?? fail silent("The memory can't be kept.")
+        take_out("$root/new-state", "$to/state")?
     }
     let _ = try go_on(home, b.jail)
     r?
@@ -341,7 +340,7 @@ pub fn plant(cpu: u64, memory: u64) needs { World } fails { Silent } {
         save(home, jail)?
         let root = jail_of(home, jail)
         for f in ["memory", "state"] {
-            std.sys.Fs.rename("$root/new-$f", "$dir/$f") ?? fail silent("The seed can't be kept.")
+            take_out("$root/new-$f", "$dir/$f")?
             let _ = own("$dir/$f", 0)
         }
         // Every machine reads these, and none may change them.

@@ -25,7 +25,7 @@ i=0; until inside systemctl is-system-running 2> /dev/null | grep -q 'running\|d
 inside sh -c "echo '$acme pebble' >> /etc/hosts; mkdir -p /etc/systemd/system/bloodhut.service.d; printf '[Service]\nEnvironment=REQUESTS_CA_BUNDLE=/root/acme.pem\n' > /etc/systemd/system/bloodhut.service.d/test.conf; mkdir /root/i; tar --version > /dev/null"
 tar --zstd -xOf "$KIT" ./install.sh > "$W/install.sh"; docker cp -q "$W/install.sh" "$N:/root/install.sh"
 s=$(date +%s)
-inside env REQUESTS_CA_BUNDLE=/root/acme.pem sh /root/install.sh --kit /kit.tar.zst --domain $D --address "$ip" --size 24 --memory 8 --acme https://pebble:14000/dir --templates "${TEMPLATES-agent37-base}" > "$W/out" 2>&1 || { cat "$W/out"; inside tail -5 /tmp/bloodhut-certificate.log || true; inside journalctl -u bloodhut -n 15 --no-pager -o cat; exit 1; }
+inside env REQUESTS_CA_BUNDLE=/root/acme.pem sh /root/install.sh --kit /kit.tar.zst --domain $D --address "$ip" --size 24 --memory 8 --acme https://pebble:14000/dir --templates "${TEMPLATES-agent37-base}" > "$W/out" 2>&1 || { cat "$W/out"; inside tail -5 $LOG/certificate || true; inside journalctl -u bloodhut -n 15 --no-pager -o cat; exit 1; }
 say "install.sh on $FROM" "ok, $(($(date +%s) - s)) s"
 key=$(grep -o 'sk_live_[0-9a-f]*' "$W/out"); [ -n "$key" ] || { cat "$W/out"; exit 1; }
 echo "$key" | inside sh -c 'cat > /root/key'

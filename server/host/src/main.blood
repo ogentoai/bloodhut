@@ -97,9 +97,6 @@ pub fn main() -> u8 {
     }
 }
 
-/// So many things can be asked at the same time. What only carries bytes doesn't count.
-priv const HANDS: u64 = 200
-
 priv fn serve(l: std.os.Fd) needs { World, Names, Pumps, Lobby, std.tasks.Tasks } {
     if Book.get("marks", "admin") is .None { Book.put("marks", "admin", hex_of(24)) }
     settle_in()
@@ -110,12 +107,15 @@ priv fn serve(l: std.os.Fd) needs { World, Names, Pumps, Lobby, std.tasks.Tasks 
     let door = std.sync.Channel.unbounded<i32>()
     scope {
         let all = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for i in 0..HANDS + 22 { all.push_linear(fork { hand(i, door) }) }
+        for i in 0..HANDS + OTHERS { all.push_linear(fork { hand(i, door) }) }
         receive(l, door)
         std.Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move door)
 }
+
+/// The threads that don't help visitors. Blood has at most 254 in all.
+priv const OTHERS: u64 = 38
 
 /// Every thread has its own work. Most of them help visitors.
 priv fn hand(i: u64, door: std.sync.Channel<i32>) needs { World, Names, Pumps, Lobby } {
@@ -124,14 +124,16 @@ priv fn hand(i: u64, door: std.sync.Channel<i32>) needs { World, Names, Pumps, L
         2 => weave()
         3 => care()
         4 => listen()
-        5 | 6 | 7 | 8 => chores()
+        5 | 6 | 7 | 8 => chores(false)
         9 | 10 | 11 => deliver()
-        12 => build_all()
+        12 | 22 | 23 => build_all()
         13 => ssh_doors(door)
         14 => name_server()
         15 => certify_all()
         16 => keep_asleep()
         17 | 18 | 19 | 20 | 21 => deliver()
+        24 | 25 => chores(false)
+        26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 => chores(true)
         _ => greet(door)
     }
 }

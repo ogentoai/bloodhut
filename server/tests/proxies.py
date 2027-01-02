@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Three small proxies for the tests: one that speaks HTTP, one that wants TLS, and a SOCKS one. Each wants the login me:se/cret and writes
 down where it is asked to go. They listen on addresses that count as the world, which only this computer has. The one that wants TLS is at
-a fourth address as well, and its certificate isn't for that one. At the fifth is a receiver of webhooks, called hooks.test:
+a fourth address as well, and its certificate isn't for that one. At the fifth is a receiver of webhooks, called hooks.test,
+and at the sixth a server with large files:
 
-    for a in 11 12 13 14 15; do ip addr add 11.11.11.$a/32 dev lo; done; echo 11.11.11.15 hooks.test >> /etc/hosts
+    for a in 11 12 13 14 15 16; do ip addr add 11.11.11.$a/32 dev lo; done; echo 11.11.11.15 hooks.test >> /etc/hosts
     python3 proxies.py FOLDER        the certificate is made in the folder, and the log and the letters are there as well
 """
 import asyncio, base64, json, os, ssl, subprocess, sys
@@ -77,13 +78,22 @@ async def hooks(r, w):
     w.close()
 
 
+async def big(r, w):
+    """So many megabytes as the path says, as fast as somebody takes them."""
+    try:
+        n = int((await r.readuntil(b'\r\n\r\n')).split(b' ')[1][1:]); piece = bytes(1 << 20); w.write(f'HTTP/1.1 200 OK\r\nContent-Length: {n << 20}\r\nConnection: close\r\n\r\n'.encode())
+        for _ in range(n): w.write(piece); await w.drain()
+    except Exception as e: log('big', 'failed', repr(e))
+    w.close()
+
+
 async def main():
     os.makedirs(W, exist_ok=True)
     if not os.path.exists(f'{W}/crt'):
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', f'{W}/key', '-out', f'{W}/crt', '-days', '30', '-subj', '/CN=test proxy', '-addext', 'subjectAltName=IP:11.11.11.12,DNS:hooks.test'], check=True, capture_output=True)
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain(f'{W}/crt', f'{W}/key')
     await asyncio.start_server(http('http'), '11.11.11.11', 80); await asyncio.start_server(http('https'), ['11.11.11.12', '11.11.11.14'], 443, ssl=tls); await asyncio.start_server(socks, '11.11.11.13', 80)
-    await asyncio.start_server(hooks, '11.11.11.15', 443, ssl=tls)
+    await asyncio.start_server(hooks, '11.11.11.15', 443, ssl=tls); await asyncio.start_server(big, '11.11.11.16', 443, ssl=tls)
     log('ready'); await asyncio.Event().wait()
 
 

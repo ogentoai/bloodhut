@@ -61,7 +61,14 @@ pub fn let_in_by_ssh(id: str, move fd: std.os.Fd) needs { World, Pumps } {
         return
     }
     let list = b.network.inbound_allow.clone()
-    let ok = b.network.inbound == "open" || let_through(list, peer_of(raw))
+    // Somebody who knocks at a sandbox that doesn't answer may not keep everybody else waiting.
+    let ok = (b.network.inbound == "open" || let_through(list, peer_of(raw))) && Now.inside("@door $id") < WAITING && !crowded(b.home)
+    Now.enter("@door $id")
+    Now.enter("@hands ${b.home}")
+    defer {
+        Now.leave("@door $id")
+        Now.leave("@hands ${b.home}")
+    }
     let c_: Option<Call> = if ok { (try ask(talk_of(Book.home(), b.jail), 's', [])).ok() } else { Option.None }
     let .Some(c) = move c_ else {
         hang_up(raw)

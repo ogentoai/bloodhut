@@ -146,6 +146,17 @@ pub fn find<T: std.Json>(kind: str, id: str) -> Option<T> needs { Book } {
     (try std.json.decode<T>(text)).ok()
 }
 
+/// Changes one thing, if it is still there. Others may do that at the same moment, so the change is made on the newest version, and made
+/// again if somebody was faster.
+pub fn revise<T: std.Json + std.Storable>(kind: str, id: str, change: (mut T) -> () from { change }) needs { Book } {
+    for _ in 0..1000u64 {
+        let .Some(old) = Book.get(kind, id) else { return }
+        let .Ok(v) = try std.json.decode<T>(old) else { return }
+        change(mut v)
+        if Book.swap(kind, id, old, std.json.encode(v)) { return }
+    }
+}
+
 pub fn keep<T: std.Json>(kind: str, id: str, v: T) needs { Book } { Book.put(kind, id, std.json.encode(v)) }
 
 pub fn every<T: std.Json + std.Clone>(kind: str) -> Vec<T> needs { Book } {

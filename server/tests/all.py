@@ -3,8 +3,9 @@
 
     KEY=sk_live_… DOMAIN=hut.test PORT=7474 python3 all.py [names of tests]
 
-Needs a template called `node` with Node.js in it (bloodhut-server template add node node:24-trixie-slim), and only Python itself."""
-import base64, concurrent.futures as cf, hashlib, hmac, http.client, json, os, socket, struct, sys, threading, time, traceback
+Needs a template called `node` with Node.js in it (bloodhut-server template add node node:24-trixie-slim), and only Python itself. Some tests
+need more: PROXIES is the folder of proxies.py, and DATA the folder of the server, for who runs this as root on the server itself."""
+import base64, concurrent.futures as cf, hashlib, hmac, http.client, json, os, socket, struct, subprocess, sys, threading, time, traceback
 
 KEY = os.environ['KEY']; DOMAIN = os.environ.get('DOMAIN', 'hut.test'); PORT = int(os.environ.get('PORT', '7474'))
 LOCAL = threading.local()
@@ -305,6 +306,47 @@ def test_lists():
     has(get('https://www.wikipedia.org/'), '200 '); has(get('https://example.com/'), 'no '); has(get('http://1.1.1.1/'), '')
     do(i, 'sleep'); has(get('https://www.wikipedia.org/'), '200 '); has(get('https://example.com/'), 'no ')
     ok(ask('PATCH', f'/v1/instances/{i}', {'network': 'allow-all'})); has(get('https://example.com/'), '200 ')
+
+
+def test_large():
+    """Much at once through the gate, which has little memory and may not read more than it can pass on."""
+    if not os.environ.get('PROXIES'): return
+    i = make(network={'allow': ['11-11-11-16.sslip.io']}, resources={'cpu': 2, 'memory': 2, 'disk': 4})
+    js = "Promise.all(Array.from({length:12},()=>fetch('https://11-11-11-16.sslip.io/60').then(async r=>{let n=0;for await(const c of r.body)n+=c.length;return n},e=>e.cause.code))).then(x=>console.log(x.join(' ')))"
+    is_(out(i, f'NODE_NO_WARNINGS=1 NODE_TLS_REJECT_UNAUTHORIZED=0 node -e "{js}"').split(), [str(60 << 20)] * 12)
+
+
+def jail(i):
+    """The folder of a sandbox's machine on the server, for the tests that do what somebody could who broke out into its process."""
+    d = os.environ['DATA'] + '/jail/firecracker'; return f'{d}/{[n for n in os.listdir(d) if n.startswith(i + "-")][0]}/root'
+
+
+def test_stuck():
+    """A machine that stands still and answers nobody keeps only itself waiting."""
+    if not os.environ.get('DATA'): return
+    i = make(); j = make(); ok(ask('POST', f'/v1/instances/{i}/public-ports', {'port': 8000}), 201); at = ok(ask('GET', f'/v1/instances/{i}'))['public_ports'][0]['url'].split('/')[2]; root = jail(i)
+    vm = lambda s: subprocess.run(['curl', '-sf', '--unix-socket', root + '/api', '-X', 'PATCH', '-H', 'Content-Type: application/json', '-d', json.dumps({'state': s}), 'http://x/vm'], check=True)
+    vm('Paused')
+    try:
+        with cf.ThreadPoolExecutor(60) as pool:
+            t = time.time(); all_ = [pool.submit(lambda: (ask('GET', '/', host=at)[0], time.time() - t)) for _ in range(60)]; time.sleep(1); slow = 0
+            for _ in range(20): t1 = time.time(); is_(out(j, 'echo hi'), 'hi\n'); slow = max(slow, time.time() - t1)
+            got = [f.result() for f in all_]
+        is_(slow < 1.5, True, f'others waited {slow:.1f} s'); is_({s for s, _ in got} <= {502, 503}, True, str(got[:5])); is_(len([1 for s, w in got if s == 503 and w < 5]) >= 20, True, 'most hear at once that it is too much'); is_(max(w for _, w in got) < 25, True, 'nobody waits longer')
+    finally: vm('Resumed')
+    is_(out(i, 'echo back'), 'back\n')
+
+
+def test_links():
+    """Somebody who broke out of a machine into its process can put links in its folder. Nobody follows them."""
+    if not os.environ.get('DATA'): return
+    i = make(); j = make(); root = jail(i); out(j, 'echo of somebody else > /root/mine')
+    os.rename(root + '/talk', root + '/real'); os.symlink(f'../../{jail(j).split("/")[-2]}/root/talk', root + '/talk')
+    r = ask('POST', f'/v1/instances/{i}/exec', {'command': 'cat /root/mine; hostname'}); is_(r[0], 502, str(r[1])[:200])
+    os.remove(root + '/talk'); os.rename(root + '/real', root + '/talk'); is_(out(i, 'hostname').strip(), i)
+    # What it says when it ends comes from a file there, and its memory as well.
+    os.remove(root + '/log'); os.symlink('/etc/passwd', root + '/log'); os.symlink('../../../../state', root + '/new-state'); r = ask('POST', f'/v1/instances/{i}/sleep'); is_('root:' in str(r[1]), False); is_(r[0] in (200, 502), True, str(r[1]))
+    is_(out(i, 'hostname').strip(), i); is_('root:' in str(ask('GET', f'/v1/instances/{i}')[1]), False)
 
 
 def test_rules():

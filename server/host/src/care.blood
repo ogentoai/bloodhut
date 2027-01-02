@@ -19,6 +19,7 @@ pub fn care() needs { World } {
                         continue
                     }
                     if b.auto_sleep && is_idle(b) { Work.add("sleep ${b.id}") }
+                    if turns % 5 == 2 && !is_guarded(b) { Work.add("guard ${b.id}") }
                     if b.boat is .Some(x) {
                         if x.until > 0 && x.until <= now_ms() { Work.add("until ${b.id}") }
                         if x.setup == "running" && turns % 2 == 0 { Work.add("setup ${b.id}") }
@@ -83,9 +84,9 @@ priv fn tidy(now: u64) needs { World } {
 }
 
 /// Does what was handed out, one thing after the other.
-pub fn chores() needs { World } {
+pub fn chores(slow: bool) needs { World } {
     while true {
-        let .Some(job) = Work.next() else {
+        let .Some(job) = Work.next(slow) else {
             std.sys.Clock.sleep(std.time.millis(25))
             continue
         }
@@ -108,6 +109,7 @@ pub fn chores() needs { World } {
                 }
                 "archive" => archive(w[1])?
                 "rest" => rest(w[1])
+                "guard" => guard_again(w[1])
                 "cron" => send_cron(w[1], w[2], w[3])
                 "until" => time_is_up(w[1])?
                 "setup" => look_at_setup(w[1])
@@ -231,5 +233,5 @@ pub fn settle_in() needs { World } {
 /// Makes networks before anybody needs them, and takes old ones apart.
 pub fn weave() needs { Nets, Book, std.sys.Clock } { while true { if !Nets.tend(Book.set().warm) { std.sys.Clock.sleep(std.time.millis(50)) } } }
 
-/// Makes templates, one after the other.
+/// Makes templates. Several do this, and a workspace gets one of them at a time.
 pub fn build_all() needs { World } { while true { if !do_build() { std.sys.Clock.sleep(std.time.millis(200)) } } }

@@ -341,7 +341,15 @@ pub struct Letter { pub hook: str, pub id: str, pub body: str, pub at: u64, pub 
 /// Work that nobody waits for. One thing after the other, each only once.
 pub shareable service Work {
     fn add(what: str)
-    fn next() -> Option<str>
+    /// The next thing to do, of what goes quickly or of what may take long.
+    fn next(slow: bool) -> Option<str>
+}
+
+/// What may take long, because a program in the sandbox has a say in it, or because there is much to copy. It has hands of its own, so
+/// that it never stands in the way of a sandbox that begins.
+priv fn is_slow(job: str) -> bool {
+    for w in ["archive ", "until ", "backup ", "rest ", "cron ", "plant "] { if job.starts_with(w) { return true } }
+    false
 }
 
 priv fn heap() -> Shared<Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
@@ -350,7 +358,16 @@ pub layer Work.Here: Work {
     let todo: Shared<Mutex<Vec<str>>> = heap()
 
     fn add(what: str) { std.sync.Shared.with_mutex(todo, { mut t => if !t.contains(what) { t.push(what.clone()) } }) }
-    fn next() -> Option<str> { std.sync.Shared.with_mutex(todo, { mut t => if t.is_empty() { Option<str>.None } else { Option.Some(t.remove(0) ?? "") } }) }
+    fn next(slow: bool) -> Option<str> {
+        std.sync.Shared.with_mutex(todo, { mut t =>
+            let found: Option<str> = .None
+            for i in 0..t.len() { if is_slow(t[i]) == slow {
+                found = (try t.remove(i)).ok()
+                break
+            } }
+            found
+        })
+    }
 }
 
 /// Every sandbox that is awake, and how much memory they have together in GB.
