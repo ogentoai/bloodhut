@@ -8,6 +8,8 @@ priv const PAGE: u64 = 2 << 20
 priv struct Ear {
     id: str
     jail: str
+    /// With which start from its disks it began to count. After a sleep it counts on, in another machine.
+    boot: u64
     raw: i32
     box: hut.wire.Inbox
     /// How much its program has said since the machine began.
@@ -61,7 +63,7 @@ pub fn listen() needs { World } {
             if b.pid == 0 || b.status != "running" || known.contains(b.jail) || Now.busy(b.id).len() > 0 { continue }
             let at = log_at(b.id)
             let place = (std.sys.Fs.read_text("$at.at") ?? "").split(" ")
-            let from = if place.len() == 2 && place[0] == b.jail { std.num.parse_u64(place[1]) ?? 0 } else { 0 }
+            let from = if place.len() == 2 && place[0] == "${b.booted}" { amount(place[1]) ?? 0 } else { 0 }
             let .Ok(c) = try ask(talk_of(Book.home(), b.jail), 'w', std.bytes.of_str(std.json.encode(hut.wire.Since { from }))) else { continue }
             let Call { fd, ear: old, box: inbox, .. } = move c
             std.sys.Poll.close(mut old) ?? ()
@@ -73,7 +75,7 @@ pub fn listen() needs { World } {
                 hang_up(raw)
                 continue
             }
-            all.insert(n, Ear { id: b.id.clone(), jail: b.jail.clone(), raw, box: inbox, said: from, size })
+            all.insert(n, Ear { id: b.id.clone(), jail: b.jail.clone(), boot: b.booted, raw, box: inbox, said: from, size })
         }
     }
 }
@@ -82,7 +84,7 @@ pub fn listen() needs { World } {
 priv fn Ear.write_place(mut e: Ear) needs { Book, std.sys.Fs } {
     if !e.dirty { return }
     e.dirty = false
-    std.sys.Fs.write("${log_at(e.id)}.at", std.bytes.of_str("${e.jail} ${e.said}")) ?? ()
+    std.sys.Fs.write("${log_at(e.id)}.at", std.bytes.of_str("${e.boot} ${e.said}")) ?? ()
 }
 
 priv fn Ear.hear(mut e: Ear, f: hut.wire.Frame) needs { World } {

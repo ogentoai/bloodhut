@@ -218,26 +218,49 @@ pub fn for_program(a: Ask, port: u64, query: str, scheme: str, from: str) -> str
 
 /// Brings a visitor to a port. Gives the connection back if that did not work, and they heard why. With `home`, they came by the domain of
 /// that workspace, and only its own sandboxes are there.
-pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs { World, Pumps } {
+pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs { World, Pumps, Lobby } {
+    let (mine, id) = visit_now(move l, a, label, home)
+    if id.len() == 0 { return move mine }
+    // Somebody else may have been waiting for this place. Who was helped doesn't wait for them.
+    if move mine is .Some(x) {
+        let Line { fd, ear, .. } = move x
+        std.sys.Poll.close(mut ear) ?? ()
+        Lobby.back(std.os.into_raw(move fd))
+    }
+    while Now.inside("@door $id") < WAITING && Lobby.next(id) is .Some(g) {
+        let .Some(n) = Line.open(std.os.from_raw(g.raw)) else { continue }
+        n.input.push_bytes(g.input)
+        let (back_, _) = visit_now(move n, g.ask, g.label, g.home)
+        if move back_ is .Some(x) {
+            let Line { fd, ear, .. } = move x
+            std.sys.Poll.close(mut ear) ?? ()
+            Lobby.back(std.os.into_raw(move fd))
+        }
+    }
+    .None
+}
+
+/// Helps one of them. Also gives the sandbox that they came for, if they got as far as its door.
+priv fn visit_now(move l: Line, a: Ask, label: str, home: str) -> (Option<Line>, str) needs { World, Pumps, Lobby } {
     let .Some(g) = goal(label) else {
         let ok = l.answer(a, flat(404, "not_found", ""))
-        return back(move l, a, ok)
+        return (back(move l, a, ok), "")
     }
     if home.len() > 0 && g.box.home != home {
         let ok = l.answer(a, flat(404, "not_found", ""))
-        return back(move l, a, ok)
+        return (back(move l, a, ok), "")
     }
     let id = g.box.id.clone()
     if label == id && a.path == "/health" && a.method == "GET" && g.box.boat is .None {
         let ok = l.answer(a, reply(200, "{\"ok\":true}"))
-        return back(move l, a, ok)
+        return (back(move l, a, ok), "")
     }
     let add = ""
     let query = ""
     match door(a, g) {
         .Out(r) => {
             let ok = l.answer(a, r)
-            return back(move l, a, ok)
+            return (back(move l, a, ok), "")
         }
         .In { add: x, query: q } => {
             add = x
@@ -248,11 +271,19 @@ pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs 
     let from = visitor(a)
     if n.https_allow.len() > 0 && from.len() > 0 && !let_through(n.https_allow, from) {
         let ok = l.answer(a, Reply { status: 403, kind: "text/plain", body: std.bytes.of_str("source address not allowed\n") })
-        return back(move l, a, ok)
+        return (back(move l, a, ok), "")
     }
-    if Now.inside("@door $id") >= WAITING || crowded(g.box.home) {
+    if Now.inside("@door $id") >= WAITING {
+        let Line { fd, ear, input, .. } = move l
+        std.sys.Poll.close(mut ear) ?? ()
+        let raw = std.os.into_raw(move fd)
+        if !Lobby.queue(id, Guest { raw, input, ask: a.clone(), label: label.clone(), home: home.clone() }) { hang_up(raw) }
+        // The last one may have gone a moment ago, and then nobody else calls the next.
+        return (.None, id.clone())
+    }
+    if crowded(g.box.home) {
         let ok = l.answer(a, Reply { heads: [("Retry-After", "1"), ("Cache-Control", "no-store")], ..reply(503, "{\"error\": \"too_many_requests\", \"message\": \"Too many visitors wait for this sandbox. Try again in a moment.\"}") })
-        return back(move l, a, ok)
+        return (back(move l, a, ok), "")
     }
     Now.enter("@door $id")
     Now.enter("@hands ${g.box.home}")
@@ -264,7 +295,7 @@ pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs 
     match r {
         .Err(f) => {
             let ok = l.answer(a, Reply { heads: [("Content-Security-Policy", "frame-ancestors *"), ("Cache-Control", "no-store")], ..reply(f.status, "{\"error\": \"${f.code}\"${if f.why.len() > 0 { ", \"message\": ${std.json.encode(f.why)}" } else { "" }}}") })
-            back(move l, a, ok)
+            (back(move l, a, ok), id.clone())
         }
         .Ok(x) => {
             let p = pipe(id, x.0, .Head { add: add.clone() }, g.port != 22022)
@@ -285,7 +316,7 @@ pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs 
             p.visitor = std.os.into_raw(move fd)
             Now.enter(id)
             Pumps.give(move p)
-            .None
+            (.None, id.clone())
         }
     }
 }

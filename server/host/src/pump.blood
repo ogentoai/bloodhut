@@ -43,6 +43,8 @@ pub struct Pipe {
     told: u64 = 0
     /// It may be silent for as long as it likes.
     patient: bool = false
+    /// The visitor has heard everything, and may still be speaking until this moment.
+    leaves: u64 = 0
     wants: u64 = 5
 }
 
@@ -178,10 +180,10 @@ pub fn pump() needs { Pumps, Now, std.sys.Poll, std.sys.Net, std.sys.Clock, std.
             for key in pipes.keys() {
                 let .Some(p) = pipes.get_cloned(key) else { continue }
                 // Who speaks WebSocket may be silent for as long as they like.
-                let late = now > p.last + SILENCE && !p.patient && !(p.pass is .Frames)
+                let late = now > p.last + SILENCE && !p.patient && !(p.pass is .Frames) || p.leaves > 0 && now > p.leaves
                 if !late { continue }
                 let _ = pipes.remove(key)
-                if !p.answered { let _ = refuse(mut p, 504, "upstream_timeout") }
+                if !p.answered && p.leaves == 0 { let _ = refuse(mut p, 504, "upstream_timeout") }
                 p.end()
             }
         }
@@ -255,8 +257,9 @@ priv fn Pipe.step(mut p: Pipe, e: std.sys.PollEvent, mut buf: std.bytes.Bytes, n
                         Now.touch(p.id)
                     }
                     if visitor {
+                        if p.leaves > 0 { continue }
                         if p.pass is .Frames { if !p.unwrap(buf) { return false } } else { p.up.push_bytes(buf) }
-                    } else if !p.take(buf) { return send_out(p.visitor, mut p.down) && p.down.len() > 0 } else if p.program < 0 { break }
+                    } else if !p.take(buf) { return send_out(p.visitor, mut p.down) && p.stays(now) } else if p.program < 0 { break }
                 }
             }
         }
@@ -264,7 +267,19 @@ priv fn Pipe.step(mut p: Pipe, e: std.sys.PollEvent, mut buf: std.bytes.Bytes, n
         if p.answered { p.has_answer() }
         if !send_out(p.visitor, mut p.down) { return false }
     }
-    p.program >= 0 || p.down.len() > 0
+    p.stays(now)
+}
+
+/// Does this go on? When everything has been said, the visitor hears that it was all. Who hangs up while the other one still speaks can take
+/// the last words back with that, so they get a few seconds to end as well.
+priv fn Pipe.stays(mut p: Pipe, now: u64) -> bool needs { std.sys.Net } {
+    if p.program >= 0 || p.down.len() > 0 || p.leaves > 0 { return true }
+    let fd = std.os.from_raw(p.visitor)
+    let ok = (try std.sys.Net.shutdown_write(fd)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    p.leaves = now + 3_000
+    p.up.clear()
+    ok
 }
 
 /// Tells Linux what we want to hear about.

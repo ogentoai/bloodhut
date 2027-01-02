@@ -11,16 +11,30 @@ pub const HANDS: u64 = 200
 /// Nobody may take all the hands there are. When few are left, a workspace that has many already has to wait.
 pub fn crowded(home: str) -> bool needs { Now } { Now.inside("@hands") + 60 > HANDS && Now.inside("@hands $home") >= 60 }
 
-/// And so many visitors of one sandbox may wait for it at the same time. One that is well answers them in a moment.
+/// And so many of them help visitors of one sandbox into it. One that is well takes a moment for each, so who comes after that waits in a line,
+/// without a hand. A page that asks for a hundred things at once gets all of them.
 pub const WAITING: u64 = 32
+
+/// The line for one sandbox is never longer, and nobody stands in it for longer than this, in milliseconds.
+priv const LINE: u64 = 1000
+priv const TURN: u64 = 4_000
+
+/// Somebody in the line for a sandbox, with what they asked for.
+pub struct Guest { pub raw: i32, pub input: std.bytes.Bytes, pub ask: Ask, pub label: str, pub home: str, until: u64 = 0 }
 
 pub shareable service Lobby {
     fn back(raw: i32)
     fn fresh() -> Vec<i32>
     fn ready(move w: std.sys.Waker)
+    /// Takes a place in the line of this sandbox. False if that is too long already.
+    fn queue(id: str, g: Guest) -> bool
+    /// Whose turn it is.
+    fn next(id: str) -> Option<Guest>
+    /// Who stood there for too long.
+    fn late() -> Vec<Guest>
 }
 
-priv struct Chairs { back: Vec<i32> = [], wakers: Vec<std.sys.Waker> = [] }
+priv struct Chairs { back: Vec<i32> = [], wakers: Vec<std.sys.Waker> = [], lines: Map<str, Vec<Guest>> = Map.new() }
 
 priv fn chairs() -> Shared<Mutex<Chairs>> { std.sync.Shared.new_mutex<Chairs>(Chairs {}) }
 
@@ -31,7 +45,7 @@ priv fn close_chairs(move b: Shared<Mutex<Chairs>>) {
     } }
 }
 
-pub layer Lobby.Here: Lobby {
+pub layer Lobby.Here: Lobby needs { std.sys.Clock } {
     let book: Shared<Mutex<Chairs>> = chairs()
     defer close_chairs(move book)
 
@@ -52,7 +66,37 @@ pub layer Lobby.Here: Lobby {
         std.sync.Shared.with_mutex(book, { mut c => c.wakers.push(w.share()) })
         w.release()
     }
+    fn queue(id: str, g: Guest) -> bool {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(book, { mut c =>
+            if !c.lines.contains(id) { c.lines.insert(id.clone(), []) }
+            let ok = false
+            let _ = c.lines.modify(id, { mut v => if v.len() < LINE {
+                v.push(Guest { until: now + TURN, ..g.clone() })
+                ok = true
+            } })
+            ok
+        })
+    }
+    fn next(id: str) -> Option<Guest> {
+        std.sync.Shared.with_mutex(book, { mut c =>
+            let g: Option<Guest> = .None
+            let _ = c.lines.modify(id, { mut v => g = (try v.remove(0)).ok() })
+            if g is .None { let _ = c.lines.remove(id) }
+            g
+        })
+    }
+    fn late() -> Vec<Guest> {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(book, { mut c =>
+            let out: Vec<Guest> = []
+            for id in c.lines.keys() { let _ = c.lines.modify(id, { mut v => while v.len() > 0 && v[0].until < now { out.push(v.remove(0) ?? break) } }) }
+            out
+        })
+    }
 }
+
+priv const TOO_MANY: str = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 108\r\nRetry-After: 1\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"error\": \"too_many_requests\", \"message\": \"Too many visitors wait for this sandbox. Try again in a moment.\"}"
 
 /// Waits with everybody, for as long as this server lives. When it is about to end, nobody new comes in: who knocks then finds nobody, and a
 /// program in front tries again until the next server is there.
@@ -86,6 +130,11 @@ pub fn receive(listens: i32, door: std.sync.Channel<i32>) needs { Lobby, Now, Os
             if waits.remove(raw) is .None { continue }
             std.sys.Poll.deregister(mut ear, raw) ?? ()
             if door.send(raw) is .Err(_) { hang_up(raw) }
+        }
+        for g in Lobby.late() {
+            let fd = std.os.from_raw(g.raw)
+            std.sys.Net.send(fd, TOO_MANY) ?? ()
+            std.sys.Net.close_quiet(move fd)
         }
         let over = Now.ends()
         if over && gate_ >= 0 {
@@ -136,7 +185,7 @@ priv fn help(move first: Line) needs { World, Names, Pumps, Lobby } {
 }
 
 /// One question and its answer. Gives the connection back if it can be used again.
-priv fn help_once(move l: Line) -> Option<Line> needs { World, Names, Pumps } {
+priv fn help_once(move l: Line) -> Option<Line> needs { World, Names, Pumps, Lobby } {
     let .Some(a) = l.hear(10_000) else {
         l.close()
         return .None

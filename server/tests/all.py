@@ -199,6 +199,70 @@ def test_ports():
     s.sendall(b'12345'); is_(s.recv(100), b'got 5'); time.sleep(0.5); s.sendall(b'123'); is_(s.recv(100), b'got 3'); s.close()
 
 
+# Answers that end when the program hangs up, as many small servers do it. Nobody says beforehand how long they are.
+SHORT = r'''
+const net = require('net'), head = 'HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n';
+net.createServer({allowHalfOpen: true}, s => { s.on('error', () => {}); let b = ''; s.on('data', d => { const first = !b; b += d.toString('latin1'); if (!first) return; const u = b.split(' ')[1];
+  if (u == '/hi') s.end(head + 'hello'); else if (u == '/none') s.end(head); else if (u == '/gone') s.destroy(); else if (u == '/half') { s.write(head + 'first'); setTimeout(() => s.end('last'), 700); } else if (u == '/early') s.end('HTTP/1.1 413 No\r\n\r\ntoo much');
+  else if (u == '/tick') { s.write(head); let n = 0; const t = setInterval(() => { s.write(n++ + '\n'); if (n == 60) { clearInterval(t); s.end(); } }, 50); } else { s.write(head); const c = Buffer.alloc(1 << 20, 'z'); let n = 64; const go = () => { while (n > 0) { n--; if (!s.write(c)) { s.once('drain', go); return; } } s.end(); }; go(); } }); }).listen(3000, '127.0.0.1');
+'''
+
+
+def test_endings():
+    i = make(); code = base64.b64encode(SHORT.encode()).decode(); sh(i, f'echo {code} | base64 -d > /tmp/s.js; exec node /tmp/s.js', background=True); h = f'{i}-3000.{DOMAIN}'; x = {'X-Agent37-Key': KEY}
+    for _ in range(100):
+        if ask('GET', '/hi', heads=x, host=h)[0] == 200: break
+        time.sleep(0.05)
+    for path, want, least, most in (('/hi', b'hello', 0, 0.5), ('/none', b'', 0, 0.5), ('/half', b'firstlast', 0.6, 1.5)):
+        t = time.time(); r = ask('GET', path, heads=x, host=h, raw=True); took = time.time() - t; is_(r[1], want, path); is_(least <= took < most, True, f'{path} took {took:.2f} s')
+    t = time.time(); r = ask('GET', '/gone', heads=x, host=h); is_((r[0], r[1]), (502, {'error': 'container_unreachable'})); is_(time.time() - t < 0.5, True, 'who hangs up at once')
+    r = ask('POST', '/early', body=b'q' * 3000000, heads=x, host=h, raw=True); is_((r[0], r[1]), (413, b'too much'))
+    is_(len(ask('GET', '/large', heads=x, host=h, raw=True)[1]), 64 << 20)
+    # Somebody reads slowly. What is still on its way when the program hangs up isn't lost.
+    c = http.client.HTTPConnection('127.0.0.1', PORT, timeout=60); c.request('GET', '/large', headers={'Host': h, **x}); r = c.getresponse(); n = len(r.read(1 << 20)); time.sleep(4)
+    while True:
+        d = r.read(1 << 20)
+        if not d: break
+        n += len(d); time.sleep(0.02)
+    is_(n, 64 << 20, 'for who reads slowly')
+    # A page that asks for everything at once.
+    with cf.ThreadPoolExecutor(100) as q: is_({str(r[1]) for r in q.map(lambda n: ask('GET', '/hi', heads=x, host=h), range(400))}, {'hello'})
+
+
+def test_undisturbed():
+    """A copy with everything in its memory is made of a sandbox that is at work. The one that was copied doesn't notice."""
+    i = make(type='vm'); serve(i); h = f'{i}-3000.{DOMAIN}'
+    code = base64.b64encode(SHORT.replace('3000', '3001').encode()).decode(); sh(i, f'echo {code} | base64 -d > /tmp/s.js; exec node /tmp/s.js', background=True); time.sleep(0.3)
+    s = socket.create_connection(('127.0.0.1', PORT), timeout=20); s.sendall(f'GET /ws HTTP/1.1\r\nHost: {h}\r\nX-Agent37-Key: {KEY}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'.encode()); head = b''
+    while b'\r\n\r\n' not in head: head += s.recv(4096)
+    with cf.ThreadPoolExecutor(3) as pool:
+        run = pool.submit(sh, i, 'for n in $(seq 1 30); do echo $n; sleep 0.1; done; echo end'); tick = pool.submit(ask, 'GET', '/tick', None, {'X-Agent37-Key': KEY}, f'{i}-3001.{DOMAIN}', True); time.sleep(0.3)
+        for n in range(3):
+            g = ok(ask('POST', f'/v1/instances/{i}/fork', {'mode': 'full'}), 201)['id']; mine().append(g); s.sendall(b'12345'); is_(s.recv(100), b'got 5', 'a WebSocket')
+            # In the copy nobody waits for those any more, and it works as well.
+            is_(out(g, 'hostname; cat /tmp/s.js | wc -l').split()[0], g)
+        r = run.result(); is_((r['exit_code'], r['stdout'].split()), (0, [str(n) for n in range(1, 31)] + ['end']), 'a command'); is_(tick.result()[1].split(), [str(n).encode() for n in range(60)], 'an answer in pieces')
+    s.close(); do(i, 'sleep'); is_(out(i, 'echo back'), 'back\n')
+
+
+def test_full():
+    """A sandbox whose disk is full says so, and goes on."""
+    i = make(resources={'cpu': 1, 'memory': 1, 'disk': 4}); t = time.time()
+    r = sh(i, 'dd if=/dev/zero of=/root/fill bs=1M 2>&1 | tail -4; echo x > /root/more || echo no'); has(r['stdout'] + r['stderr'], 'No space left'); is_(out(i, 'echo alive'), 'alive\n')
+    do(i, 'sleep'); is_(out(i, 'echo back'), 'back\n'); do(i, 'stop'); do(i, 'start'); is_(out(i, 'rm /root/fill; echo fine > /root/more; cat /root/more'), 'fine\n'); is_(time.time() - t < 60, True, f'{time.time() - t:.0f} s')
+
+
+def test_busy():
+    """What it still writes when it stops or sleeps is all there, and a name whose command never ran can be used again."""
+    i = make(resources={'cpu': 2, 'memory': 2, 'disk': 8})
+    for deed in ('stop', 'sleep'):
+        want = out(i, f'head -c 400000000 /dev/urandom > /root/{deed}; sha256sum < /root/{deed}'); do(i, deed)
+        if deed == 'stop': do(i, 'start')
+        is_(out(i, f'echo 3 > /proc/sys/vm/drop_caches; sha256sum < /root/{deed}; rm /root/{deed}'), want, deed)
+    ok(ask('PATCH', f'/v1/instances/{i}', {'auto_wake': False})); b = ok(ask('GET', f'/v1/instances/{i}')); is_((b['auto_wake'], b['auto_sleep'], b['idle_timeout_seconds']), (False, False, 900))
+    do(i, 'stop'); r = ask('POST', f'/v1/instances/{i}/exec', {'command': 'echo ran', 'name': 'later'}); is_(r[0], 400, str(r[1])); do(i, 'start'); is_(out(i, 'echo ran', name='later'), 'ran\n')
+
+
 def frames(s, data):
     """What a browser would send: one masked frame."""
     m = os.urandom(4); n = len(data)
@@ -490,6 +554,11 @@ def test_program():
     ok(ask('POST', '/v1/templates', {'name': name, 'image_ref': 'node:24-trixie-slim', 'entrypoint': ['sh', '-c', 'echo begun $((++N)); echo oops >&2; sleep 1; exit 4']}, wait=170), 201)
     i = make(template=name); time.sleep(3.2)
     r = ok(ask('GET', f'/v1/instances/{i}/logs')); has(r['logs'], 'begun'); has(r['logs'], 'oops'); is_(r['health']['restart_count'] >= 1, True, str(r['health']))
+    # What it said before a sleep is in the log once.
+    tell = lambda: [l for l in ok(ask('GET', f'/v1/instances/{j}/logs'))['logs'].split('\n') if l.startswith('line')]
+    j = make(template=name + '-talks') if ask('POST', '/v1/templates', {'name': name + '-talks', 'image_ref': 'node:24-trixie-slim', 'entrypoint': ['sh', '-c', 'n=0; while :; do n=$((n+1)); echo line $n; sleep 0.1; done']}, wait=170)[0] == 201 else None
+    for _ in range(3): time.sleep(0.7); do(j, 'sleep'); out(j, 'true')
+    time.sleep(1); said = tell(); is_(said, [f'line {n + 1}' for n in range(len(said))], 'every line once'); is_(len(said) > 15, True, str(len(said))); ok(ask('DELETE', f'/v1/templates/{name}-talks'))
     ok(ask('DELETE', f'/v1/templates/{name}'))
 
 
