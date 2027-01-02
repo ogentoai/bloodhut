@@ -52,6 +52,8 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                 let all = boxes()
                 let j = js()
                 j.s("version", VERSION)
+                // Another number means that it began again in between.
+                j.n("pid", std.sys.Process.pid().to_u64())
                 j.s("processor", s.model)
                 j.n("cpus", s.cpus)
                 j.n("memory_gb", most_memory())

@@ -57,6 +57,16 @@ pub fn read_plain(path: str) -> str needs { Os, std.sys.Fs } {
     std.sys.Fs.read_text("/proc/self/fd/${fd.borrow().raw_fd()}") ?? ""
 }
 
+/// Gives a file in such a folder a second name outside of it.
+pub fn share_out(from: str, to: str) needs { std.sys.Fs } fails { Silent } {
+    std.sys.Fs.remove(to) ?? ()
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to)) ?? fail silent("$from can't be kept.")
+    // A link would have got a second name itself.
+    if (try std.sys.Fs.lstat(to)) is .Ok(s) && s.kind is .File { return }
+    std.sys.Fs.remove(to) ?? ()
+    fail silent("$from isn't a file.")
+}
+
 /// Moves a file out of such a folder. Anything else that has its name is taken away.
 pub fn take_out(from: str, to: str) needs { Os, std.sys.Fs } fails { Silent } {
     std.sys.Fs.rename(from, to) ?? fail silent("$from can't be kept.")
@@ -78,6 +88,14 @@ pub fn put_in(path: str, text: str, id: u64) -> bool needs { Os, std.sys.Fs } {
     let ok = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok() && Os.fchown(raw, id.to_u32(), id.to_u32()) == 0
     std.sys.Fs.close_quiet(move fd)
     ok
+}
+
+/// Ends every process in one of our groups, also one that only just began. Blood writes a file under another name first, and the files of
+/// Linux itself don't know that.
+pub fn end_group(group: str) needs { Os, std.sys.Fs } {
+    let .Some(fd) = open_here("$group/cgroup.kill", 0o1) else { return }
+    std.sys.Fs.write_all(fd, ['1']) ?? ()
+    std.sys.Fs.close_quiet(move fd)
 }
 
 /// Connects to a socket that has a name in the file system.

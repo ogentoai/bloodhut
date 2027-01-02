@@ -770,11 +770,7 @@ pub fn save_as(b0: Box, home: str, name: str, about: Option<str>, alive: bool) -
     let disk = "$home/$mark"
     let to = image_at(disk)
     let full = alive && b.status == "running"
-    let r: Result<(), Silent> = try { if full { copy_alive(b, to)? } else { copy_disks(b, to)? } }
-    if r is .Err(e) {
-        std.sys.Fs.remove_tree(to) ?? ()
-        fail fault(502, "provisioning_failed", "The snapshot couldn't be taken: ${e.why}")
-    }
+    copy_to(b, to, full) catch { Silent { why } => fail fault(502, "provisioning_failed", "The snapshot couldn't be taken: $why") }
     // It has to be good for a long time, also if the power goes a moment from now.
     let bytes = std.num.parse_u64((shell("sync ${sh(to)}/*; du -s -B1 ${sh(to)} | cut -f1") ?? "0").trim()) ?? 0
     let now = now_s()

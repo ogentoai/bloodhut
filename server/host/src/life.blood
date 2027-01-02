@@ -51,7 +51,7 @@ pub fn blank(gb: u64, to: str) needs { Book, Os, std.sys.Fs, std.sys.Process, st
     if !(std.sys.Fs.exists(at) ?? false) {
         let new = "$at.${hex_of(4)}"
         // The mark tells the agent that nobody owns it yet.
-        let _ = shell("set -e; mkdir -p ${sh(dir)} ${sh("$new.d")}; touch ${sh("$new.d")}/.hut-new; truncate -s ${gb}G ${sh(new)}; mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 -d ${sh("$new.d")} ${sh(new)}; sync ${sh(new)}; mv ${sh(new)} ${sh(at)}; rm -rf ${sh("$new.d")}")?
+        let _ = shell("set -e; mkdir ${sh("$new.d")}; touch ${sh("$new.d")}/.hut-new; truncate -s ${gb}G ${sh(new)}; mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 -d ${sh("$new.d")} ${sh(new)}; sync ${sh(new)}; mv ${sh(new)} ${sh(at)}; rm -rf ${sh("$new.d")}")?
     }
     clone_file(at, to)?
 }
@@ -137,6 +137,8 @@ priv fn begin_machine(b: Box, from: str, own_: bool) needs { World } fails { Sil
     // Whoever slept goes on with what they had, also if there is something newer by now.
     let mark = if own_ && b.kit.len() > 0 { b.kit.clone() } else { kit_now() }
     let kit = kit_at(mark)
+    // Two machines on the same disks would ruin them.
+    if (std.sys.Fs.read_text("/sys/fs/cgroup/bloodhut/${b.id}-${b.runs}/cgroup.procs") ?? "").trim().len() > 0 { fail silent("The machine that it had before hasn't ended yet.") }
     if !(std.sys.Fs.exists("$kit/tools") ?? false) { fail silent("It slept with another version of this server, and that one is gone.") }
     let slot = Nets.take()?
     let jail = "${b.id}-${b.runs + 1}"
@@ -148,6 +150,8 @@ priv fn begin_machine(b: Box, from: str, own_: bool) needs { World } fails { Sil
         x.kit = mark.clone()
     })
     connect(b, slot, false)?
+    // What went wrong with the memory of another machine is none of this one's business.
+    std.sys.Fs.remove("$at/saving") ?? ()
     let disks: Vec<(str, str)> = [("$kit/tools", "tools"), ("$at/system", "system"), ("$at/data", "data")]
     let start = Start { kit: kit.clone(), jail: jail.clone(), slot, cpu: b.cpu, memory_mb: b.memory * 1024, files: disks, writes: ["system", "data"] }
     let pid: u64 = 0
@@ -238,8 +242,8 @@ pub fn settle_down(id: str) needs { World } {
 
 /// Saves the memory of a machine that stands still, as `saved` in its jail. Firecracker only writes what changed since it did this the
 /// last time. So that goes over a copy of what was saved then, or of what the machine began with. If the last time went wrong, nobody
-/// knows what that time has, and everything is written.
-priv fn save_over(b: Box) needs { World } fails { Silent } {
+/// knows what that time has, and everything is written. Gives if it was everything.
+priv fn save_over(b: Box) -> bool needs { World } fails { Silent } {
     let root = jail_of(Book.home(), b.jail)
     let mark = "${disks_of(b.id)}/saving"
     let whole = std.sys.Fs.exists(mark) ?? false
@@ -253,12 +257,14 @@ priv fn save_over(b: Box) needs { World } fails { Silent } {
     save(Book.home(), b.jail, whole)?
     std.sys.Fs.rename("$root/new-memory", "$root/saved") ?? fail silent("The memory can't be kept.")
     std.sys.Fs.remove(mark) ?? ()
+    whole
 }
 
 /// Lets a machine run again that stood still. One that can't is ended, and then begins again by itself.
 pub fn let_run(b: Box) needs { World } {
     for _ in 0..3u64 {
-        if (try go_on(Book.home(), b.jail)) is .Ok(_) { return }
+        let r: Result<(), Silent> = try { if stands_still(Book.home(), b.jail)? { go_on(Book.home(), b.jail)? } }
+        if r is .Ok(_) { return }
         std.sys.Clock.sleep(std.time.millis(50))
     }
     note("${b.id}: its machine stood still for a moment, and can't go on.")
@@ -277,10 +283,13 @@ pub fn doze(id: str) needs { World } fails { Silent } {
     bring_to_disk(b)
     stand_still(home, b.jail)?
     try {
-        save_over(b)?
+        let whole = save_over(b)?
         let at = disks_of(id)
         take_out("$root/new-state", "$at/state")?
-        take_out("$root/saved", "$at/memory")?
+        // It stays there as well. If this goes wrong from here on, the next time only writes what changed since.
+        share_out("$root/saved", "$at/memory")?
+        // Most of it is empty then, and that doesn't have to weigh anything.
+        if whole { let _ = try shell("fallocate -d ${sh("$at/memory")}") }
     } catch { Silent { why } => {
         drop_memory(id)
         let_run(b)
@@ -350,6 +359,20 @@ pub fn rouse(id: str) needs { World } fails { Fault } {
     let _ = amend(id, { mut x => x.reason = .Some(Reason { code: "memory_not_restored", message: "The memory from before the sleep could not be restored, so the instance booted fresh. Its files are kept.", detail: why.clone(), operation: "wake", at: now }) })
 }
 
+/// Copies a sandbox to a folder, with its memory if it is to go on from there. The folder gets its name when everything is in it, so that half
+/// a copy is never taken for a whole one.
+pub fn copy_to(b: Box, to: str, alive: bool) needs { World } fails { Silent } {
+    let part_ = "$to.part"
+    std.sys.Fs.remove_tree(part_) ?? ()
+    try {
+        if alive { copy_alive(b, part_)? } else { copy_disks(b, part_)? }
+        std.sys.Fs.rename(part_, to) ?? fail silent("The copy can't be put in place.")
+    } catch { Silent { why } => {
+        std.sys.Fs.remove_tree(part_) ?? ()
+        fail silent(why)
+    } }
+}
+
 /// Copies both disks while nothing changes on them.
 pub fn copy_disks(b: Box, to: str) needs { World } fails { Silent } {
     if is_full() { fail silent(DISK_FULL) }
@@ -379,7 +402,7 @@ pub fn copy_alive(b: Box, to: str) needs { World } fails { Silent } {
     bring_to_disk(b)
     stand_still(home, b.jail)?
     let r: Result<(), Silent> = try {
-        save_over(b)?
+        let _ = save_over(b)?
         clone_file("$at/system", "$to/system")?
         clone_file("$at/data", "$to/data")?
         clone_file("$root/saved", "$to/memory")?
@@ -395,7 +418,7 @@ pub fn plant(cpu: u64, memory: u64) needs { World } fails { Silent } {
     let home = Book.home()
     let to = seed_at(cpu, memory)
     if std.sys.Fs.exists("$to/state") ?? false { return }
-    let _ = shell("set -e; mkdir -p ${sh("$home/blanks")}; cd ${sh("$home/blanks")}; [ -f none ] || { truncate -s 1M none.new; mv none.new none; }")?
+    let _ = none_disk()?
     let slot = Nets.take()?
     let jail = "seed-$cpu-$memory-${hex_of(3)}"
     let dir = "$home/seeds/making-$jail"

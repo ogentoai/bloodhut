@@ -171,7 +171,7 @@ pub fn back_again() -> u64 needs { World } {
     } }
     Now.free(REST)
     let n: u64 = 0
-    for b in boxes() { if b.rests && b.status == "sleeping" {
+    for b in boxes() { if b.rests && b.status == "sleeping" && Now.hold(b.id, "wake") {
         n += 1
         meter(b, now_s())
         let _ = turn(b.id, "waking", { mut x => x.rests = false })
@@ -271,9 +271,13 @@ pub fn begin_new(id: str) -> Box needs { World } fails { Fault } {
 }
 
 /// A disk that only fills a place, for sandboxes that have everything on one.
-pub fn none_disk() -> str needs { Book, std.sys.Process } fails { Silent } {
+pub fn none_disk() -> str needs { Book, std.sys.Fs, std.sys.Random } fails { Silent } {
     let at = "${Book.home()}/blanks/none"
-    let _ = shell("set -e; mkdir -p ${sh("${Book.home()}/blanks")}; [ -f ${sh(at)} ] || { truncate -s 1M ${sh(at)}.new; mv ${sh(at)}.new ${sh(at)}; }")?
+    if std.sys.Fs.exists(at) ?? false { return at }
+    let new = "$at.${hex_of(4)}"
+    std.sys.Fs.write(new, []) ?? fail silent("There is no room for a disk.")
+    grow_file(new, 1 << 20)?
+    std.sys.Fs.rename(new, at) ?? fail silent("There is no room for a disk.")
     at
 }
 

@@ -469,7 +469,8 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
     keep("builds", b.id, Build { status: "ingesting", secrets: Map.new(), logins: Map.new(), ..b.clone() })
     let mark = "img_${hex_of(10)}"
     let disk = "${b.home}/$mark"
-    let to = image_at(disk)
+    let whole_ = image_at(disk)
+    let to = "$whole_.part"
     try {
         let facts = fetch(talk, "/data/work/out/image.json", 1 << 22)?
         let passwd = fetch(talk, "/data/work/out/passwd", 1 << 20) catch { Silent { .. } => [] }
@@ -520,6 +521,7 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
             t1.revisions[i].gone = true
             over.push(t1.revisions[i].image.disk.clone())
         } } }
+        std.sys.Fs.rename(to, whole_) ?? fail silent("The image can't be put in place.")
         keep(TEMPLATES, key, t1)
         for d in over { drop_image(d) }
         (n, image.digest.clone())

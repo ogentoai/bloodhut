@@ -367,10 +367,7 @@ pub fn back_up(b0: Box, by_itself: bool) -> str needs { World } fails { Fault } 
     defer Now.free(b.id)
     let id = hex_of(10)
     let to = "${Book.home()}/backups/${b.id}/$id"
-    if (try copy_disks(b, to)) is .Err(e) {
-        std.sys.Fs.remove_tree(to) ?? ()
-        fail fault(502, "provisioning_failed", "The backup couldn't be made: ${e.why}")
-    }
+    copy_to(b, to, false) catch { Silent { why } => fail fault(502, "provisioning_failed", "The backup couldn't be made: $why") }
     let bytes = std.num.parse_u64((shell("du -s -B1 ${sh("$to/${if b.mount.len() > 0 { "data" } else { "system" }}")} | cut -f1") ?? "0").trim()) ?? 0
     let k = Backup { id: id.clone(), box: b.id.clone(), kind: kind, created: now, bytes, image: b.image.digest.clone() }
     keep("backups", "${b.id}/$id", k)

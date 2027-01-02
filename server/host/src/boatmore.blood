@@ -384,10 +384,7 @@ priv fn saved_snapshots(mut l: Line, a: Ask, w: Who, word: str) -> Reply needs {
         defer Now.free(b.id)
         let disk = "${w.home}/snap_${hex_of(10)}"
         let to = image_at(disk)
-        if (try copy_disks(b, to)) is .Err(e) {
-            std.sys.Fs.remove_tree(to) ?? ()
-            fail no(500, "snapshot_failed", "The disk couldn't be copied: ${e.why}")
-        }
+        copy_to(b, to, false) catch { Silent { why } => fail no(500, "snapshot_failed", "The disk couldn't be copied: $why") }
         let bytes = std.num.parse_u64((shell("du -s -B1 ${sh(to)} | cut -f1") ?? "0").trim()) ?? 0
         let old = find<Saved>("saved", "${w.home}/$name")
         let now = now_ms()

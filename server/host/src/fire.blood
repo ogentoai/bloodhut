@@ -93,11 +93,10 @@ pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, st
 pub fn end_process(jail: str, pid: u64) needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let g = "/sys/fs/cgroup/bloodhut/$jail"
     if lives(jail, pid) { std.sys.Process.kill(pid, 9) ?? () }
-    std.sys.Fs.write("$g/cgroup.kill", ['1']) ?? ()
-    for _ in 0..4000u64 {
-        if (std.sys.Fs.read_text("$g/cgroup.procs") ?? "").trim().len() == 0 { break }
-        std.sys.Clock.sleep(std.time.nanos(500_000))
-    }
+    end_group(g)
+    // In the middle of writing its memory down it can take seconds until Linux lets it go. Nobody else may have its disks before that.
+    let until = now_ms() + 120_000
+    while (std.sys.Fs.read_text("$g/cgroup.procs") ?? "").trim().len() > 0 && now_ms() < until { std.sys.Clock.sleep(std.time.nanos(500_000)) }
     std.sys.Fs.remove_tree("${Book.home()}/jail/firecracker/$jail") ?? ()
     for _ in 0..200u64 {
         if drop_folder(g) || !(std.sys.Fs.exists(g) ?? false) { break }
@@ -138,6 +137,9 @@ pub fn load(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { 
 pub fn go_on(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Resumed\"}")? }
 
 pub fn stand_still(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Paused\"}")? }
+
+/// Does this machine stand still? Firecracker doesn't like to be told twice.
+pub fn stands_still(home: str, jail: str) -> bool needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { tell(home, jail, "GET", "/", "")?.contains("\"Paused\"") }
 
 /// Makes a machine look at its disks again: another file is behind them, or the same one grew.
 pub fn look_again(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { for d in ["system", "data"] { let _ = tell(home, jail, "PATCH", "/drives/$d", "{\"drive_id\":\"$d\",\"path_on_host\":\"/$d\"}")? } }

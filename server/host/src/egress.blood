@@ -69,9 +69,9 @@ priv fn connect_now(b: Box, slot: u64, again: bool) needs { World } fails { Sile
 pub fn end_egress(slot: u64) needs { World } {
     let g = group_of(slot)
     if !(std.sys.Fs.exists(g) ?? false) { return }
-    for i in 0..400u64 {
-        // Again and again, because one of them may just have begun another.
-        if i % 20 == 0 { for p in (std.sys.Fs.read_text("$g/cgroup.procs") ?? "").split("\n") { if (std.num.parse_u64(p) ?? 0) > 1 { std.sys.Process.kill(std.num.parse_u64(p) ?? 0, 9) ?? () } } }
+    for _ in 0..1000u64 {
+        // Again and again, because something may still be on its way into the group.
+        end_group(g)
         if drop_folder(g) || !(std.sys.Fs.exists(g) ?? false) { break }
         std.sys.Clock.sleep(std.time.millis(2))
     }

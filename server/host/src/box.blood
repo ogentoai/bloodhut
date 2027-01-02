@@ -222,7 +222,9 @@ pub layer Now.Here: Now needs { std.sys.Clock } {
 
     fn hold(id: str, what: str) -> bool {
         std.sync.Shared.with_mutex(book, { mut b =>
-            if b.ends || b.holds.contains(id) { false } else {
+            // What is going on already may still take a place in the line, or make the copy that it was asked for.
+            let late = b.ends && !id.starts_with("@") && !id.contains(":") && what != "create"
+            if late || b.holds.contains(id) { false } else {
                 b.holds.insert(id.clone(), what.clone())
                 true
             }
