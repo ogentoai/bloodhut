@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodhut"
+version = "0.3.0"
+description = "Huts for agents: small Linux machines, on your Mac or on a server of your own."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+keywords = ["sandbox", "agents", "ai", "microvm", "firecracker", "code-execution"]
+classifiers = ["Programming Language :: Python :: 3", "Typing :: Typed"]
+
+[project.urls]
+Homepage = "https://github.com/ogentoai/bloodhut/tree/main/sdk/python"
+Repository = "https://github.com/ogentoai/bloodhut"
+
+[tool.setuptools]
+packages = ["bloodhut"]
+
+[tool.setuptools.package-data]
+bloodhut = ["py.typed"]
