@@ -75,6 +75,11 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                 for other in q.texts("aliases", "aliases must be a list of strings.")? ?? [] { keep(TEMPLATES, "system/$other", Template { home: "system", name: other.clone(), alias: name.clone(), created: t.created, updated: t.updated }) }
                 reply(201, show_template(t, true, "system", .None))
             }
+            "rest" => {
+                if a.method == "DELETE" { return reply(200, "{\"ok\":true,\"waking\":${back_again()}}") }
+                let (n, left) = rest_all(240)
+                reply(200, "{\"ok\":${if left.len() == 0 { "true" } else { "false" }},\"asleep\":$n,\"not\":${quoted(left)}}")
+            }
             "proof" => {
                 // A word that Let's Encrypt wants to read in DNS, or doesn't any more.
                 let q = wish(l.body(a, 65_536)?)?
@@ -134,6 +139,8 @@ pub fn errand(words: Vec<str>, set: Setting) -> u8 needs { std.sys.Fs, std.sys.P
         "key list" => args.push("$at/keys")
         "key drop" => for x in ["-X", "DELETE", "$at/keys/${if words.len() > 2 { words[2].clone() } else { "" }}"] { args.push(x.clone()) }
         "status" => args.push("$at/status")
+        "rest" => for x in ["-X", "POST", "$at/rest"] { args.push(x.clone()) }
+        "back" => for x in ["-X", "DELETE", "$at/rest"] { args.push(x.clone()) }
         "proof add" | "proof drop" => {
             // Certbot calls this, and leaves what it has to say in the environment.
             let j = js()

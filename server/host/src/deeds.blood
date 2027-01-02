@@ -97,20 +97,83 @@ priv fn failed(id: str, f: Fault, operation: str, status: str) needs { Book, std
 
 /// Waits for its turn to ask for room. Two who come at the same moment would both get the last of it otherwise. Whoever calls this
 /// says `Now.free(ROOM)` after they are counted.
-priv fn queue_for_room() needs { Now, std.sys.Clock } { while !Now.hold(ROOM, "room") { std.sys.Clock.sleep(std.time.nanos(500_000)) } }
+priv fn queue_for_room() needs { Now, std.sys.Clock } fails { Fault } {
+    if Now.busy(REST).len() > 0 { fail fault(503, "server_restarting", "This server is about to start again. Retry in a minute.") }
+    while !Now.hold(ROOM, "room") { std.sys.Clock.sleep(std.time.nanos(500_000)) }
+}
 
 priv const ROOM: str = "@room"
 
+/// Held while this whole server is about to stop.
+priv const REST: str = "@rest"
+
+/// This whole server is about to start again. Everybody who is awake sleeps until it is back. Gives how many do, and who can't.
+pub fn rest_all(seconds: u64) -> (u64, Vec<str>) needs { World } {
+    let _ = Now.hold(REST, "rest")
+    let until = now_ms() + seconds * 1000
+    while now_ms() < until {
+        let wait = false
+        for b in boxes() {
+            if b.status == "sleeping" && Now.busy(b.id).len() == 0 || b.status == "stopped" || b.status == "failed" || Now.busy(b.id) == REST { continue }
+            wait = true
+            if b.status == "running" && Now.busy(b.id).len() == 0 { Work.add("rest ${b.id}") }
+        }
+        if !wait { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // All of it at once is faster than one after the other.
+    let _ = try shell("sync -f ${sh(Book.home())}")
+    let n: u64 = 0
+    let bad_: Vec<str> = []
+    for b in boxes() {
+        if b.dozes { let _ = amend(b.id, { mut x => x.kept = true }) }
+        if b.rests { n += 1 }
+        if b.pid > 0 { bad_.push(b.id.clone()) }
+    }
+    (n, bad_)
+}
+
+/// One of them. If it can't sleep, at least everything that it wrote is on its disk, and nothing more comes after that.
+pub fn rest(id: str) needs { World } {
+    if (try sleep(id)) is .Ok(_) {
+        let _ = amend(id, { mut x => x.rests = true })
+        return
+    }
+    let .Some(b) = box(id) else { return }
+    if b.status != "running" || b.pid == 0 || !Now.hold(id, REST) { return }
+    note("$id can't sleep while this server starts again, so it begins fresh afterwards.")
+    let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'z', hut.wire.Hold { seconds: 120 }, 30_000)
+}
+
+/// It is back, or it stays after all. Gives how many wake up.
+pub fn back_again() -> u64 needs { World } {
+    for b in boxes() { if Now.busy(b.id) == REST {
+        let _ = try answer_to(talk_of(Book.home(), b.jail), 'y', [], 20_000)
+        Now.free(b.id)
+    } }
+    Now.free(REST)
+    let n: u64 = 0
+    for b in boxes() { if b.rests && b.status == "sleeping" {
+        n += 1
+        let _ = turn(b.id, "waking", { mut x => x.rests = false })
+        Work.add("mend ${b.id}")
+    } }
+    n
+}
+
 /// Takes the room for a sandbox that is about to run, and says so in its status, in one go.
 priv fn claim(id: str, status: str, memory: u64, already: u64) needs { World } fails { Fault } {
-    queue_for_room()
+    queue_for_room()?
     defer Now.free(ROOM)
     room_for(memory, already)?
-    let _ = turn(id, status, { mut x => x.reason = .None })
+    let _ = turn(id, status, { mut x =>
+        x.reason = .None
+        x.rests = false
+    })
 }
 
 priv fn claim_more(id: str, memory: u64, already: u64) needs { World } fails { Fault } {
-    queue_for_room()
+    queue_for_room()?
     defer Now.free(ROOM)
     room_for(memory, already)?
     let _ = amend(id, { mut x => x.memory = memory })
@@ -128,7 +191,7 @@ pub fn announce(move b: Box) needs { World } fails { Fault } {
     b.status = "provisioning"
     b.since = now_s()
     b.ssh_key = new_ssh_key()
-    queue_for_room()
+    queue_for_room()?
     defer Now.free(ROOM)
     room_for(b.memory, 0)?
     // Two that come at the same moment are one after the other here, so they can't get the same port.

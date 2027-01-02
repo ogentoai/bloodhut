@@ -394,6 +394,7 @@ priv fn new_box(body: [u8], w: Who) -> (Box, str) needs { World } fails { Fault 
     let from = if r.snapshot.len() > 0 { image_at(r.image.disk) } else { "" }
     // The programs only come along at the size at which they were saved.
     b.dozes = r.mode == "full" && b.cpu == r.cpu && b.memory == r.memory && b.disk == r.disk
+    b.kit = r.image.kit.clone()
     (b, from)
 }
 
@@ -751,13 +752,14 @@ pub fn save_as(b: Box, home: str, name: str, about: Option<str>, alive: bool) ->
         std.sys.Fs.remove_tree(to) ?? ()
         fail fault(502, "provisioning_failed", "The snapshot couldn't be taken: ${e.why}")
     }
-    let bytes = std.num.parse_u64((shell("du -s -B1 ${sh(to)} | cut -f1") ?? "0").trim()) ?? 0
+    // It has to be good for a long time, also if the power goes a moment from now.
+    let bytes = std.num.parse_u64((shell("sync ${sh(to)}/*; du -s -B1 ${sh(to)} | cut -f1") ?? "0").trim()) ?? 0
     let now = now_s()
     let old = find<Template>(TEMPLATES, "$home/$name")
     let t = old ?? Template { home: home.clone(), name: name.clone(), created: now, updated: now }
     let n: u64 = 0
     for x in t.revisions { n = std.num.max(n, x.n) }
-    t.revisions.push(Revision { n: n + 1, image: Image { disk, ..b.image.clone() }, created: now, snapshot: mark, bytes, mode: if full { "full" } else { "filesystem" }, cpu: b.cpu, memory: b.memory, disk: b.disk, kind: b.kind.clone(), place: b.place.clone(), mount: b.mount.clone() })
+    t.revisions.push(Revision { n: n + 1, image: Image { disk, kit: if full { b.kit.clone() } else { "" }, ..b.image.clone() }, created: now, snapshot: mark, bytes, mode: if full { "full" } else { "filesystem" }, cpu: b.cpu, memory: b.memory, disk: b.disk, kind: b.kind.clone(), place: b.place.clone(), mount: b.mount.clone() })
     t.updated = now
     if about is .Some(d) { t.description = d.clone() }
     keep(TEMPLATES, "$home/$name", t)

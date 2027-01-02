@@ -8,10 +8,12 @@ pub fn disks_of(id: str) -> str needs { Book } { "${Book.home()}/disks/$id" }
 /// The folder with the disk of an image, or of a snapshot.
 pub fn image_at(disk: str) -> str needs { Book } { "${Book.home()}/templates/$disk" }
 
-/// Our copy of the kit, on the same file system as the disks. Machines use its files under names of their own.
-pub fn kit_at() -> str needs { Book } { "${Book.home()}/kit/${Book.get("marks", "kit") ?? "0"}" }
+pub fn kit_now() -> str needs { Book } { Book.get("marks", "kit") ?? "0" }
 
-priv fn seed_at(cpu: u64, memory: u64) -> str needs { Book } { "${Book.home()}/seeds/${Book.get("marks", "kit") ?? "0"}-$cpu-$memory" }
+/// Our copy of a kit, on the same file system as the disks. Machines use its files under names of their own.
+pub fn kit_at(mark: str) -> str needs { Book } { "${Book.home()}/kit/$mark" }
+
+priv fn seed_at(cpu: u64, memory: u64) -> str needs { Book } { "${Book.home()}/seeds/${kit_now()}-$cpu-$memory" }
 
 /// So much memory sandboxes that are awake may have together, in GB.
 pub fn most_memory() -> u64 needs { Book, std.sys.Fs } {
@@ -102,6 +104,10 @@ pub fn rise(id: str) needs { World } fails { Fault } {
 priv fn begin_machine(b: Box, memory: Option<str>) needs { World } fails { Silent } {
     let home = Book.home()
     let at = disks_of(b.id)
+    // Whoever slept goes on with what they had, also if there is something newer by now.
+    let mark = if memory is .Some(_) && b.kit.len() > 0 { b.kit.clone() } else { kit_now() }
+    let kit = kit_at(mark)
+    if !(std.sys.Fs.exists("$kit/tools") ?? false) { fail silent("It slept with another version of this server, and that one is gone.") }
     let slot = Nets.take()?
     let jail = "${b.id}-${b.runs + 1}"
     let _ = amend(b.id, { mut x =>
@@ -109,11 +115,11 @@ priv fn begin_machine(b: Box, memory: Option<str>) needs { World } fails { Silen
         x.slot = slot
         x.runs += 1
         x.pid = 0
+        x.kit = mark.clone()
     })
     connect(b, slot, false)?
-    let kit = kit_at()
     let disks: Vec<(str, str)> = [("$kit/tools", "tools"), ("$at/system", "system"), ("$at/data", "data")]
-    let start = Start { jail: jail.clone(), slot, cpu: b.cpu, memory_mb: b.memory * 1024, files: disks, writes: ["system", "data"] }
+    let start = Start { kit: kit.clone(), jail: jail.clone(), slot, cpu: b.cpu, memory_mb: b.memory * 1024, files: disks, writes: ["system", "data"] }
     let seed = seed_at(b.cpu, b.memory)
     let from = memory ?? (if std.sys.Fs.exists("$seed/state") ?? false { seed.clone() } else { "" })
     let pid: u64 = 0
@@ -203,10 +209,35 @@ pub fn doze(id: str) needs { World } fails { Silent } {
         fail silent(why)
     } }
     drop_machine(id)
-    let _ = amend(id, { mut x => x.dozes = true })
+    let _ = amend(id, { mut x =>
+        x.dozes = true
+        x.kept = false
+    })
 }
 
-priv fn forget_memory(id: str) needs { World } {
+/// Sees to it that what sleeps is really on the disk, one after the other. Linux does that by itself as well, but doesn't say when.
+pub fn keep_asleep() needs { World } {
+    let seen: u64 = std.u64.MAX
+    while true {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let turns = Book.turns(BOXES)
+        if turns == seen { continue }
+        let left = false
+        for b in boxes() {
+            if b.status != "sleeping" || !b.dozes || b.kept { continue }
+            // Many wake up again at once. That isn't worth the trouble.
+            if b.slept + 3 > now_s() {
+                left = true
+                continue
+            }
+            let at = disks_of(b.id)
+            if (try shell("sync ${sh("$at/memory")} ${sh("$at/state")} ${sh("$at/system")} ${sh("$at/data")} ${sh(at)}")) is .Ok(_) { let _ = amend(b.id, { mut x => if x.dozes && x.slept == b.slept { x.kept = true } }) }
+        }
+        if !left { seen = turns }
+    }
+}
+
+pub fn forget_memory(id: str) needs { World } {
     for f in ["memory", "state"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () }
     let _ = amend(id, { mut x => x.dozes = false })
 }
@@ -283,8 +314,8 @@ pub fn plant(cpu: u64, memory: u64) needs { World } fails { Silent } {
     let pid: u64 = 0
     let r: Result<(), Silent> = try {
         for d in ["system", "data"] { clone_file("$home/blanks/none", "$dir/$d")? }
-        let kit = kit_at()
-        pid = boot(Start { jail: jail.clone(), slot, cpu, memory_mb: memory * 1024, files: [("$kit/tools", "tools"), ("$kit/kernel", "kernel"), ("$kit/agent", "agent"), ("$dir/system", "system"), ("$dir/data", "data")], writes: ["system", "data"] })?
+        let kit = kit_at(kit_now())
+        pid = boot(Start { kit: kit.clone(), jail: jail.clone(), slot, cpu, memory_mb: memory * 1024, files: [("$kit/tools", "tools"), ("$kit/kernel", "kernel"), ("$kit/agent", "agent"), ("$dir/system", "system"), ("$dir/data", "data")], writes: ["system", "data"] })?
         wait_for_agent(talk_of(home, jail), jail, pid)?
         // What Linux still does by itself after its start is done by then.
         std.sys.Clock.sleep(std.time.millis(700))

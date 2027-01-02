@@ -35,6 +35,8 @@ pub fn tell(home: str, jail: str, method: str, path: str, body: str) -> str need
 
 /// What a machine needs to begin.
 pub struct Start {
+    /// The folder with the kernel, Firecracker and its jailer.
+    pub kit: str
     pub jail: str
     pub slot: u64
     pub cpu: u64
@@ -56,7 +58,7 @@ pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, st
         if (try std.sys.Fs.link_os(std.path.OsPath.from_str(f.0), std.path.OsPath.from_str(to))) is .Err(e) { fail silent("${f.0} can't be used: ${std.sys.IoKind.message(e.kind)}") }
         if s.writes.contains(f.1) && !own(to, id) { fail silent("${f.0} can't be given to this machine.") }
     }
-    let kit = kit_at()
+    let kit = s.kit.clone()
     let c = std.sys.Command {
         args: ["--id", s.jail.clone(), "--exec-file", "$kit/firecracker", "--uid", "$id", "--gid", "$id", "--chroot-base-dir", "$home/jail", "--netns", "/run/netns/hut${s.slot}"
             "--cgroup-version", "2", "--parent-cgroup", "bloodhut", "--cgroup", "cpu.max=${s.cpu * 100_000} 100000", "--cgroup", "memory.max=${(s.memory_mb + 768) * 1024 * 1024}", "--cgroup", "memory.swap.max=0"

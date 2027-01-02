@@ -167,6 +167,23 @@ OOMScoreAdjust=-900
 [Install]
 WantedBy=multi-user.target
 END
+# When this whole server stops, everybody sleeps first, with everything in their memory. They wake up when it is back.
+cat > /etc/systemd/system/bloodhut-rest.service <<END
+[Unit]
+Description=Lets all sandboxes sleep while this server starts again
+After=bloodhut.service
+RequiresMountsFor=$DATA
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=$KIT/bloodhut-server rest --data $DATA
+TimeoutStopSec=300
+
+[Install]
+WantedBy=multi-user.target
+END
 if [ $WITH_FRONT = yes ]; then
   getent passwd $FRONT > /dev/null || useradd --system --user-group --home-dir /var/lib/$FRONT --shell /usr/sbin/nologin $FRONT
   chgrp $FRONT $CONF/certificates; chmod 750 $CONF/certificates
@@ -231,6 +248,7 @@ if command -v ufw > /dev/null && ufw status 2> /dev/null | grep -q '^Status: act
 fi
 systemctl daemon-reload; systemctl enable -q bloodhut; systemctl restart bloodhut
 i=0; until curl -fs http://127.0.0.1:7474/health > /dev/null; do i=$((i+1)); [ $i -lt 150 ] || { journalctl -u bloodhut -n 20 --no-pager -o cat; die "The server doesn't start."; }; sleep 0.2; done
+systemctl enable -q --now bloodhut-rest
 if [ $WITH_FRONT = yes ]; then
   # Connections stay open, unless the program itself is another one now.
   mark=$(cat $KIT/caddy /etc/systemd/system/$FRONT.service | sha256sum); systemctl enable -q $FRONT

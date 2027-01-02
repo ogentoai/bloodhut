@@ -9,6 +9,7 @@ W=$(mktemp -d); say() { printf '%-36s %s\n' "$1" "$2"; }
 inside() { docker exec -i "$N" "$@"; }
 if [ -n "${AGAIN:-}" ]; then
   ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$N"); acme=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$N-acme"); key=$(inside cat /root/key)
+  inside sh -c "grep -q pebble /etc/hosts || echo '$acme pebble' >> /etc/hosts"
 else
 # What a server that somebody rents has, and no more.
 printf 'FROM %s\nRUN apt-get update -q && apt-get install -y -q --no-install-recommends systemd systemd-sysv iproute2 kmod curl ca-certificates sudo && apt-get clean\nRUN systemctl mask getty@.service systemd-udevd.service systemd-networkd-wait-online.service systemd-networkd.service systemd-resolved.service || true\nSTOPSIGNAL SIGRTMIN+3\nCMD ["/sbin/init"]\n' "$FROM" > "$W/Dockerfile"
@@ -49,6 +50,7 @@ if [ -n "${TEMPLATES-x}" ]; then
   [ "$(grep -o '[0-9a-f]\{8\}-[0-9a-f-]*' "$W/boot1")" = "$(grep -o '[0-9a-f]\{8\}-[0-9a-f-]*' "$W/boot2")" ] || { cat "$W/boot1" "$W/boot2"; echo "the machine began again"; exit 1; }
   say "the server starts again" "ok: nobody noticed"
   # A domain that somebody brings, as Agent37 has it: its name servers are ours.
+  api DELETE "/v1/domains/$OWN" > /dev/null; i=0; while [ -n "${AGAIN:-}" ] && inside test -f "/etc/bloodhut/certificates/$OWN.pem"; do i=$((i+1)); [ $i -lt 60 ] || break; sleep 0.5; done
   api POST /v1/domains -d "{\"domain\":\"$OWN\"}" > "$W/domain"; grep -q "ns1.$D" "$W/domain" || { cat "$W/domain"; exit 1; }
   inside sh -c "cp /etc/resolv.conf /root/resolv.conf; echo nameserver $ip > /etc/resolv.conf"
   api POST "/v1/domains/$OWN/verify" | grep -q '"active"' || { echo "the domain isn't active"; exit 1; }
@@ -64,18 +66,29 @@ s=$(date +%s); inside env REQUESTS_CA_BUNDLE=/root/acme.pem sh /opt/bloodhut/ins
 say "install.sh once more" "ok, $(($(date +%s) - s)) s"
 [ -z "${id:-}" ] || { api POST "/v1/instances/$id/exec" -d '{"command":"cat /proc/sys/kernel/random/boot_id"}' > "$W/boot3"; grep -q "$(grep -o '[0-9a-f]\{8\}-[0-9a-f-]*' "$W/boot1")" "$W/boot3" || { echo "the machine began again"; exit 1; }; say "the sandbox goes on" ok; }
 if [ -n "${id:-}" ]; then
-  # The whole server starts again. What ran begins again with its files, and what slept wakes up where it was.
+  again() { # Waits until the server answers, and a sandbox as well.
+    s=$(date +%s%N); i=0; until [ "$(api GET /health 2> /dev/null)" = '{"ok":true}' ]; do i=$((i+1)); [ $i -lt 600 ] || { echo "no answer after the restart"; inside journalctl -b -u bloodhut -u bloodhut-front -n 20 --no-pager -o cat; exit 1; }; sleep 0.1; done
+    i=0; until r=$(api POST "/v1/instances/$1/exec" -d '{"command":"cat ~/word /proc/sys/kernel/random/boot_id; cat /dev/shm/word"}') && echo "$r" | grep -q 'on disk'; do i=$((i+1)); [ $i -lt 200 ] || { echo "$r"; inside journalctl -b -u bloodhut -n 20 --no-pager -o cat; exit 1; }; sleep 0.1; done
+    took=$((($(date +%s%N) - s) / 1000000))
+  }
+  boot() { grep -o '[0-9a-f]\{8\}-[0-9a-f-]*' "$1" | head -1; }
+  # The whole server starts again, the way it should. What ran and what slept goes on where it was.
   deep=$(api POST /v1/instances -d '{"resources":{"cpu":1,"memory":1,"disk":4}}' | sed 's/.*"id":"\([a-z0-9]*\)".*/\1/')
-  api POST "/v1/instances/$deep/exec" -d '{"command":"(setsid sh -c \"while :; do date +%s > /dev/shm/tick; sleep 1; done\" > /dev/null 2>&1 &) ; echo in memory > /dev/shm/word; echo on disk > /root/word; cat /proc/sys/kernel/random/boot_id"}' > "$W/boot4"
-  api POST "/v1/instances/$id/exec" -d '{"command":"echo on disk > /root/word"}' > /dev/null
+  for x in "$id" "$deep"; do api POST "/v1/instances/$x/exec" -d '{"command":"echo in memory > /dev/shm/word; echo on disk > ~/word; cat /proc/sys/kernel/random/boot_id"}' > "$W/boot-$x"; done
   api POST "/v1/instances/$deep/sleep" -d '{}' > /dev/null
-  i=0; until api GET "/v1/instances/$deep" | grep -q '"status":"sleeping"'; do i=$((i+1)); [ $i -lt 50 ] || { api GET "/v1/instances/$deep"; exit 1; }; sleep 0.1; done
-  docker restart -t 20 "$N" > /dev/null; s=$(date +%s%N)
-  i=0; until [ "$(api GET /health 2> /dev/null)" = '{"ok":true}' ]; do i=$((i+1)); [ $i -lt 600 ] || { echo "no answer after the restart"; inside journalctl -b -u bloodhut -u bloodhut-front -n 20 --no-pager -o cat; exit 1; }; sleep 0.1; done
-  i=0; until r=$(api POST "/v1/instances/$id/exec" -d '{"command":"cat /root/word"}') && echo "$r" | grep -q 'on disk'; do i=$((i+1)); [ $i -lt 200 ] || { echo "$r"; inside journalctl -b -u bloodhut -n 20 --no-pager -o cat; exit 1; }; sleep 0.1; done
-  say "the whole server starts again" "ok, the sandbox is back $((($(date +%s%N) - s) / 1000000)) ms later"
-  r=$(api POST "/v1/instances/$deep/exec" -d '{"command":"cat /dev/shm/word /root/word /proc/sys/kernel/random/boot_id; sleep 1.2; echo $(($(date +%s) - $(cat /dev/shm/tick)))"}'); echo "$r" | tr -d '\n' | grep -qE 'in memory.*on disk.*[01]"' && echo "$r" | grep -q "$(grep -o '[0-9a-f]\{8\}-[0-9a-f-]*' "$W/boot4")" || { echo "$r"; cat "$W/boot4"; exit 1; }
+  docker restart -t 60 "$N" > /dev/null; again "$id"; echo "$r" | grep -q "in memory" && echo "$r" | grep -q "$(boot "$W/boot-$id")" || { echo "$r"; inside journalctl -u bloodhut -u bloodhut-rest -n 30 --no-pager -o cat; exit 1; }
+  say "the whole server starts again" "ok, the sandbox goes on $took ms later"
+  again "$deep"; echo "$r" | grep -q "in memory" && echo "$r" | grep -q "$(boot "$W/boot-$deep")" || { echo "$r"; exit 1; }
   say "what slept wakes up as it was" ok
+  # The power goes. Who ran begins again from the disk, and memory that wasn't on the disk yet isn't believed. A container can't have
+  # another start of Linux, so the server is told that it was one.
+  for x in "$id" "$deep"; do api POST "/v1/instances/$x/exec" -d '{"command":"sync"}' > /dev/null; done
+  api POST "/v1/instances/$deep/sleep" -d '{}' > /dev/null
+  inside sh -c 'echo another > /var/lib/bloodhut/state/marks/boot.json'; docker kill "$N" > /dev/null; docker start "$N" > /dev/null
+  again "$id"; ! echo "$r" | grep -q "in memory" || { echo "it can't have gone on: $r"; exit 1; }
+  say "the power goes" "ok, the sandbox is back $took ms later"
+  again "$deep"; ! echo "$r" | grep -q "in memory" && api GET "/v1/instances/$deep" | grep -q memory_not_restored || { echo "$r"; api GET "/v1/instances/$deep"; exit 1; }
+  say "half a memory isn't believed" ok
   for x in "$id" "$deep"; do api DELETE "/v1/instances/$x" > /dev/null; done
 fi
 echo "all ok"

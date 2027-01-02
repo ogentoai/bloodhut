@@ -103,6 +103,7 @@ pub fn chores() needs { World } {
                     lift(w[1], "stopped")?
                 }
                 "archive" => archive(w[1])?
+                "rest" => rest(w[1])
                 "until" => time_is_up(w[1])?
                 "setup" => look_at_setup(w[1])
                 _ => {}
@@ -176,6 +177,14 @@ pub fn settle_in() needs { World } {
         end_process(d.name, 0)
     }
     for d in std.sys.Fs.list("$home/jail/firecracker") ?? [] { if !known.contains(d.name) { std.sys.Fs.remove_tree("$home/jail/firecracker/${d.name}") ?? () } }
+    // After this whole server started again, or on another one, memory is only good if it was really on the disk, and on the same processor.
+    let boot = (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "").trim()
+    let model = strength().model
+    let again = (Book.get("marks", "boot") ?? boot) != boot
+    let moved = (Book.get("marks", "processor") ?? model) != model
+    for b in boxes() { if b.dozes && (again && !b.kept || moved) { forget_memory(b.id) } }
+    Book.put("marks", "boot", boot)
+    Book.put("marks", "processor", model)
     let used: Set<str> = Set.new()
     for b in boxes() {
         let alive = b.pid > 0 && lives(b.jail, b.pid)
@@ -198,13 +207,19 @@ pub fn settle_in() needs { World } {
     }
     for d in std.sys.Fs.list("/run/netns") ?? [] { if d.name.starts_with("hut") && !used.contains(d.name) { let _ = try shell("ip netns del ${d.name}; ip link del hv${d.name[3..]} 2> /dev/null; true") } }
     for d in std.sys.Fs.list("$home/disks") ?? [] { if d.name.starts_with(".") || box(d.name) is .None { std.sys.Fs.remove_tree("$home/disks/${d.name}") ?? () } }
+    // An older kit stays for as long as somebody runs or sleeps with it.
+    let mark = kit_now()
+    let kits: Set<str> = Set.new()
+    for b in boxes() { if b.pid > 0 || b.dozes { let _ = kits.insert(b.kit.clone()) } }
+    for t in every<Template>(TEMPLATES) { for r in t.revisions { if !r.gone { let _ = kits.insert(r.image.kit.clone()) } } }
     // A seed is only good for the same kernel, agent and processor.
-    let mark = Book.get("marks", "kit") ?? ""
-    for d in std.sys.Fs.list("$home/kit") ?? [] { if d.name != mark { std.sys.Fs.remove_tree("$home/kit/${d.name}") ?? () } }
+    for d in std.sys.Fs.list("$home/kit") ?? [] { if d.name != mark && !kits.contains(d.name) { std.sys.Fs.remove_tree("$home/kit/${d.name}") ?? () } }
     for d in std.sys.Fs.list("$home/seeds") ?? [] { if !d.name.starts_with("$mark-") { std.sys.Fs.remove_tree("$home/seeds/${d.name}") ?? () } }
     // A build can't go on in a machine that is gone.
     for b in every<Build>("builds") { if b.status == "ingesting" || b.status == "building" && b.started + 60 < now_s() { keep("builds", b.id, Build { status: "failed", code: "build_failed", why: "The server was started again during this build. Start it once more.", finished: now_s(), ..b.clone() }) } }
     remember_marks()
+    let n = back_again()
+    if n > 0 { note("$n sandboxes wake up again.") }
 }
 
 /// Makes networks before anybody needs them, and takes old ones apart.

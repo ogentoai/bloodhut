@@ -47,6 +47,12 @@ pub struct Box {
     pub fresh: bool = true
     /// Its memory is saved.
     pub dozes: bool = false
+    /// And is really on the disk, together with everything else of it. Only then it is good for anything after the power went.
+    pub kept: bool = false
+    /// It only sleeps because this whole server starts again, and wakes up by itself afterwards.
+    pub rests: bool = false
+    /// The kernel, agent and tools that its machine began with. Saved memory is only good with the same ones.
+    pub kit: str = ""
     /// How often its machine or its program began by itself again.
     pub restarts: u64 = 0
     /// Its own key for SSH.
@@ -77,6 +83,8 @@ pub struct Image {
     pub folder: str = "/root"
     /// How large its disk is, in GB.
     pub size: u64 = 10
+    /// What its memory was made with, if it has any.
+    pub kit: str = ""
 }
 
 @derive(std.Json)
