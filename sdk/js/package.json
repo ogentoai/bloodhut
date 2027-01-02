@@ -1,6 +1,6 @@
 {
   "name": "bloodhut",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Huts for agents: small Linux machines, on your Mac or on a server of your own. A library and a command line tool.",
   "license": "MIT",
   "type": "module",

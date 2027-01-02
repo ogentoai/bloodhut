@@ -32,19 +32,19 @@ A new hut also takes `files`, `env`, `internet: false` and `only: "linux"`. A co
 From your terminal, from JavaScript and from Python. The same commands and the same code work with the Bloodhut on your Mac and with one on a server.
 
 ```sh
-npm install -g https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+npm install -g bloodhut
 bloodhut run 'echo hello from $(hostname)'
 bloodhut login boxes.example.com KEY     # from now on the huts are on your server
 ```
 
 ```js
-import { Bloodhut } from "bloodhut";     // npm install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+import { Bloodhut } from "bloodhut";     // npm install bloodhut
 const hut = await new Bloodhut().create({ files: { "sum.py": "print(1 + 1)" } });
 console.log((await hut.run("python3 sum.py")).out);
 ```
 
 ```python
-from bloodhut import Bloodhut            # pip install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut-python.tar.gz
+from bloodhut import Bloodhut            # pip install bloodhut
 with Bloodhut().create(files={"sum.py": "print(1 + 1)"}) as hut: print(hut.run("python3 sum.py").out)
 ```
 

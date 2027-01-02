@@ -3,7 +3,7 @@
 Huts for agents: small Linux machines, on your Mac or on [a server of your own](https://github.com/ogentoai/bloodhut/blob/main/server/README.md). The same code works with both.
 
 ```sh
-pip install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut-python.tar.gz
+pip install bloodhut
 ```
 
 ```python

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bloodhut"
-version = "0.3.0"
+version = "0.3.1"
 description = "Huts for agents: small Linux machines, on your Mac or on a server of your own."
 readme = "README.md"
 license = "MIT"

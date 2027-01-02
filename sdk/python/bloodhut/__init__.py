@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import IO, Any, Callable, Dict, Generator, Iterator, List, Optional, Union
 from urllib.parse import quote, urlsplit
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 __all__ = ["Background", "Bloodhut", "BloodhutError", "FileInfo", "Hut", "Result", "Template"]
 
 HERE = "http://localhost:7474"

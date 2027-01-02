@@ -40,13 +40,13 @@ Run it again at any time, to change an option or to get a newer version. Sandbox
 **With Bloodhut's own tools**, on any computer:
 
 ```sh
-npm install -g https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+npm install -g bloodhut
 bloodhut login boxes.example.com hut_…
 bloodhut new my-agent && bloodhut exec my-agent "python3 -V" && bloodhut shell my-agent
 ```
 
 ```python
-from bloodhut import Bloodhut            # pip install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut-python.tar.gz
+from bloodhut import Bloodhut            # pip install bloodhut
 with Bloodhut("https://boxes.example.com", "hut_…").create() as hut: print(hut.run("uname -a").out)
 ```
 

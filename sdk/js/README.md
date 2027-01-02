@@ -5,7 +5,7 @@ Huts for agents: small Linux machines, on your Mac or on [a server of your own](
 ## In your terminal
 
 ```sh
-npm install -g https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+npm install -g bloodhut
 bloodhut login boxes.example.com KEY     # your server. Without this it uses the Bloodhut on this Mac
 bloodhut run "python3 -V"                # in a new hut, which goes away afterwards
 ```
@@ -27,7 +27,7 @@ bloodhut template add my-stack .         # a template from a folder with a Docke
 ## In your code
 
 ```sh
-npm install https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz
+npm install bloodhut
 ```
 
 ```js
