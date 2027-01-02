@@ -1,0 +1,107 @@
+namespace hut.agent
+
+/// An address of this machine, as connect wants it.
+priv fn address(way: u64, port: u16) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    if way == 1 {
+        // ::1
+        a.push_u16_le(10)
+        a.push_u16_be(port)
+        a.push_u32_be(0)
+        a.push_u64_be(0)
+        a.push_u64_be(1)
+        a.push_u32_be(0)
+        return a
+    }
+    a.push_u16_le(2)
+    a.push_u16_be(port)
+    a.push_u32_be(if way == 0 { 0x7f00_0001 } else { 0xac1e_0002 })
+    a.push_u64_le(0)
+    a
+}
+
+/// Connects to a port of the sandbox: on localhost, in either form, or on its address.
+pub fn door(conn: i32, mut box: hut.wire.Inbox, port: u16) needs { Sys } fails { Trouble } {
+    for way in 0..3u64 {
+        let fd = Sys.socket(if way == 1 { 10 } else { 2 }, 1 | CLOEXEC, 0)
+        if fd < 0 { continue }
+        if Sys.connect(fd, address(way, port).view_of()) != 0 {
+            let _ = Sys.close(fd)
+            continue
+        }
+        // Small pieces go at once. Who types or plays notices that.
+        let _ = Sys.set_option(fd, 6, 1, [1, 0, 0, 0])
+        let _ = say(conn, 'd', b"")
+        between(conn, fd, box.rest())
+        return
+    }
+    fail trouble("Nothing listens on port $port.")
+}
+
+/// Carries between the server and a program, until the program said its last word and the server heard it, or the server leaves. What
+/// the program says goes in frames, and a last one says that this was all. Closing the connection doesn't say that in time: the server
+/// only hears of it when both ways are closed, and what is still on its way then can get lost.
+priv fn between(server: i32, program: i32, first: Vec<u8>) needs { Sys } {
+    let down = std.bytes.Bytes.new()
+    let up = std.bytes.Bytes.new()
+    up.push_bytes(first)
+    let speaks = true
+    let listens = true
+    for fd in [server, program] { let _ = Sys.fcntl(fd, 4, NONBLOCK) }
+    let buf: [u8; 65536] = [0; 65536]
+    while speaks || down.len() > 0 {
+        let wish = (if speaks && down.len() < 262_144 { IN } else { 0 }) | (if up.len() > 0 { OUT } else { 0 })
+        let want: [u64; 2] = [
+            // Also without a wish we hear it when the server leaves.
+            ask(server, (if listens && up.len() < 262_144 { IN } else { 0 }) | (if down.len() > 0 { OUT } else { 0 }))
+            ask(if wish == 0 { -1 } else { program }, wish)
+        ]
+        if Sys.poll(mut want, 2, -1) <= 0 { return }
+        let (s, p) = (want[0] >> 48, want[1] >> 48)
+        if s & IN != 0 {
+            let n = Sys.read(server, mut buf)
+            if n <= 0 { return }
+            if listens { up.push_bytes(buf[..n.to_u64()]) }
+        } else if s & (0x8 | 0x10) != 0 { return }
+        if s & OUT != 0 {
+            let n = Sys.write(server, down.view_of())
+            if n > 0 { down.consume(n.to_u64()) }
+        }
+        if p & OUT != 0 {
+            let n = Sys.write(program, up.view_of())
+            // It doesn't want to hear more, but may still say something.
+            if n > 0 { up.consume(n.to_u64()) } else {
+                listens = false
+                up.clear()
+            }
+        }
+        if speaks && p & (IN | 0x8 | 0x10) != 0 {
+            let n = Sys.read(program, mut buf)
+            if n > 0 { hut.wire.push(mut down, 'o', buf[..n.to_u64()]) } else {
+                speaks = false
+                hut.wire.push(mut down, 'j', b"")
+            }
+        }
+    }
+}
+
+/// Hands the connection to our SSH server, which then lives in the sandbox.
+pub fn ssh(conn: i32, h: Home) needs { Sys } fails { Trouble } {
+    enter(h)?
+    let _ = say(conn, 'd', b"")
+    let pid = Sys.fork()
+    if pid == 0 {
+        if h.first <= 0 && !move_in() { Sys.exit(125) }
+        let _ = Sys.setsid()
+        let none = open("/dev/null", 2, 0)
+        let _ = Sys.dup2(conn, 0)
+        let _ = Sys.dup2(conn, 1)
+        let _ = Sys.dup2(none, 2)
+        calm()
+        become(["/.hut/bin/sshd", "-i", "-f", "/.hut/etc/sshd_config"], ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+        Sys.exit(127)
+    }
+    let _ = Sys.close(conn)
+    let status: [i32; 1] = [0]
+    let _ = Sys.wait(pid, mut status, 0)
+}

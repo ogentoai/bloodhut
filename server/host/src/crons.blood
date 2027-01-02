@@ -1,0 +1,367 @@
+namespace hut.server
+
+// Crons: one sentence and a schedule. At its time the sandbox is woken, and the agent in it gets the sentence as a message of its own. And
+// what happened to a sandbox: when it began, slept, woke and stopped.
+
+@derive(std.Json)
+pub struct Cron {
+    pub id: str
+    pub box: str
+    pub name: str = ""
+    pub agent: str = ""
+    pub profile: str = ""
+    pub prompt: str
+    pub schedule: str
+    pub zone: str = "UTC"
+    pub on: bool = true
+    pub last: u64 = 0
+    /// When it is due, in seconds since 1970. 0 is never.
+    pub next: u64 = 0
+    pub created: u64
+    /// The last fifty times, the newest last.
+    pub runs: Vec<Firing> = []
+}
+
+@derive(std.Json)
+pub struct Firing { pub id: str, pub at: u64, pub session: str = "", pub why: str = "" }
+
+/// Which minutes, hours, days, months and days of the week, as bits.
+@derive(Copy)
+pub struct Plan { pub minutes: u64, pub hours: u64, pub days: u64, pub months: u64, pub week: u64, pub any_day: bool, pub any_week: bool }
+
+/// One number of a field, which may be the name of a month or of a day.
+priv fn number_in(s: str, names: str) -> Option<u64> {
+    if is_number(s) && s.len() <= 2 { return (try std.num.parse_u64(s)).ok() }
+    if s.len() != 3 || names.len() == 0 { return .None }
+    let i: u64 = 0
+    for w in names.split(" ") {
+        if w == s { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// One field of a schedule: *, 5, 1-5, */15, 10-50/20, mon, and lists of those.
+priv fn field(raw: str, low: u64, high: u64, names: str) -> Option<u64> {
+    let bits: u64 = 0
+    for part in small(raw).split(",") {
+        let cut = part.find("/") ?? part.len()
+        let step: u64 = 1
+        if cut < part.len() {
+            let w = part[cut + 1..].clone()
+            if !is_number(w) || w.len() > 2 { return .None }
+            step = std.num.parse_u64(w) ?? return .None
+            if step == 0 { return .None }
+        }
+        let range = part[..cut].clone()
+        let from = low
+        let to = high
+        if range != "*" {
+            let dash = range.find("-") ?? range.len()
+            from = number_in(range[..dash], names)?
+            to = if dash < range.len() { number_in(range[dash + 1..], names)? } else if cut < part.len() { high } else { from }
+        }
+        if from < low || to > high || from > to { return .None }
+        let n = from
+        while n <= to {
+            bits |= 1 << n
+            n += step
+        }
+    }
+    .Some(bits)
+}
+
+pub fn plan_of(s: str) -> Option<Plan> {
+    let w = [x.clone() for x in s.trim().split(" ") if x.len() > 0]
+    if w.len() != 5 { return .None }
+    let week = field(w[4], 0, 7, "sun mon tue wed thu fri sat")?
+    // Sunday is the first day and the last.
+    if week >> 7 & 1 == 1 { week = week & 127 | 1 }
+    .Some(Plan { minutes: field(w[0], 0, 59, "")?, hours: field(w[1], 0, 23, "")?, days: field(w[2], 1, 31, "")?, months: field(w[3], 1, 12, "none jan feb mar apr may jun jul aug sep oct nov dec")?, week, any_day: w[2].starts_with("*"), any_week: w[4].starts_with("*") })
+}
+
+/// Is this a day of the plan? When it says something about both, one of the two is enough, as cron always did.
+priv fn on_day(p: Plan, day: u64) -> bool {
+    let d = day_of(day * 86_400)
+    let month = std.num.parse_u64(d[5..7]) ?? 0
+    let date = std.num.parse_u64(d[8..10]) ?? 0
+    if p.months >> month & 1 == 0 { return false }
+    let by_date = p.days >> date & 1 == 1
+    let by_week = p.week >> ((day + 4) % 7) & 1 == 1
+    if p.any_day || p.any_week { by_date && by_week } else { by_date || by_week }
+}
+
+/// The first minute after this one that is in the plan, by the clock on the wall there. `shift` says how far that clock is ahead at a moment.
+/// Nothing if there is none within five years.
+pub fn next_after(p: Plan, after: u64, shift: (u64) -> i64 from { shift }) -> Option<u64> {
+    let first = ((after.to_i64() + shift(after)) / 60 + 1).to_u64()
+    for d in 0..1830u64 {
+        let day = first / 1440 + d
+        if !on_day(p, day) { continue }
+        for m in (if d == 0 { first % 1440 } else { 0 })..1440 {
+            if p.hours >> (m / 60) & 1 == 0 || p.minutes >> (m % 60) & 1 == 0 { continue }
+            let wall = ((day * 1440 + m) * 60).to_i64()
+            // The clock may be changed between now and then. An hour that doesn't exist that day is the one after it.
+            let guess = wall - shift((wall - shift(after)).to_u64())
+            let at = (wall - shift(guess.to_u64())).to_u64()
+            if at > after { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// How many seconds a clock there is ahead of the one in Greenwich.
+priv fn ahead_of(zone: str, at: u64) -> i64 needs { std.sys.Process } {
+    if zone == "UTC" { return 0 }
+    let s = (shell("TZ=${sh(zone)} date -d @$at +%z") ?? "").trim()
+    if s.len() != 5 { return 0 }
+    let n = ((std.num.parse_u64(s[1..3]) ?? 0) * 3600 + (std.num.parse_u64(s[3..5]) ?? 0) * 60).to_i64()
+    if s.starts_with("-") { -n } else { n }
+}
+
+priv fn is_zone(z: str) -> bool needs { std.sys.Fs } { z == "UTC" || z.len() <= 60 && is_word(small(z), "_+-/") && !z.starts_with("/") && !z.contains("//") && (if (try std.sys.Fs.stat("/usr/share/zoneinfo/$z")) is .Ok(s) { s.kind is .File } else { false }) }
+
+/// When it is due next, from now on.
+priv fn due(c: Cron, now: u64) -> u64 needs { std.sys.Process } {
+    if !c.on { return 0 }
+    let .Some(p) = plan_of(c.schedule) else { return 0 }
+    next_after(p, now, { at => ahead_of(c.zone, at) }) ?? 0
+}
+
+pub const AGENTS: str = "openclaw, hermes, claude-code, codex, opencode, grok, pi"
+
+priv fn show_cron(c: Cron) -> str {
+    let j = js()
+    j.s("id", c.id)
+    j.so("name", c.name)
+    j.so("agent", c.agent)
+    j.so("profile", c.profile)
+    j.s("prompt", c.prompt)
+    j.s("schedule", c.schedule)
+    j.s("timezone", c.zone)
+    j.b("enabled", c.on)
+    j.no("last_run", c.last)
+    j.no("next_run", c.next)
+    j.n("created", c.created)
+    j.end()
+}
+
+priv fn show_firing(f: Firing) -> str {
+    let j = js()
+    j.s("id", f.id)
+    j.n("ran_at", f.at)
+    j.so("session_id", f.session)
+    j.s("status", if f.why.len() > 0 { "skipped" } else { "triggered" })
+    j.so("reason", f.why)
+    j.end()
+}
+
+/// Takes what somebody wants to have otherwise. `new` needs everything that a cron can't do without.
+priv fn fill_in(mut c: Cron, q: Wish, new: bool) needs { World } fails { Fault } {
+    if new || q.says("prompt") { c.prompt = q.text("prompt", "prompt is required.")? ?? "" }
+    if c.prompt.trim().len() == 0 { fail bad("prompt is required.") }
+    if c.prompt.char_count() > 8000 { fail bad("prompt must be 8000 characters or fewer.") }
+    let why = "schedule must be a five-field cron expression, for example \"0 9 * * 1-5\"."
+    if new || q.says("schedule") { c.schedule = (q.text("schedule", why)? ?? fail bad(why)).trim() }
+    let p = plan_of(c.schedule) ?? fail bad(why)
+    if new && next_after(p, now_s(), { _at => 0 }) is .None { fail bad(why) }
+    if q.says("timezone") { c.zone = q.text("timezone", "timezone must be an IANA name, for example \"America/New_York\".")? ?? "UTC" }
+    if !is_zone(c.zone) { fail bad("timezone must be an IANA name, for example \"America/New_York\".") }
+    if q.says("agent") { c.agent = q.text("agent", "agent must be one of $AGENTS.")? ?? "" }
+    if c.agent.len() > 0 && !AGENTS.split(", ").contains(c.agent) { fail bad("agent must be one of $AGENTS.") }
+    let name = "profile must be a profile name: lowercase letters, digits, \"-\" or \"_\"."
+    if q.says("profile") { c.profile = q.text("profile", name)? ?? "" }
+    if c.profile == "default" { c.profile = "" }
+    if c.profile.len() > 0 {
+        if !is_word(c.profile, "-_") || c.profile.len() > 64 { fail bad(name) }
+        if c.agent.len() > 0 && c.agent != "hermes" { fail bad("profile is only supported with agent \"hermes\".") }
+    }
+    if q.says("name") { c.name = q.text("name", "name must be a string.")? ?? "" }
+    if c.name.char_count() > 80 { fail bad("name must be 80 characters or fewer.") }
+    if q.says("enabled") { c.on = q.flag("enabled", "enabled must be a boolean.")? ?? true }
+}
+
+pub fn crons(mut l: Line, a: Ask, b: Box) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    let mine: Vec<Cron> = []
+    for id in Book.ids("crons") { if id.starts_with("${b.id}/") && find<Cron>("crons", id) is .Some(c) { mine.push(c) } }
+    if n == 4 && m == "GET" {
+        mine.sort_by({ x, y => x.created.cmp(y.created) })
+        return reply(200, "{\"data\":${list([show_cron(c) for c in mine])}}")
+    }
+    if n == 4 && m == "POST" {
+        for t in ["agent37-base", "agent37-ubuntu", "agent37-n8n", "agent37-android"] { if b.template == t { fail bad("$t does not run an agent, so it has nothing to schedule a message to.") } }
+        if mine.len() >= 50 { fail bad("An instance can hold 50 crons. Delete one first.") }
+        let c = Cron { id: hex_of(6), box: b.id.clone(), prompt: "", schedule: "", created: now_s() }
+        fill_in(mut c, wish(l.body(a, 262_144)?)?, true)?
+        c.next = due(c, now_s())
+        keep("crons", "${b.id}/${c.id}", c)
+        return reply(201, show_cron(c))
+    }
+    if n < 5 { fail fault(404, "not_found", "Resource not found.") }
+    let key = "${b.id}/${a.parts[4]}"
+    let c = find<Cron>("crons", key) ?? fail fault(404, "not_found", "Cron not found.")
+    if n == 5 && m == "GET" { return reply(200, show_cron(c)) }
+    if n == 5 && m == "PATCH" {
+        let q = wish(l.body(a, 262_144)?)?
+        fill_in(mut c, q, false)?
+        if q.says("schedule") || q.says("timezone") || q.says("enabled") { c.next = due(c, now_s()) }
+        keep("crons", key, c)
+        return reply(200, show_cron(c))
+    }
+    if n == 5 && m == "DELETE" {
+        Book.drop("crons", key)
+        return reply(200, "{\"id\":\"${c.id}\",\"deleted\":true}")
+    }
+    if n == 6 && a.parts[5] == "runs" && m == "GET" {
+        let all = [show_firing(f) for f in c.runs]
+        all.reverse()
+        return reply(200, "{\"data\":${list(all)}}")
+    }
+    if n == 6 && a.parts[5] == "run" && m == "POST" { return reply(202, show_firing(fire(c))) }
+    fail fault(404, "not_found", "Resource not found.")
+}
+
+/// Its time has come, or somebody doesn't want to wait for that. The message goes its way in the background.
+priv fn fire(c: Cron) -> Firing needs { World } {
+    let b = box(c.box)
+    let f = Firing { id: hex_of(4), at: now_s() }
+    if b is .Some(x) {
+        if x.status == "stopped" || x.status == "stopping" || x.status == "failed" { f.why = "instance_stopped" } else {
+            // These take an id that they don't know for a conversation that begins. The others only have ids of their own.
+            let agent = if c.agent.len() > 0 { c.agent.clone() } else if x.template.starts_with("agent37-") { x.template[8..].clone() } else { "" }
+            if agent == "hermes" || agent == "openclaw" || agent == "claude-code" { f.session = hex_of(16) }
+        }
+    } else { f.why = "instance_stopped" }
+    revise<Cron>("crons", "${c.box}/${c.id}", { mut x =>
+        x.runs.push(f.clone())
+        if x.runs.len() > 50 { x.runs = x.runs.slice(x.runs.len() - 50, x.runs.len()) }
+    })
+    if f.why.len() == 0 { Work.add("cron ${c.box} ${c.id} ${f.id}") }
+    f
+}
+
+priv fn mail_of(box_: str, cron: str, run: str) -> str needs { Book } { "${Book.home()}/crons/$box_.$cron.$run" }
+
+/// Wakes the sandbox and sends the message to the agent in it, through the same door that everybody uses. The turn may take long, so a
+/// program of its own waits for it, and `hear_crons` reads what came back.
+pub fn send_cron(box_: str, cron: str, run: str) needs { World } {
+    let key = "$box_/$cron"
+    let .Some(c) = find<Cron>("crons", key) else { return }
+    let f = Firing { id: "", at: 0 }
+    for x in c.runs { if x.id == run { f = x.clone() } }
+    if f.id.len() == 0 { return }
+    let why = ""
+    wake(box_, true) catch { Fault { code, .. } => why = if code == "instance_limit_reached" { code } else { "wake_failed" } }
+    if why.len() == 0 {
+        let j = js()
+        j.s("input", c.prompt)
+        if f.session.len() > 0 { j.s("session_id", f.session) }
+        if c.agent.len() > 0 { j.s("agent", c.agent) }
+        if c.profile.len() > 0 { j.s("profile", c.profile) }
+        let at = mail_of(box_, cron, run)
+        let s = Book.set()
+        let _ = shell("mkdir -p ${sh("${Book.home()}/crons")} && chmod 700 ${sh("${Book.home()}/crons")}") ?? ""
+        let ok = (try std.sys.Fs.write("$at.body", std.bytes.of_str(j.end()))).is_ok() && (try std.sys.Fs.write("$at.heads", std.bytes.of_str("Host: $box_.${s.domain}\nX-Agent37-Internal: ${Book.get("marks", "admin") ?? ""}\nContent-Type: application/json\n"))).is_ok()
+        // The agent may only just have begun, and then it is asked again for two minutes. But once it has heard the message, it may be at
+        // work with it, also if its answer is that something went wrong. So only our own words that nobody was there count.
+        let script = "n=0; while :; do code=$$(curl -s -m 780 -H @\"$$1.heads\" --data-binary @\"$$1.body\" -o \"$$1.new\" -w %{http_code} http://127.0.0.1:${s.port}/v1/responses); r=$$?; n=$$((n+1)); [ $$n -lt 40 ] || break; if [ $$r -ne 7 ]; then case $$code in 502|503) head -c 300 \"$$1.new\" | grep -Eq \"container_unreachable|upstream_unreachable|too_many_requests\" || break ;; *) break ;; esac; fi; sleep 3; done; case $$code in 2??) ;; *) [ $$r -ne 0 ] || r=22 ;; esac; echo $$r > \"$$1.code\"; mv \"$$1.code\" \"$$1.done\""
+        if !ok || (try shell("setsid sh -c ${sh(script)} - ${sh(at)} > /dev/null 2>&1 < /dev/null &")) is .Err(_) { why = "wake_failed" }
+    }
+    if why.len() > 0 { revise<Cron>("crons", key, { mut x => for i in 0..x.runs.len() { if x.runs[i].id == run { x.runs[i].why = why.clone() } } }) }
+}
+
+/// Fires what is due, and reads what came back from those before.
+pub fn mind_crons(now: u64) needs { World } {
+    for c in every<Cron>("crons") {
+        if c.next == 0 || c.next > now { continue }
+        // What was missed while this server was away isn't made up for.
+        let late = c.next + 120 < now
+        let next = due(c, now)
+        revise<Cron>("crons", "${c.box}/${c.id}", { mut x =>
+            x.next = next
+            if !late { x.last = now }
+        })
+        if !late { let _ = fire(c) }
+    }
+    for d in std.sys.Fs.list("${Book.home()}/crons") ?? [] {
+        if !d.name.ends_with(".done") { continue }
+        let name = d.name[..d.name.len() - 5].clone()
+        let w = name.split(".")
+        let at = "${Book.home()}/crons/$name"
+        if w.len() == 3 {
+            let answer = std.json.Value.parse(std.sys.Fs.read_text("$at.new") ?? "") ?? std.json.Value.Null
+            let session = if answer.get_view("session_id") is .Some(s) { s.as_str() ?? "" } else { "" }
+            // 28 is that it took longer than we wait. The agent goes on with it.
+            let code = (std.sys.Fs.read_text("$at.done") ?? "").trim()
+            revise<Cron>("crons", "${w[0]}/${w[1]}", { mut x => for i in 0..x.runs.len() { if x.runs[i].id == w[2] {
+                if x.runs[i].session.len() == 0 { x.runs[i].session = clip(session, 100) }
+                if code != "0" && code != "28" { x.runs[i].why = "wake_failed" }
+            } } })
+        }
+        for e in ["body", "heads", "new", "done"] { std.sys.Fs.remove("$at.$e") ?? () }
+    }
+}
+
+/// Writes down that a sandbox began, slept, woke or stopped. What lies in between isn't said, as it isn't at Agent37.
+pub fn happened(b: Box) needs { Book } {
+    if b.home == "system" || b.boat is .Some(_) { return }
+    let all = Book.get("happened", b.id) ?? ""
+    let last = if all.len() > 0 { let w = all.trim().split(" ") ; w[w.len() - 1][..1].clone() } else { "" }
+    let what = match b.status {
+        "running" => if last == "z" { "w" } else if last == "" || last == "x" { "s" } else { "" }
+        "sleeping" => if last == "z" { "" } else { "z" }
+        "stopped" | "failed" => if last == "x" || last == "" { "" } else { "x" }
+        _ => ""
+    }
+    if what.len() == 0 { return }
+    // That is enough for some two thousand times.
+    if all.len() > 26_000 { all = all[(all[6_000..].find(" ") ?? 0) + 6_001..].clone() }
+    Book.put("happened", b.id, "$all$what${b.since} ")
+}
+
+pub fn events_of(a: Ask, b: Box) -> Reply needs { Book, std.sys.Clock } fails { Fault } {
+    let days: Vec<u64> = []
+    for w in ["from", "to"] {
+        let raw = a.q(w) ?? ""
+        if raw.len() == 0 {
+            days.push(0)
+            continue
+        }
+        if raw.len() != 10 || day_of(from_day(raw)) != raw { fail bad("$w must be a UTC date formatted YYYY-MM-DD.") }
+        days.push(from_day(raw))
+    }
+    let to = if days[1] > 0 { days[1] } else { from_day(day_of(now_s())) }
+    let from = if days[0] > 0 { days[0] } else { to.saturating_sub(29 * 86_400) }
+    if from > to { fail bad("from must not be after to.") }
+    if to - from >= 90 * 86_400 { fail bad("The range may cover at most 90 days.") }
+    let out: Vec<str> = []
+    for w in (Book.get("happened", b.id) ?? "").split(" ") {
+        if w.len() < 2 { continue }
+        let at = std.num.parse_u64(w[1..]) ?? 0
+        if at < from || at >= to + 86_400 { continue }
+        out.push("{\"type\":\"instance.${if w.starts_with("s") { "started" } else if w.starts_with("w") { "woke" } else if w.starts_with("z") { "slept" } else { "stopped" }}\",\"at\":$at}")
+    }
+    reply(200, "{\"from\":\"${day_of(from)}\",\"to\":\"${day_of(to)}\",\"events\":${list(out)}}")
+}
+
+/// When this is due in Greenwich after noon on 1 January 2027, a Friday. For the test.
+priv fn first_of(s: str) -> str { if plan_of(s) is .Some(p) { iso((next_after(p, from_day("2027-01-01") + 43_200, { _at => 0 }) ?? 0) * 1000)[..16].clone() } else { "" } }
+
+/// Amsterdam around 28 March 2027, when its clock goes forward at 2:00, which is 1:00 in Greenwich.
+priv fn first_there(p: Plan, after: u64) -> u64 { next_after(p, after, { at => if at >= from_day("2027-03-28") + 3600 { 7200 } else { 3600 } }) ?? 0 }
+
+test "when a cron is due" {
+    assert first_of("0 9 * * 1-5") == "2027-01-04T09:00" && first_of("*/15 * * * *") == "2027-01-01T12:15" && first_of("0 12 * * *") == "2027-01-02T12:00"
+    assert first_of("30 8 1 * *") == "2027-02-01T08:30" && first_of("0 0 29 2 *") == "2028-02-29T00:00" && first_of("0 9 * jan-mar mon,FRI") == "2027-01-04T09:00"
+    // Either of the two, if both are said.
+    assert first_of("0 0 13 * sun") == "2027-01-03T00:00" && first_of("5-50/20 13 * * *") == "2027-01-01T13:05" && first_of("0 0 * * 7") == "2027-01-03T00:00"
+    for bad_ in ["nope", "0 0 9 * * 1", "61 * * * *", "* * 0 * *", "*/0 * * * *", "5-1 * * * *", "* * * foo *", ""] { assert plan_of(bad_) is .None }
+    let p = plan_of("30 2 * * *") ?? return
+    let day = from_day("2027-03-28")
+    assert first_there(p, day - 86_400 + 3600) == day - 86_400 + 5400 && first_there(p, day + 7200) == day + 86_400 + 1800
+    // Half past two doesn't exist that day, so it is once within that hour or the next.
+    let gone = first_there(p, day - 86_400 + 7200)
+    assert gone >= day + 1800 && gone <= day + 7200
+}

@@ -1,0 +1,360 @@
+namespace hut.server
+
+// Every port of a sandbox has an address of its own below the domain of this server. Nobody has to open one first. Who comes
+// along needs a key, a link that was signed, or a port that is public.
+
+/// Where an address leads.
+pub struct Goal {
+    pub box: Box
+    pub port: u64
+    /// The name that stands before the domain, without what was signed.
+    pub label: str
+    /// Somebody made this port public, or gave it a token.
+    pub open: Option<Port> = .None
+    /// What was signed, if it is in the name itself.
+    pub embed: str = ""
+}
+
+/// What stands before the domain of this server, or before a domain that somebody brought, and then also whose domain it is. Nothing if
+/// it is another name.
+pub fn label_of(host: str) -> Option<(str, str)> needs { Book } {
+    let dot = host.find(".") ?? return .None
+    let label = host[..dot].clone()
+    let rest = host[dot + 1..].clone()
+    if rest == our_name() { return .Some((label, "")) }
+    let d = find<Domain>("domains", rest)?
+    if d.active { .Some((label, d.home.clone())) } else { .None }
+}
+
+pub fn goal(label: str) -> Option<Goal> needs { Book } {
+    let parts = label.split("-")
+    if box(parts[0]) is .Some(b) {
+        if parts.len() == 1 { return .Some(Goal { port: if b.image.port > 0 { b.image.port } else { 3737 }, box: b, label: label.clone() }) }
+        if is_number(parts[1]) {
+            let n = amount(parts[1]) ?? 0
+            if n > 0 && n < 65_536 {
+                if parts.len() == 2 { return .Some(Goal { box: b, port: n, label: label.clone() }) }
+                if parts.len() == 3 && parts[2].len() == 40 { return .Some(Goal { box: b, port: n, label: "${parts[0]}-${parts[1]}", embed: parts[2].clone() }) }
+            }
+        }
+    }
+    // A port that is public has a name that somebody chose. Only the sandbox that has it needs to be read whole.
+    let mark = "\"host\":${std.json.encode(label)}"
+    for text in Book.all(BOXES) {
+        if !text.contains(mark) { continue }
+        let b = std.json.decode<Box>(text) ?? continue
+        let found: Option<Port> = .None
+        for p in b.ports { if p.host == label { found = .Some(p.clone()) } }
+        if found is .Some(p) { return .Some(Goal { port: p.port, box: b, label: label.clone(), open: .Some(p.clone()) }) }
+    }
+    .None
+}
+
+/// The secret with which links are signed. It is made once.
+priv fn sign_secret() -> str needs { Book, std.sys.Random } {
+    if Book.get("marks", "signing") is .Some(s) { return s }
+    let s = hex_of(32)
+    Book.put("marks", "signing", s)
+    s
+}
+
+pub fn hex8(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(n, 8, .Lower)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn from_hex(s: str) -> u64 {
+    let n: u64 = 0
+    for ch in std.bytes.of_str(piece(s, 0, 8)) { n = n * 16 + (std.enc.hex_nibble(ch) ?? 0).to_u64() }
+    n
+}
+
+/// Is this what we signed for this name, and is it still good?
+priv fn holds(label: str, token: str, embed: bool) -> bool needs { Book, std.sys.Random, std.sys.Clock } {
+    let until = piece(token, 0, 8)
+    let mac = piece(token, if embed { 8 } else { 9 }, token.len())
+    let right = signed(sign_secret(), if embed { "embed $label $until" } else { "link $label $until" })
+    same(mac, if embed { right[..32].clone() } else { right }) && from_hex(until) > now_s() && Book.get("revoked", "$label.$token") is .None
+}
+
+pub fn sign(b: Box, q: Wish) -> str needs { World } fails { Fault } {
+    let why = "port must be an integer between 1 and 65535."
+    let port = q.whole("port", 1, 65535, why)? ?? fail bad(why)
+    if port == 22022 || port == 22023 { fail bad("port $port is reserved and cannot be signed.") }
+    let ttl = std.num.clamp(q.whole("ttl_seconds", 1, std.u64.MAX, "ttl_seconds must be a positive integer.")? ?? 3600, 60, 604_800)
+    let embed = q.flag("embed", "embed must be a boolean.")? ?? false
+    if b.status != "running" && b.status != "sleeping" && b.status != "waking" { fail bad("The instance must be running, sleeping, or waking.") }
+    let until = now_s() + ttl
+    let label = "${b.id}-$port"
+    let mac = signed(sign_secret(), if embed { "embed $label ${hex8(until)}" } else { "link $label ${hex8(until)}" })
+    let name = if embed { "$label-${hex8(until)}${mac[..32]}" } else { label }
+    let rest = if embed { "/" } else { "/?a37_token=${hex8(until)}.$mac" }
+    let j = js()
+    j.s("url", "${url_of(name)}$rest")
+    j.raw("domain_urls", quoted(["https://$name.$d$rest" for d in domains_of(b.home)]))
+    j.n("port", port)
+    j.n("expires_at", until)
+    j.end()
+}
+
+/// What was signed in this address, as it is written down when somebody takes it back. Nothing if it isn't one of this sandbox.
+pub fn mark_of(b: Box, url: str) -> Option<str> needs { Book, std.sys.Random } {
+    let at = (url.find("://") ?? return .None) + 3
+    let rest = url[at..].clone()
+    let end = rest.find("/") ?? rest.len()
+    let host = small(rest[..end])
+    let label = host[..host.find(".") ?? host.len()].clone()
+    let parts = label.split("-")
+    if parts.len() < 2 || parts[0] != b.id { return .None }
+    let name = "${parts[0]}-${parts[1]}"
+    let token = if parts.len() == 3 { parts[2].clone() } else {
+        let from = (rest.find("a37_token=") ?? return .None) + 10
+        let t = rest[from..].clone()
+        t[..std.num.min(t.find("&") ?? t.len(), t.find("#") ?? t.len())].clone()
+    }
+    if token.len() < 40 { return .None }
+    let right = signed(sign_secret(), if parts.len() == 3 { "embed $name ${piece(token, 0, 8)}" } else { "link $name ${piece(token, 0, 8)}" })
+    let ok = if parts.len() == 3 { same(piece(token, 8, token.len()), right[..32]) } else { same(piece(token, 9, token.len()), right) }
+    if ok { .Some("$name.$token") } else { .None }
+}
+
+/// The value of a cookie.
+pub fn cookie(a: Ask, name: str) -> str {
+    for h in a.heads { if h.0 == "cookie" { for c in h.1.split(";") {
+        let t = c.trim()
+        if t.starts_with("$name=") { return t[name.len() + 1..].clone() }
+    } } }
+    ""
+}
+
+/// What happens to a visitor at the door: in, with lines for the answer, or back with an answer.
+priv enum Door { In { add: str, query: str } , Out(Reply) }
+
+priv const NO_KEY: str = "This instance URL requires authentication. Call it with an X-Agent37-Key: sk_live_... header, or open it in a browser with a signed URL."
+priv const BAD_KEY: str = "The API key or signed URL you provided is invalid, expired, or revoked."
+
+/// The words behind the question mark without one of them.
+pub fn query_without(q: str, name: str) -> str { std.text.join([p.clone() for p in q.split("&") if p.len() > 0 && p != name && !p.starts_with("$name=")], "&") }
+
+priv fn door(a: Ask, g: Goal) -> Door needs { Book, std.sys.Random, std.sys.Clock } {
+    let id = g.box.id.clone()
+    if g.open is .Some(p) {
+        if p.token.len() > 0 { return with_token(a, g, p) }
+        return .In { add: "X-Agent37-Proxied: $id\r\n", query: a.query.clone() }
+    }
+    // Nobody but boat's own ports has a token, and boat's sandboxes have no other addresses.
+    if g.box.boat is .Some(_) && g.port != 22022 { return .Out(flat(404, "not_found", "")) }
+    if g.embed.len() > 0 {
+        if g.port == 22022 || !holds(g.label, g.embed, true) { return .Out(flat(401, "invalid_api_key", BAD_KEY)) }
+        return .In { add: "X-Agent37-Proxied: $id\r\nReferrer-Policy: same-origin\r\n", query: a.query.clone() }
+    }
+    let key = a.head("x-agent37-key")
+    // This server itself, with the message of a cron.
+    if a.head("x-agent37-internal").len() > 0 && same(a.head("x-agent37-internal"), Book.get("marks", "admin") ?? "-") { return .In { add: "", query: a.query.clone() } }
+    if key.len() > 0 {
+        let .Some(w) = who(if key.starts_with("Bearer ") { key[7..].trim() } else { key }, "") else { return .Out(flat(401, "invalid_api_key", BAD_KEY)) }
+        if w.home != g.box.home { return .Out(flat(404, "not_found", "")) }
+        if !is_whole(w.key) { return .Out(flat(403, "forbidden", ONLY_BOAT)) }
+        if !let_through(w.key.from, visitor(a)) { return .Out(flat(403, "ip_not_allowed", "This API key can't be used from ${visitor(a)}.")) }
+        return .In { add: "X-Agent37-Proxied: $id\r\n", query: a.query.clone() }
+    }
+    if g.port == 22022 || g.port == 22023 { return .Out(flat(401, "invalid_api_key", NO_KEY)) }
+    let shown = a.q("a37_token") ?? ""
+    if shown.len() > 0 {
+        if !holds(g.label, shown, false) { return .Out(flat(401, "invalid_api_key", BAD_KEY)) }
+        let left = from_hex(shown).saturating_sub(now_s())
+        return .In { add: "Set-Cookie: agent37_signed=$shown; Max-Age=$left; Path=/; ${if Book.set().scheme == "https" { "Secure; " } else { "" }}HttpOnly; SameSite=Lax\r\nX-Agent37-Proxied: $id\r\n", query: query_without(a.query, "a37_token") }
+    }
+    let kept = cookie(a, "agent37_signed")
+    if kept.len() > 0 {
+        if !holds(g.label, kept, false) { return .Out(flat(401, "invalid_api_key", BAD_KEY)) }
+        return .In { add: "X-Agent37-Proxied: $id\r\n", query: a.query.clone() }
+    }
+    .Out(flat(401, "invalid_api_key", NO_KEY))
+}
+
+/// Ports as boat has them: the token becomes a cookie, and another site may not use that.
+priv fn with_token(a: Ask, g: Goal, p: Port) -> Door needs { Book } {
+    let _ = g
+    let s = Book.set()
+    let socket = small(a.head("upgrade")) == "websocket"
+    let shown = a.q("_token") ?? ""
+    if shown.len() > 0 && same(shown, p.token) {
+        if socket { return .In { add: "", query: query_without(a.query, "_token") } }
+        let q = query_without(a.query, "_token")
+        return .Out(Reply { status: 302, kind: "text/plain", body: [], heads: [("Location", "${a.path}${if q.len() > 0 { "?$q" } else { "" }}"), ("Set-Cookie", "_port_auth=${p.token}; Max-Age=604800; Path=/; ${if s.scheme == "https" { "Secure; " } else { "" }}HttpOnly; SameSite=Lax"), ("Cache-Control", "no-store")] })
+    }
+    if !same(cookie(a, "_port_auth"), p.token) { return .Out(Reply { status: 401, kind: "text/plain", body: std.bytes.of_str("unauthorized\n"), heads: [("Cache-Control", "no-store")] }) }
+    let origin = a.head("origin")
+    let writes = a.method != "GET" && a.method != "HEAD" && a.method != "OPTIONS"
+    if (socket || writes) && origin.len() > 0 && small(origin) != url_of(p.host) { return .Out(Reply { status: 403, kind: "text/plain", body: std.bytes.of_str(if socket { "cross-origin websocket denied\n" } else { "cross-origin request denied\n" }) }) }
+    .In { add: "", query: a.query.clone() }
+}
+
+/// What a visitor asked for, as the program in the sandbox gets it.
+pub fn for_program(a: Ask, port: u64, query: str, scheme: str, from: str) -> str {
+    let out = "${a.method} ${a.path}${if query.len() > 0 { "?$query" } else { "" }} HTTP/1.1\r\nHost: localhost:$port\r\n"
+    let upgrade = a.head("upgrade")
+    for h in a.heads {
+        match h.0 {
+            "host" | "connection" | "keep-alive" | "proxy-connection" | "proxy-authorization" | "upgrade" | "expect" | "te" | "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host" | "x-real-ip" | "via" => continue
+            "authorization" => if h.1.starts_with("Bearer sk_live_") || h.1.starts_with("Bearer boat_") { continue }
+            "cookie" => {
+                // Our own cookies are none of their business.
+                let rest = [c.trim() for c in h.1.split(";") if !c.trim().starts_with("agent37_signed=") && !c.trim().starts_with("_port_auth=")]
+                if rest.len() > 0 { out.push("Cookie: ${std.text.join(rest, "; ")}\r\n") }
+                continue
+            }
+            _ => if h.0.starts_with("x-agent37-") { continue }
+        }
+        out.push("${h.0}: ${h.1}\r\n")
+    }
+    out.push("X-Forwarded-Host: ${a.host}\r\nX-Forwarded-Proto: $scheme\r\n")
+    if from.len() > 0 { out.push("X-Forwarded-For: $from\r\nX-Real-IP: $from\r\n") }
+    out.push(if upgrade.len() > 0 { "Connection: Upgrade\r\nUpgrade: $upgrade\r\n\r\n" } else { "Connection: close\r\n\r\n" })
+    out
+}
+
+/// Brings a visitor to a port. Gives the connection back if that did not work, and they heard why. With `home`, they came by the domain of
+/// that workspace, and only its own sandboxes are there.
+pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs { World, Pumps, Lobby } {
+    let (mine, id) = visit_now(move l, a, label, home)
+    if id.len() == 0 { return move mine }
+    // Somebody else may have been waiting for this place. Who was helped doesn't wait for them.
+    if move mine is .Some(x) {
+        let Line { fd, ear, .. } = move x
+        std.sys.Poll.close(mut ear) ?? ()
+        Lobby.back(std.os.into_raw(move fd))
+    }
+    while Now.inside("@door $id") < WAITING && Lobby.next(id) is .Some(g) {
+        let .Some(n) = Line.open(std.os.from_raw(g.raw)) else { continue }
+        n.input.push_bytes(g.input)
+        let (back_, _) = visit_now(move n, g.ask, g.label, g.home)
+        if move back_ is .Some(x) {
+            let Line { fd, ear, .. } = move x
+            std.sys.Poll.close(mut ear) ?? ()
+            Lobby.back(std.os.into_raw(move fd))
+        }
+    }
+    .None
+}
+
+/// Helps one of them. Also gives the sandbox that they came for, if they got as far as its door.
+priv fn visit_now(move l: Line, a: Ask, label: str, home: str) -> (Option<Line>, str) needs { World, Pumps, Lobby } {
+    let .Some(g) = goal(label) else {
+        let ok = l.answer(a, flat(404, "not_found", ""))
+        return (back(move l, a, ok), "")
+    }
+    if home.len() > 0 && g.box.home != home {
+        let ok = l.answer(a, flat(404, "not_found", ""))
+        return (back(move l, a, ok), "")
+    }
+    let id = g.box.id.clone()
+    if label == id && a.path == "/health" && a.method == "GET" && g.box.boat is .None {
+        let ok = l.answer(a, reply(200, "{\"ok\":true}"))
+        return (back(move l, a, ok), "")
+    }
+    let add = ""
+    let query = ""
+    match door(a, g) {
+        .Out(r) => {
+            let ok = l.answer(a, r)
+            return (back(move l, a, ok), "")
+        }
+        .In { add: x, query: q } => {
+            add = x
+            query = q
+        }
+    }
+    let n = g.box.network
+    let from = visitor(a)
+    if n.https_allow.len() > 0 && from.len() > 0 && !let_through(n.https_allow, from) {
+        let ok = l.answer(a, Reply { status: 403, kind: "text/plain", body: std.bytes.of_str("source address not allowed\n") })
+        return (back(move l, a, ok), "")
+    }
+    if Now.inside("@door $id") >= WAITING {
+        let Line { fd, ear, input, .. } = move l
+        std.sys.Poll.close(mut ear) ?? ()
+        let raw = std.os.into_raw(move fd)
+        if !Lobby.queue(id, Guest { raw, input, ask: a.clone(), label: label.clone(), home: home.clone() }) { hang_up(raw) }
+        // The last one may have gone a moment ago, and then nobody else calls the next.
+        return (.None, id.clone())
+    }
+    if crowded(g.box.home) {
+        let ok = l.answer(a, Reply { heads: [("Retry-After", "1"), ("Cache-Control", "no-store")], ..reply(503, "{\"error\": \"too_many_requests\", \"message\": \"Too many visitors wait for this sandbox. Try again in a moment.\"}") })
+        return (back(move l, a, ok), "")
+    }
+    Now.enter("@door $id")
+    Now.enter("@hands ${g.box.home}")
+    defer {
+        Now.leave("@door $id")
+        Now.leave("@hands ${g.box.home}")
+    }
+    let r: Result<(i32, Vec<u8>), Fault> = try { program_of(g)? }
+    match r {
+        .Err(f) => {
+            let ok = l.answer(a, Reply { heads: [("Content-Security-Policy", "frame-ancestors *"), ("Cache-Control", "no-store")], ..reply(f.status, "{\"error\": \"${f.code}\"${if f.why.len() > 0 { ", \"message\": ${std.json.encode(f.why)}" } else { "" }}}") })
+            (back(move l, a, ok), id.clone())
+        }
+        .Ok(x) => {
+            let p = pipe(id, x.0, .Head { add: add.clone() }, g.port != 22022)
+            if g.port == 22022 {
+                // SSH comes in frames of a WebSocket, because that gets through every firewall.
+                let key = a.head("sec-websocket-key")
+                let word = std.enc.base64_str(std.crypto.sha1(std.bytes.of_str("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")), .Standard)
+                p.down.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $word\r\n\r\n")
+                p.pass = .Frames
+                p.hear_first(x.1)
+            } else {
+                p.hear_first(x.1)
+                p.up.push_str(for_program(a, g.port, query, Book.set().scheme, from))
+                p.up.push_bytes(l.input)
+            }
+            let Line { fd, ear, .. } = move l
+            std.sys.Poll.close(mut ear) ?? ()
+            p.visitor = std.os.into_raw(move fd)
+            Now.enter(id)
+            Pumps.give(move p)
+            (.None, id.clone())
+        }
+    }
+}
+
+priv fn back(move l: Line, a: Ask, ok: bool) -> Option<Line> needs { std.sys.Net, std.sys.Poll } {
+    // What they still wanted to send would look like the next request.
+    if ok && a.stay && a.size == 0 && !a.chunked { return .Some(move l) }
+    l.close()
+    .None
+}
+
+/// Connects to what listens in the sandbox. Wakes it if it sleeps.
+priv fn program_of(g: Goal) -> (i32, Vec<u8>) needs { World } fails { Fault } {
+    let b = g.box
+    if b.status == "stopped" || b.status == "stopping" { fail fault(502, "container_unavailable", "") }
+    if b.status == "failed" || b.status == "deleting" { fail fault(404, "not_found", "") }
+    if b.status != "running" { wake(b.id, false) catch { Fault { status, code, why, .. } => fail fault(status, code, if code == "instance_limit_reached" { why } else { "" }) } }
+    let .Some(now) = box(b.id) else { fail fault(404, "not_found", "") }
+    let talk = talk_of(Book.home(), now.jail)
+    let what = if g.port == 22022 { "" } else { std.json.encode(hut.wire.Port { port: g.port.to_u16() }) }
+    let c = ask(talk, if g.port == 22022 { 's' } else { 'c' }, std.bytes.of_str(what)) catch { Silent { .. } => fail fault(502, "upstream_unreachable", "") }
+    let f = c.next(30_000)
+    let ok = if f is .Some(x) { x.kind == 'd' } else { false }
+    let first = c.box.rest()
+    let Call { fd, ear, .. } = move c
+    std.sys.Poll.close(mut ear) ?? ()
+    if !ok {
+        std.sys.Net.close_quiet(move fd)
+        fail fault(502, if f is .Some(_) { "container_unreachable" } else { "upstream_unreachable" }, "")
+    }
+    (std.os.into_raw(move fd), first)
+}
+
+test "the doors to ports" {
+    assert query_without("a=1&a37_token=x.y&b=2", "a37_token") == "a=1&b=2" && query_without("a37_token=1", "a37_token") == ""
+    assert hex8(0x6b3829d9) == "6b3829d9" && from_hex("6b3829d9") == 0x6b3829d9
+    let a = Ask { method: "GET", path: "/x", query: "", parts: ["x"], heads: [("host", "a-3000.h.dev"), ("cookie", "x=1; agent37_signed=zz; y=2"), ("authorization", "Bearer sk_live_1"), ("x-agent37-key", "k"), ("accept", "*/*")], host: "a-3000.h.dev", size: 0, chunked: false, stay: true }
+    let out = for_program(a, 3000, "q=1", "https", "1.2.3.4")
+    assert out == "GET /x?q=1 HTTP/1.1\r\nHost: localhost:3000\r\nCookie: x=1; y=2\r\naccept: */*\r\nX-Forwarded-Host: a-3000.h.dev\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 1.2.3.4\r\nX-Real-IP: 1.2.3.4\r\nConnection: close\r\n\r\n"
+    assert cookie(a, "agent37_signed") == "zz" && cookie(a, "z") == ""
+}

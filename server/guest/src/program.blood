@@ -1,0 +1,265 @@
+namespace hut.agent
+
+/// So much of what the program said is kept here. The server keeps more.
+priv const LOG: u64 = 512 * 1024
+
+/// Everything the agent remembers.
+pub struct Home {
+    pub go: Option<hut.wire.Go> = .None
+    /// The first process of the sandbox, as the agent counts. 0 if there is none now.
+    pub first: i32 = 0
+    /// The process that waits for it.
+    pub waiter: i32 = 0
+    /// Where what it says comes out.
+    pub said: i32 = -1
+    pub log: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many bytes it said since the machine began.
+    pub total: u64 = 0
+    pub watchers: Vec<i32> = []
+    pub began: i64 = 0
+    pub again: i64 = 0
+    pub restarts: u64 = 0
+    pub exit: i64 = -1
+    pub ending: bool = false
+    pub ended: bool = false
+    /// Somebody asked to end the program, and waits.
+    pub asked: i32 = -1
+    pub until: i64 = 0
+    /// The file systems hold still until then.
+    pub still: i64 = 0
+    pub killed: u64 = 0
+}
+
+pub fn Home.state(h: Home) -> str { if h.go is .None { "empty" } else if h.ended { "ended" } else if h.first > 0 { "running" } else { "waiting" } }
+
+/// Adds to what the program said, and passes it on to whoever watches.
+pub fn Home.hear(mut h: Home, more: [u8]) needs { Sys } {
+    h.log.push_bytes(more)
+    h.total += more.len()
+    if h.log.len() > 2 * LOG { h.log.consume(h.log.len() - LOG) }
+    h.tell('l', more)
+}
+
+/// Lets the disks go on after they held still.
+pub fn Home.move_again(mut h: Home) needs { Sys } {
+    if h.still == 0 { return }
+    h.still = 0
+    hold(false, if h.go is .Some(g) { g.mount.clone() } else { "" })
+}
+
+/// Who doesn't listen for a few seconds is let go: everybody else waits meanwhile. They can come back, and ask from where they were.
+pub fn Home.tell(mut h: Home, kind: u8, body: [u8]) needs { Sys } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    hut.wire.push(mut out, kind, body)
+    let gone: Vec<i32> = []
+    for w in h.watchers { if !send_within(w, out.view_of(), 5_000) { gone.push(w) } }
+    for w in gone {
+        h.watchers.retain({ x => x != w })
+        let _ = Sys.close(w)
+    }
+}
+
+priv fn Home.event(mut h: Home, e: hut.wire.Event) needs { Sys } { h.tell('v', std.bytes.of_str(std.json.encode(e))) }
+
+/// Is this the kind of program that looks after all others? Those want a console, and another word to stop.
+pub fn is_init(argv: Vec<str>) -> bool {
+    if argv.len() == 0 { return false }
+    let name = argv[0].clone()
+    for end in ["/sbin/init", "/lib/systemd/systemd", "/bin/systemd", "/sbin/openrc-init"] { if name.ends_with(end) { return true } }
+    name == "systemd" || name == "init"
+}
+
+/// Programs that only work as the very first process, or that bury what others leave behind by themselves.
+pub fn is_first(argv: Vec<str>) -> bool {
+    if is_init(argv) { return true }
+    if argv.len() == 0 { return false }
+    let name = argv[0][(argv[0].rfind("/") ?? 0)..].clone()
+    for n in ["/init", "/tini", "/tini-static", "/docker-init", "/dumb-init", "/catatonit", "/s6-svscan", "/runit-init"] { if name == n || "/$name" == n { return true } }
+    false
+}
+
+/// What every command finds in its environment. Later ones win.
+pub fn environment(g: hut.wire.Go, p: Person, more: Vec<str>) -> Vec<str> {
+    let m = std.OrderedMap.new<str, str>()
+    let put_in: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=${p.home}", "HOSTNAME=${g.name}"]
+    if g.ca.len() > 0 {
+        for n in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "AWS_CA_BUNDLE", "PIP_CERT"] { put_in.push("$n=/.hut/ca/ca-bundle.crt") }
+        for n in ["NODE_EXTRA_CA_CERTS", "DENO_CERT"] { put_in.push("$n=/.hut/ca/hut-ca.crt") }
+    }
+    for list in [put_in, g.env.clone(), more.clone()] {
+        for e in list {
+            let at = e.find("=") ?? continue
+            m.insert(e[..at].clone(), e.clone())
+        }
+    }
+    let out: Vec<str> = []
+    m.for_each({ _k, v => out.push(v.clone()) })
+    out
+}
+
+/// Begins the program of the image, as number 1 of its own processes.
+pub fn Home.begin(mut h: Home) needs { Sys } {
+    let .Some(g) = h.go.clone() else { return }
+    h.again = 0
+    h.began = now_ms()
+    let out = pipes() ?? return
+    let word = pipes() ?? return
+    let master: i32 = -1
+    let pid = Sys.fork()
+    if pid < 0 {
+        h.again = now_ms() + 1000
+        return
+    }
+    if pid == 0 {
+        // CLONE_NEWNS | CLONE_NEWPID
+        if Sys.unshare(0x2002_0000) != 0 { Sys.exit(125) }
+        let first = Sys.fork()
+        if first == 0 {
+            live(g, out[1], word[1])
+            Sys.exit(127)
+        }
+        let _ = send(word[1], std.bytes.of_str(" $first "))
+        // Nothing of the sandbox stays open here.
+        for fd in 0..256u64 { let _ = Sys.close(fd.to_i32()) }
+        let status: [i32; 1] = [0]
+        while Sys.wait(first, mut status, 0) != first {}
+        let sig = status[0] & 127
+        Sys.exit(if sig == 0 { status[0] >> 8 & 255 } else { 128 + sig })
+    }
+    let _ = Sys.close(out[1])
+    let _ = Sys.close(word[1])
+    // Its number, and a sign that it is where it belongs. Before that no command may follow it.
+    let buf: [u8; 32] = [0; 32]
+    let told = ""
+    while !(told.contains("!") && told.contains(" ") && told.ends_with(" ") || told.ends_with(" !")) {
+        let n = Sys.read(word[0], mut buf)
+        if n <= 0 { break }
+        told.push(std.text.from_utf8_lossy(buf[..n.to_u64()]))
+    }
+    let _ = Sys.close(word[0])
+    h.waiter = pid
+    h.first = 0
+    for w in told.split(" ") { h.first = (std.num.parse_i64(w) ?? continue).to_i32() }
+    let _ = Sys.fcntl(out[0], 4, NONBLOCK)
+    h.said = out[0]
+    let _ = master
+    h.event(hut.wire.Event { kind: "began", restarts: h.restarts })
+}
+
+/// The first process of a sandbox, from here to its program.
+priv fn live(g: hut.wire.Go, out: i32, word_: i32) needs { Sys } {
+    let _ = Sys.setsid()
+    if !move_in() {
+        let _ = send(out, "The system of this sandbox can't be entered.\n")
+        Sys.exit(125)
+    }
+    let _ = send(word_, "!")
+    let _ = Sys.close(word_)
+    let none = open("/dev/null", 2, 0)
+    let _ = Sys.dup2(none, 0)
+    let _ = Sys.dup2(out, 1)
+    let _ = Sys.dup2(out, 2)
+    let .Some(p) = person(g.user, "") else {
+        let _ = send(2, std.bytes.of_str("There is no user ${g.user} in this image.\n"))
+        Sys.exit(125)
+        return
+    }
+    let env = environment(g, p, if is_init(g.argv) { ["container=hut"] } else { [] })
+    calm()
+    let _ = Sys.umask(0o022)
+    provide { std.mem.Arena } { if Sys.chdir(c(if g.cwd.len() > 0 { g.cwd.clone() } else { "/" })) != 0 { let _ = Sys.chdir(c"/") } }
+    if !is_first(g.argv) {
+        // Number 1 is ours then. So a program that ends at once doesn't take everything else with it.
+        let all: [u64; 16] = [std.u64.MAX; 16]
+        let _ = Sys.sigprocmask(0, all, 0)
+        let began = now_ms()
+        let pid = if g.argv.len() == 0 { -1 } else { Sys.fork() }
+        if pid != 0 {
+            watch(pid, began)
+            Sys.exit(0)
+        }
+        calm()
+        let _ = Sys.setsid()
+    }
+    if !wear(p) { let _ = send(2, "This user can't be worn.\n") }
+    become(g.argv, env)
+    let _ = send(2, std.bytes.of_str("${g.argv[0]}: there is no such program in this image.\n"))
+}
+
+/// The life of our number 1: it buries everybody, and passes on what it is told.
+priv fn watch(pid: i32, began: i64) needs { Sys } {
+    let all: [u64; 16] = [std.u64.MAX; 16]
+    let news = Sys.signalfd(-1, all, CLOEXEC)
+    let name = open("/proc/self/comm", 1, 0)
+    let _ = send(name, "hut-init")
+    let _ = Sys.close(name)
+    let done = pid < 0
+    let told = false
+    let buf: [u8; 128] = [0; 128]
+    let status: [i32; 1] = [0]
+    // How long it was on a processor comes first: seconds and millionths, for itself and then for what Linux did for it.
+    let used: [i64; 18] = [0; 18]
+    while true {
+        while true {
+            let n = Sys.wait_used(-1, mut status, 1, mut used)
+            if n <= 0 { break }
+            if n != pid { continue }
+            let code = if status[0] & 127 == 0 { status[0] >> 8 & 255 } else { 128 + (status[0] & 127) }
+            // A shell or a prompt without a terminal ends at once, and nothing is wrong then. The sandbox stays. On a slow disk it can take long
+            // until one is even read, so then it counts that it hardly did anything.
+            let worked = (used[0] + used[2]) * 1000 + (used[1] + used[3]) / 1000
+            if told || code != 0 || now_ms() - began > (if worked < 1_000 { 120_000i64 } else { 10_000 }) { Sys.exit(code) }
+            done = true
+        }
+        if Sys.read(news, mut buf) < 4 { continue }
+        let sig = buf[0].to_i32()
+        if sig == CHILD { continue }
+        told = true
+        if done { Sys.exit(0) }
+        let _ = Sys.kill(pid, sig)
+    }
+}
+
+/// A process of ours ended. If it was the one that waits for the program, the program ended too.
+pub fn Home.bury(mut h: Home) needs { Sys } {
+    let status: [i32; 1] = [0]
+    while true {
+        let pid = Sys.wait(-1, mut status, 1)
+        if pid <= 0 { return }
+        if pid != h.waiter { continue }
+        let code = if status[0] & 127 == 0 { status[0] >> 8 & 255 } else { 128 + (status[0] & 127) }
+        // What it said last is still on its way.
+        h.listen_to_program()
+        if h.said >= 0 { let _ = Sys.close(h.said) }
+        h.said = -1
+        h.waiter = 0
+        h.first = 0
+        h.exit = code.to_i64()
+        h.event(hut.wire.Event { kind: "ended", code: code.to_i64(), restarts: h.restarts })
+        if h.ending {
+            h.ended = true
+            continue
+        }
+        // It lived for a while, so this isn't the same mistake over and over.
+        if now_ms() - h.began > 60_000 { h.restarts = 0 }
+        let pause: i64 = 250 << std.num.min(h.restarts, 7).to_i64()
+        h.restarts += 1
+        h.again = now_ms() + pause
+    }
+}
+
+/// Takes what the program said until now.
+pub fn Home.listen_to_program(mut h: Home) needs { Sys } {
+    let buf: [u8; 65536] = [0; 65536]
+    for _ in 0..16u64 {
+        if h.said < 0 { return }
+        let n = Sys.read(h.said, mut buf)
+        if n == 0 {
+            // Everybody who could say something has closed it. The program may go on.
+            let _ = Sys.close(h.said)
+            h.said = -1
+        }
+        if n <= 0 { return }
+        h.hear(buf[..n.to_u64()])
+    }
+}

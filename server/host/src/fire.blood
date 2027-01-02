@@ -1,0 +1,156 @@
+namespace hut.server
+
+// One machine is one process of Firecracker, in a jail with a user of its own. In there every machine has the same names for its
+// things: /tools, /system and /data are its disks, and /talk is the door to its agent.
+
+/// The folder that the process of a machine sees as its whole world.
+pub fn jail_of(home: str, jail: str) -> str { "$home/jail/firecracker/$jail/root" }
+
+pub fn talk_of(home: str, jail: str) -> str { "${jail_of(home, jail)}/talk" }
+
+/// One request to Firecracker.
+pub fn tell(home: str, jail: str, method: str, path: str, body: str) -> str needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
+    let fd = dial("${jail_of(home, jail)}/api") ?? fail silent("The process of this machine isn't there.")
+    defer std.sys.Net.close_quiet(move fd)
+    // To write a large memory down takes a while.
+    limit(fd.borrow().raw_fd(), 900, 30)
+    std.sys.Net.send(fd, std.bytes.of_str("$method $path HTTP/1.1\r\nHost: m\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")) ?? fail silent("The process of this machine doesn't listen.")
+    let got = std.bytes.Bytes.with_capacity(1024)
+    while true {
+        let end = std.bytes.find(got, 0, got.len(), b"\r\n\r\n")
+        if end < got.len() {
+            let head = std.text.from_utf8_lossy(got.view_range(0, end))
+            let size: u64 = 0
+            for line in head.split("\r\n") { if small(line).starts_with("content-length:") { size = amount(line[15..].trim()) ?? 0 } }
+            if got.len() >= end + 4 + size {
+                let text = std.text.from_utf8_lossy(got.view_range(end + 4, end + 4 + size))
+                if piece(head, 9, 10) == "2" { return text }
+                let said = (try std.json.Value.parse(text)).ok()
+                let why = if said is .Some(v) && v.get_view("fault_message") is .Some(m) { m.as_str() ?? text.clone() } else { text.clone() }
+                fail silent("$method $path: $why")
+            }
+        }
+        if (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) == 0 { fail silent("The process of this machine ended while it was asked for $path.") }
+    }
+    ""
+}
+
+/// What a machine needs to begin.
+pub struct Start {
+    /// The folder with the kernel, Firecracker and its jailer.
+    pub kit: str
+    pub jail: str
+    pub slot: u64
+    pub cpu: u64
+    pub memory_mb: u64
+    /// Files, and their names in the jail. They are the same file under two names, and not copies.
+    pub files: Vec<(str, str)>
+    /// Those that the machine may write to.
+    pub writes: Vec<str> = []
+}
+
+/// What a machine may have on top of its own memory, in MB. From the first of these on Linux lets it write only as fast as the disk can take it,
+/// and at the second it ends it. With only the second, one that wrote very fast was ended for what was still on its way to the disk.
+priv const SOFT: u64 = 640
+priv const HARD: u64 = 1536
+
+/// Begins the process of a machine, which then waits for what to do. Gives its number.
+pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } fails { Silent } {
+    let home = Book.home()
+    let root = jail_of(home, s.jail)
+    let id = user_of(s.slot)
+    std.sys.Fs.make_dir_all(root) ?? fail silent("There is no room for another machine.")
+    for f in s.files {
+        let to = "$root/${f.1}"
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(f.0), std.path.OsPath.from_str(to))) is .Err(e) { fail silent("${f.0} can't be used: ${std.sys.IoKind.message(e.kind)}") }
+        if s.writes.contains(f.1) && !own(to, id) { fail silent("${f.0} can't be given to this machine.") }
+    }
+    let kit = s.kit.clone()
+    let c = std.sys.Command {
+        args: ["--id", s.jail.clone(), "--exec-file", "$kit/firecracker", "--uid", "$id", "--gid", "$id", "--chroot-base-dir", "$home/jail", "--netns", "/run/netns/hut${s.slot}"
+            "--cgroup-version", "2", "--parent-cgroup", "bloodhut", "--cgroup", "cpu.max=${s.cpu * 100_000} 100000", "--cgroup", "memory.high=${(s.memory_mb + SOFT) * 1024 * 1024}", "--cgroup", "memory.max=${(s.memory_mb + HARD) * 1024 * 1024}", "--cgroup", "memory.swap.max=0"
+            "--resource-limit", "no-file=4096", "--daemonize", "--", "--api-sock", "/api", "--log-path", "/log", "--level", "Warning"]
+        env: .Some([]), timeout_ns: 20_000_000_000, ..std.sys.command("$kit/jailer")
+    }
+    // Firecracker writes here what goes wrong. It has to be there before.
+    std.sys.Fs.write("$root/log", []) ?? ()
+    let _ = own("$root/log", id)
+    let r = std.sys.Process.run_status(c) ?? fail silent("The jailer isn't there.")
+    if !(r.status is .Code(0)) { fail silent("The jail of this machine can't be made: ${clip(r.stderr.trim(), 400)}") }
+    // Its socket is there a moment before somebody listens at it.
+    let tries: u64 = 0
+    while true {
+        if dial("$root/api") is .Some(fd) {
+            std.sys.Net.close_quiet(move fd)
+            break
+        }
+        tries += 1
+        if tries > 10_000 { fail silent("The process of this machine didn't begin: ${clip(read_plain("$root/log").trim(), 400)}") }
+        std.sys.Clock.sleep(std.time.nanos(500_000))
+    }
+    let pid = std.num.parse_u64((std.sys.Fs.read_text("/sys/fs/cgroup/bloodhut/${s.jail}/cgroup.procs") ?? "").trim()) ?? 0
+    if pid == 0 { fail silent("The process of this machine can't be found.") }
+    pid
+}
+
+/// Ends whatever runs for a machine at once, and takes its jail away. Its number may not be known, when this server stopped while the
+/// machine was made.
+pub fn end_process(jail: str, pid: u64) needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let g = "/sys/fs/cgroup/bloodhut/$jail"
+    if lives(jail, pid) { std.sys.Process.kill(pid, 9) ?? () }
+    end_group(g)
+    // In the middle of writing its memory down it can take seconds until Linux lets it go. Nobody else may have its disks before that.
+    let until = now_ms() + 120_000
+    while (std.sys.Fs.read_text("$g/cgroup.procs") ?? "").trim().len() > 0 && now_ms() < until { std.sys.Clock.sleep(std.time.nanos(500_000)) }
+    std.sys.Fs.remove_tree("${Book.home()}/jail/firecracker/$jail") ?? ()
+    for _ in 0..200u64 {
+        if drop_folder(g) || !(std.sys.Fs.exists(g) ?? false) { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Is this process still the one of this machine? Numbers of processes are used again.
+pub fn lives(jail: str, pid: u64) -> bool needs { std.sys.Fs } {
+    if pid <= 1 { return false }
+    let said = std.sys.Fs.read_text("/proc/$pid/cgroup") ?? return false
+    if !said.contains("/bloodhut/$jail") { return false }
+    // One that ended and isn't buried yet has no memory any more.
+    (std.sys.Fs.read_text("/proc/$pid/statm") ?? "0").split(" ")[0] != "0"
+}
+
+/// Boots a machine from the kernel, with only our agent in it.
+pub fn boot(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net } fails { Silent } {
+    let home = Book.home()
+    let pid = launch(s)?
+    let _ = tell(home, s.jail, "PUT", "/boot-source", "{\"kernel_image_path\":\"/kernel\",\"initrd_path\":\"/agent\",\"boot_args\":\"console=ttyS0 reboot=k panic=1 quiet loglevel=3 random.trust_cpu=on i8042.noaux i8042.nomux i8042.dumbkbd swiotlb=noforce tsc=reliable\"}")?
+    let _ = tell(home, s.jail, "PUT", "/machine-config", "{\"vcpu_count\":${s.cpu},\"mem_size_mib\":${s.memory_mb}}")?
+    for d in [("tools", true), ("system", false), ("data", false)] { let _ = tell(home, s.jail, "PUT", "/drives/${d.0}", "{\"drive_id\":\"${d.0}\",\"path_on_host\":\"/${d.0}\",\"is_root_device\":false,\"is_read_only\":${if d.1 { "true" } else { "false" }}${if d.1 { "" } else { ",\"cache_type\":\"Writeback\"" }}}")? }
+    let _ = tell(home, s.jail, "PUT", "/network-interfaces/eth0", "{\"iface_id\":\"eth0\",\"host_dev_name\":\"tap0\",\"guest_mac\":\"06:00:ac:1e:00:02\"}")?
+    let _ = tell(home, s.jail, "PUT", "/vsock", "{\"guest_cid\":3,\"uds_path\":\"/talk\"}")?
+    let _ = tell(home, s.jail, "PUT", "/entropy", "{}")?
+    let _ = tell(home, s.jail, "PUT", "/balloon", "{\"amount_mib\":0,\"deflate_on_oom\":true,\"free_page_reporting\":true}")?
+    let _ = tell(home, s.jail, "PUT", "/serial", "{\"serial_out_path\":\"/log\",\"rate_limiter\":{\"size\":262144,\"refill_time\":60000}}")?
+    let _ = tell(home, s.jail, "PUT", "/actions", "{\"action_type\":\"InstanceStart\"}")?
+    pid
+}
+
+/// Loads a machine from saved memory. It stands still until `go_on`.
+pub fn load(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
+    let _ = tell(home, jail, "PUT", "/snapshot/load", "{\"snapshot_path\":\"/state\",\"mem_backend\":{\"backend_path\":\"/memory\",\"backend_type\":\"File\"},\"track_dirty_pages\":true}")?
+}
+
+pub fn go_on(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Resumed\"}")? }
+
+pub fn stand_still(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { let _ = tell(home, jail, "PATCH", "/vm", "{\"state\":\"Paused\"}")? }
+
+/// Does this machine stand still? Firecracker doesn't like to be told twice.
+pub fn stands_still(home: str, jail: str) -> bool needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { tell(home, jail, "GET", "/", "")?.contains("\"Paused\"") }
+
+/// Makes a machine look at its disks again: another file is behind them, or the same one grew.
+pub fn look_again(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { for d in ["system", "data"] { let _ = tell(home, jail, "PATCH", "/drives/$d", "{\"drive_id\":\"$d\",\"path_on_host\":\"/$d\"}")? } }
+
+/// Saves the memory of a machine that stands still, in its jail as `new-memory` and `new-state`. If a file of that name is there
+/// already, only what changed since the last time is written over it, unless `whole` asks for all of it.
+pub fn save(home: str, jail: str, whole: bool) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
+    let _ = tell(home, jail, "PUT", "/snapshot/create", "{\"snapshot_type\":\"${if whole { "Full" } else { "Diff" }}\",\"snapshot_path\":\"/new-state\",\"mem_file_path\":\"/new-memory\",\"sync_snapshot_files\":false}")?
+}

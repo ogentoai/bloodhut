@@ -1,0 +1,222 @@
+namespace hut.server
+
+// Names and certificates. Every sandbox has addresses of its own, so the server needs one certificate for all names below its domain,
+// and for that Let's Encrypt wants to read a word in DNS. Its owner points that one name at this server, once, and the server answers
+// for it itself. No key of a DNS provider is needed, and renewals work by themselves.
+// A domain that somebody brought can be given to this server as a whole. Then it also says where everything below it is.
+
+/// The domain of this server, without a port.
+pub fn our_name() -> str needs { Book } { let d = Book.set().domain ; d[..d.find(":") ?? d.len()].clone() }
+
+/// A part of the names in the world that this server knows best.
+pub struct Area {
+    pub zone: str
+    /// Who answers for it: this server, by one or two names.
+    pub servers: Vec<str>
+    /// What Let's Encrypt wants to read under the name that was asked for.
+    pub words: Vec<str> = []
+    /// Where everything in it is. 0 is nowhere.
+    pub at: u32 = 0
+}
+
+priv fn kept_words(key: str) -> Vec<str> needs { Book } { [w.clone() for w in (Book.get("acme", key) ?? "").split("\n") if w.len() > 0] }
+
+/// Under which name the proof for this domain is kept. One that somebody brought can point at a name below ours.
+pub fn proof_key(domain: str) -> str needs { Book } { if small(domain) == our_name() { small(domain) } else { std.text.join(small(domain).split("."), "-") } }
+
+/// What we know about a name. Nothing if somebody else answers for it.
+priv fn area_of(name: str, at: u32) -> Option<Area> needs { Book } {
+    let us = our_name()
+    let zone = "_acme-challenge.$us"
+    if name == zone || name.ends_with(".$zone") { return .Some(Area { words: kept_words(if name == zone { us.clone() } else { name[..name.len() - zone.len() - 1].clone() }), zone, servers: [us] }) }
+    let parts = name.split(".")
+    for i in 0..parts.len().saturating_sub(1) {
+        let d = std.text.join(parts.slice(i, parts.len()), ".")
+        if Book.get("domains", d) is .None { continue }
+        let proof = name == "_acme-challenge.$d"
+        return .Some(Area { words: if proof { kept_words(proof_key(d)) } else { [] }, at: if proof { 0 } else { at }, zone: d, servers: ["ns1.$us", "ns2.$us"] })
+    }
+    .None
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    for l in name.split(".") {
+        if l.len() == 0 { continue }
+        out.push_byte(l.len().to_u8())
+        out.push_str(l)
+    }
+    out.push_byte(0)
+}
+
+/// One record about the name that was asked for, which is at byte 12 of every message.
+priv fn push_record(mut out: std.bytes.Bytes, kind: u64, seconds: u64, data: [u8]) {
+    out.push_u16_be(0xc00c)
+    out.push_u16_be(kind.to_u16())
+    out.push_u16_be(1)
+    out.push_u32_be(seconds.to_u32())
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+}
+
+/// The answer to a question, as a message. The name in it is written exactly as it was asked, because some compare that.
+pub fn answer_name(raw: [u8], q: Question, area: Option<Area>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    let soa = std.bytes.Bytes.new()
+    let count: u64 = 0
+    if area is .Some(a) {
+        let all = q.kind == 255
+        if q.kind == 1 || all { if a.at != 0 {
+            let t = std.bytes.Bytes.new()
+            t.push_u32_be(a.at)
+            push_record(mut body, 1, 300, t)
+            count += 1
+        } }
+        if q.kind == 16 || all { for w in a.words {
+            let t = std.bytes.Bytes.new()
+            t.push_byte(std.num.min(w.len(), 255).to_u8())
+            t.push_str(clip(w, 255))
+            push_record(mut body, 16, 1, t)
+            count += 1
+        } }
+        push_name(mut soa, a.servers[0])
+        push_name(mut soa, "nobody.${a.servers[0]}")
+        for n in [1u32, 300, 300, 86_400, 1] { soa.push_u32_be(n) }
+        if q.name == a.zone {
+            if q.kind == 2 || all { for s in a.servers {
+                let t = std.bytes.Bytes.new()
+                push_name(mut t, s)
+                push_record(mut body, 2, 300, t)
+                count += 1
+            } }
+            if q.kind == 6 || all {
+                push_record(mut body, 6, 300, soa)
+                count += 1
+            }
+        }
+    }
+    // Who finds nothing is told for how long that holds, and that is one second.
+    let nothing = count == 0 && area is .Some(_)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw[..2])
+    // An answer, by who knows best. Somebody else's names are refused.
+    out.push_u16_be(if area is .Some(_) { 0x8400 } else { 0x8005 } | (raw[2] & 1).to_u16() << 8)
+    out.push_u16_be(1)
+    out.push_u16_be(count.to_u16())
+    out.push_u16_be(if nothing { 1 } else { 0 })
+    out.push_u16_be(0)
+    out.push_bytes(raw[12..q.end])
+    out.push_bytes(body)
+    if nothing && area is .Some(a) {
+        push_name(mut out, a.zone)
+        out.push_u16_be(6)
+        out.push_u16_be(1)
+        out.push_u32_be(1)
+        out.push_u16_be(soa.len().to_u16())
+        out.push_bytes(soa)
+    }
+    out
+}
+
+/// The address at which the outside finds this server. Nothing if it isn't known.
+pub fn own_address() -> str needs { Book, std.sys.Process } {
+    let a = Book.set().address
+    if a.len() > 0 { a } else { (shell("getent ahostsv4 ${sh("api.${our_name()}")} | cut -d' ' -f1 | sort -u | head -n 1") ?? "").trim() }
+}
+
+/// Answers questions for names, for as long as this server lives. Nothing happens here if port 53 is somebody else's.
+pub fn name_server() needs { World } {
+    if Book.set().dns.len() == 0 { return }
+    let here = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse(Book.set().dns) ?? std.sys.Ipv4Addr.from_bits(0), 53)
+    let .Ok(l) = try std.sys.Net.listen(here, std.sys.ListenOptions { backlog: 64 }) else {
+        note("Port 53 of ${Book.set().dns} is taken, so this server can't answer for names, and certificates can't be proven.")
+        return
+    }
+    defer std.sys.Net.close_quiet(move l)
+    let u = std.sys.Net.socket(.V4, .Datagram) ?? return
+    defer std.sys.Net.close_quiet(move u)
+    std.sys.Net.bind(u, here) ?? return
+    let .Some(ear) = (try std.sys.Poll.open()).ok() else { return }
+    std.sys.Net.set_nonblocking(l, true) ?? ()
+    std.sys.Net.set_nonblocking(u, true) ?? ()
+    for w in [(l.borrow().raw_fd(), 1u64), (u.borrow().raw_fd(), 2)] { std.sys.Poll.register(mut ear, w.0, std.sys.Token { raw: w.1 }, std.sys.Interest.of(.Readable)) ?? return }
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let at: u32 = 0
+    let looked: u64 = 0
+    while true {
+        if looked + 600 < now_s() {
+            looked = now_s()
+            at = (std.sys.Ipv4Addr.parse(own_address()) ?? std.sys.Ipv4Addr.from_bits(at)).bits()
+        }
+        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(10_000_000_000)) ?? 0
+        for _ in 0..64u64 {
+            buf.clear()
+            let .Ok(from) = try std.sys.Net.recv_from(u, mut buf, 4096) else { break }
+            if question(buf) is .Some(q) { let _ = try std.sys.Net.send_to(u, from.addr, answer_name(buf, q, area_of(q.name, at))) }
+        }
+        // Few come this way, and only for a moment. Whoever says nothing doesn't keep the others waiting.
+        for _ in 0..4u64 {
+            let .Ok(fd) = try std.sys.Net.accept(l) else { break }
+            let .Some(c) = Line.open(move fd) else { continue }
+            limit(c.fd.borrow().raw_fd(), 1, 1)
+            std.sys.Net.set_nonblocking(c.fd, false) ?? ()
+            while c.input.len() < 2 || c.input.len() < 2 + be16(c.input, 0) { if c.input.len() > 4096 || !c.more(100) { break } }
+            if c.input.len() > 2 && c.input.len() >= 2 + be16(c.input, 0) {
+                let raw = c.input.view_range(2, 2 + be16(c.input, 0)).to_vec()
+                if question(raw) is .Some(q) {
+                    let r = answer_name(raw, q, area_of(q.name, at))
+                    let out = std.bytes.Bytes.new()
+                    out.push_u16_be(r.len().to_u16())
+                    out.push_bytes(r)
+                    std.sys.Net.send(c.fd, out) ?? ()
+                }
+            }
+            c.close()
+        }
+    }
+}
+
+/// The program that gets certificates. The installer puts it there.
+priv fn certifier() -> str needs { Book } { "${Book.set().kit}/certificate" }
+
+pub fn certifies() -> bool needs { Book, std.sys.Fs } { std.sys.Fs.exists(certifier()) ?? false }
+
+/// Gets certificates for domains that people brought, one after the other, and lets go of those that are gone.
+pub fn certify_all() needs { World } {
+    // When each is asked for again, and how often it was in vain.
+    let again: Map<str, (u64, u64)> = Map.new()
+    while certifies() {
+        std.sys.Clock.sleep(std.time.millis(1000))
+        for name in Book.ids("gone") {
+            let _ = try shell("${sh(certifier())} drop ${sh(name)}")
+            Book.drop("gone", name)
+        }
+        for d in every<Domain>("domains") {
+            let (at, times) = again.lookup(d.name) ?? (0u64, 0u64)
+            if !d.active || d.certified > 0 || at > now_s() { continue }
+            match try shell("${sh(certifier())} ${sh(d.name)}") {
+                .Ok(_) => revise<Domain>("domains", d.name, { mut x => x.certified = now_s() })
+                .Err(e) => {
+                    // Something small can go wrong once. But Let's Encrypt stops listening to who asks in vain five times in an hour.
+                    let wait: u64 = if times == 0 { 60 } else if times == 1 { 300 } else if times == 2 { 900 } else { 3600 }
+                    again.insert(d.name.clone(), (now_s() + wait, times + 1))
+                    note("${d.name} has no certificate yet, and is asked for again in ${wait / 60} minutes: ${clip(e.why, 300)}")
+                }
+            }
+        }
+    }
+}
+
+test "answers about names" {
+    let raw = ask_name(9, "_ACME-challenge.boxes.dev", 16)
+    let q = question(raw) ?? return
+    let area = Area { zone: "_acme-challenge.boxes.dev", servers: ["boxes.dev"], words: ["word-1", "word-2"] }
+    let r = answer_name(raw, q, .Some(area.clone()))
+    let text = std.text.from_utf8_lossy(r)
+    assert be16(r, 0) == 9 && be16(r, 2) == 0x8500 && be16(r, 6) == 2 && text.contains("word-2") && text.contains("_ACME-challenge")
+    let n = answer_name(raw, q, .Some(Area { words: [], ..area.clone() }))
+    assert be16(n, 6) == 0 && be16(n, 8) == 1 && be16(answer_name(raw, q, .None), 2) & 15 == 5
+    let a = ask_name(3, "x1.acme.dev", 1)
+    let there = answer_name(a, question(a) ?? return, .Some(Area { zone: "acme.dev", servers: ["ns1.boxes.dev", "ns2.boxes.dev"], at: 0x01020304 }))
+    assert be16(there, 6) == 1 && there.view_of()[there.len() - 4..] == b"\x01\x02\x03\x04"
+}

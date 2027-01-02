@@ -1,0 +1,175 @@
+namespace hut.server
+
+pub const VERSION: str = "0.2.0"
+
+/// Why something can't be done: an HTTP status, a word for programs, and a sentence for people.
+pub struct Fault {
+    pub status: u64
+    pub code: str
+    pub why: str
+    /// What a machine said itself when it went wrong.
+    pub detail: str = ""
+}
+
+pub fn fault(status: u64, code: str, why: str) -> Fault { Fault { status, code: code.clone(), why: why.clone() } }
+
+pub fn bad(why: str) -> Fault { fault(400, "invalid_request", why) }
+
+pub fn later(why: str) -> Fault { fault(409, "try_again", why) }
+
+/// JSON, written out part by part, so that what is left out and what is null is always our own choice.
+pub struct Js { priv out: std.bytes.Bytes, priv any: bool }
+
+pub fn js() -> Js {
+    let j = Js { out: std.bytes.Bytes.new(), any: false }
+    j.out.push_byte('{')
+    j
+}
+
+priv fn Js.name(mut j: Js, key: str) {
+    if j.any { j.out.push_byte(',') }
+    j.any = true
+    std.json.push_str(mut j.out, key)
+    j.out.push_byte(':')
+}
+
+pub fn Js.s(mut j: Js, key: str, v: str) {
+    j.name(key)
+    std.json.push_str(mut j.out, v)
+}
+
+/// Text, or null where there is none.
+pub fn Js.so(mut j: Js, key: str, v: str) { if v.len() > 0 { j.s(key, v) } else { j.raw(key, "null") } }
+
+pub fn Js.n(mut j: Js, key: str, v: u64) {
+    j.name(key)
+    j.out.push_u64(v)
+}
+
+/// A number, or null where it is zero.
+pub fn Js.no(mut j: Js, key: str, v: u64) { if v > 0 { j.n(key, v) } else { j.raw(key, "null") } }
+
+pub fn Js.i(mut j: Js, key: str, v: i64) {
+    j.name(key)
+    j.out.push_i64(v)
+}
+
+pub fn Js.b(mut j: Js, key: str, v: bool) { j.raw(key, if v { "true" } else { "false" }) }
+
+/// Something that is JSON already.
+pub fn Js.raw(mut j: Js, key: str, v: str) {
+    j.name(key)
+    j.out.push_str(v)
+}
+
+pub fn Js.end(mut j: Js) -> str {
+    j.out.push_byte('}')
+    std.text.from_utf8_lossy(j.out.view_of())
+}
+
+pub fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+pub fn quoted(items: Vec<str>) -> str { list([std.json.encode(x) for x in items]) }
+
+pub fn now_s() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// In small letters, and a text of its own.
+pub fn small(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for ch in std.bytes.of_str(s) { out.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// As in 2027-01-01T22:33:51.123Z
+pub fn iso(ms: u64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: std.num.min(ms, LAST * 1000).to_i64() * 1_000_000 })
+    let m = ms % 1000
+    "${std.time.format_date(t.date)}T${two(t.time.hour.to_u64())}:${two(t.time.minute.to_u64())}:${two(t.time.second.to_u64())}.${if m < 10 { "00" } else if m < 100 { "0" } else { "" }}${m}Z"
+}
+
+pub fn day_of(s: u64) -> str { std.time.format_date(std.time.utc(std.time.Timestamp { ns: std.num.min(s, LAST).to_i64() * 1_000_000_000 }).date) }
+
+/// A name that nobody can guess, of small letters and digits. It is also part of an address, so it begins with a letter or digit.
+pub fn word_of(n: u64) -> str needs { std.sys.Random } {
+    let out = ""
+    while out.len() < n {
+        for b in std.sys.Random.bytes(n * 2) ?? [] {
+            // 252 is the last multiple of 36 that fits, so every letter is as likely as any other.
+            if b >= 252 || out.len() >= n { continue }
+            let i = (b % 36).to_u64()
+            out.push("abcdefghijklmnopqrstuvwxyz0123456789"[i..i + 1])
+        }
+    }
+    out
+}
+
+pub fn hex_of(n: u64) -> str needs { std.sys.Random } { std.enc.hex_str(std.sys.Random.bytes(n) ?? []) }
+
+pub fn digest(s: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s))) }
+
+pub fn signed(key: str, what: str) -> str { std.enc.hex_str(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(what))) }
+
+pub fn same(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+pub fn is_word(s: str, extra: str) -> bool {
+    if s.len() == 0 { return false }
+    for ch in std.bytes.of_str(s) {
+        let ok = ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9'
+        for e in std.bytes.of_str(extra) { if ch == e { ok = true } }
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn one_of(s: str, words: Vec<str>) -> bool { words.contains(s) }
+
+pub fn clip(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { s[..s.floor_char_boundary(n)].clone() } }
+
+/// What lies between two places of a text. What is past its end isn't there, and no letter is cut in two: Blood ends the whole program
+/// over that, and much of what we cut was written by somebody else.
+pub fn piece(s: str, from: u64, to: u64) -> str {
+    let a = s.floor_char_boundary(std.num.min(from, s.len()))
+    let b = s.floor_char_boundary(std.num.min(to, s.len()))
+    if a < b { s[a..b].clone() } else { "" }
+}
+
+/// No number that comes from outside gets larger than this, so that we can count on with it: Blood ends the whole program when a number
+/// no longer fits.
+pub const VAST: u64 = 1 << 50
+
+/// A number as somebody else wrote it, in digits and nothing else.
+pub fn amount(s: str) -> Option<u64> { if is_number(s) { .Some(std.num.min(std.num.parse_u64(s) ?? VAST, VAST)) } else { .None } }
+
+/// The last second that we can write as a date, in the year 2255.
+pub const LAST: u64 = 9_000_000_000
+
+/// One line of text for the log of this program.
+pub fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+test "json by hand" {
+    let j = js()
+    j.s("a", "x\"y")
+    j.so("b", "")
+    j.n("c", 7)
+    j.b("d", true)
+    j.raw("e", list(["1", "2"]))
+    assert j.end() == "{\"a\":\"x\\\"y\",\"b\":null,\"c\":7,\"d\":true,\"e\":[1,2]}"
+    assert iso(1_798_842_831_007) == "2027-01-01T22:33:51.007Z"
+    assert is_word("ab-1", "-") && !is_word("Ab", "") && !is_word("", "")
+}
+
+test "what others write is cut and counted with care" {
+    assert piece("équipe", 0, 1) == "" && piece("équipe", 0, 2) == "é" && piece("équipe", 1, 3) == "éq" && piece("ab", 1, 9) == "b" && piece("ab", 7, 9) == ""
+    assert amount("12") == .Some(12) && amount("99999999999999999999999") == .Some(VAST) && amount("-1") is .None && amount("") is .None && amount("1_0") is .None
+    assert day_of(std.u64.MAX) == "2255-03-14" && iso(std.u64.MAX).starts_with("2255-") && from_day("9999-12-31") <= LAST && from_day("9999-12-31") > 8_000_000_000 && from_day("0001-01-01") == 0
+}
+
+pub fn is_number(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for ch in std.bytes.of_str(s) { if ch < '0' || ch > '9' { return false } }
+    true
+}

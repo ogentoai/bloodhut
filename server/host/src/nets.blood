@@ -1,0 +1,204 @@
+namespace hut.server
+
+// Every machine has a network namespace of its own, with the same two addresses in it: 172.30.0.1 for us and 172.30.0.2 for the
+// machine. So a machine that was copied with its memory finds everything where it was. Between that namespace and the server is
+// a pair of addresses that no other machine has.
+
+/// So many machines can have a network at the same time.
+pub const SLOTS: u64 = 4000
+
+/// Addresses that are not the internet. No machine ever reaches them.
+pub const PRIVATE: str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4"
+
+pub shareable service Nets {
+    /// A network that nobody has used.
+    fn take() -> u64 fails { Silent }
+    /// This one isn't needed any more. It is taken apart later.
+    fn give(slot: u64)
+    /// Somebody has this one since before we began.
+    fn claim(slot: u64)
+    /// Makes one ahead of time, or takes one apart. False if there was nothing to do.
+    fn tend(ready: u64) -> bool
+}
+
+priv struct Lanes {
+    used: Set<u64> = Set.new()
+    ready: Vec<u64> = []
+    rubbish: Vec<u64> = []
+    last: u64 = 0
+}
+
+priv fn lanes() -> Shared<Mutex<Lanes>> { std.sync.Shared.new_mutex<Lanes>(Lanes {}) }
+
+/// Our side of the pair between the server and this network, and the other.
+pub fn sides(net: str, slot: u64) -> (str, str) {
+    let n = slot * 4
+    ("$net.${n / 256}.${n % 256 + 1}", "$net.${n / 256}.${n % 256 + 2}")
+}
+
+/// The user that the process of this machine runs as. Each has its own.
+pub fn user_of(slot: u64) -> u64 { 300_000 + slot }
+
+pub layer Nets.Here: Nets needs { Book, std.sys.Process } {
+    let book: Shared<Mutex<Lanes>> = lanes()
+
+    fn take() -> u64 fails { Silent } {
+        let found = std.sync.Shared.with_mutex(book, { mut b => if b.ready.is_empty() { Option<u64>.None } else { Option.Some(b.ready.pop() ?? 0) } })
+        if found is .Some(s) { return s }
+        let s = number(book)?
+        build(Book.set().net, s) catch { Silent { why } => {
+            std.sync.Shared.with_mutex(book, { mut b => b.rubbish.push(s) })
+            fail silent(why)
+        } }
+        s
+    }
+    fn give(slot: u64) { std.sync.Shared.with_mutex(book, { mut b => b.rubbish.push(slot) }) }
+    fn claim(slot: u64) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.used.insert(slot) } }) }
+    fn tend(ready: u64) -> bool {
+        let old = std.sync.Shared.with_mutex(book, { mut b => if b.rubbish.is_empty() { Option<u64>.None } else { Option.Some(b.rubbish.pop() ?? 0) } })
+        if old is .Some(s) {
+            let _ = try shell("ip netns del hut$s; ip link del hv$s 2> /dev/null; rm -f /run/netns/hut$s; true")
+            std.sync.Shared.with_mutex(book, { mut b => { let _ = b.used.remove(s) } })
+            return true
+        }
+        if std.sync.Shared.with_mutex(book, { b => b.ready.len() }) >= ready { return false }
+        let r = try ahead(book, Book.set().net)
+        r is .Ok(_)
+    }
+}
+
+priv fn ahead(book: Shared<Mutex<Lanes>>, net: str) needs { std.sys.Process } fails { Silent } {
+    let s = number(book)?
+    build(net, s) catch { Silent { why } => {
+        std.sync.Shared.with_mutex(book, { mut b => b.rubbish.push(s) })
+        fail silent(why)
+    } }
+    std.sync.Shared.with_mutex(book, { mut b => b.ready.insert(0, s) ?? () })
+}
+
+/// A number that nobody has. Numbers go round, so that one that was just given back rests for a while.
+priv fn number(book: Shared<Mutex<Lanes>>) -> u64 fails { Silent } {
+    let n = std.sync.Shared.with_mutex(book, { mut b =>
+        let found: Option<u64> = .None
+        for i in 0..SLOTS {
+            let s = (b.last + 1 + i) % SLOTS
+            if b.used.contains(s) { continue }
+            let _ = b.used.insert(s)
+            b.last = s
+            found = .Some(s)
+            break
+        }
+        found
+    })
+    n ?? fail silent("All networks of this server are in use.")
+}
+
+priv fn build(net: str, s: u64) needs { std.sys.Process } fails { Silent } {
+    let (ours, theirs) = sides(net, s)
+    let id = user_of(s)
+    let n = "ip -n hut$s"
+    let _ = shell("set -e
+ip netns del hut$s 2> /dev/null || true; ip link del hv$s 2> /dev/null || true
+ip netns add hut$s
+ip link add hv$s type veth peer name veth0 netns hut$s
+ip addr add $ours/30 dev hv$s; ip link set hv$s up
+$n addr add $theirs/30 dev veth0; $n link set veth0 up; $n link set lo up; $n route add default via $ours
+$n tuntap add tap0 mode tap user $id group $id; $n link set tap0 address 06:00:ac:1e:00:01; $n addr add 172.30.0.1/30 dev tap0; $n link set tap0 up
+ip netns exec hut$s sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward; echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6; nft -f -' <<'END'
+${rules(.Open)}
+END")?
+}
+
+/// Where a machine may go.
+pub enum Way {
+    /// The whole internet.
+    Open
+    Shut
+    /// Only these addresses. What needs more thought than that goes to `egress`, which listens in this namespace: every question for
+    /// a name (`names`), and HTTPS (`sites`), also plain HTTP (`web`), or everything that is TCP (`all_tcp`). With `rest` all else is
+    /// open, but for what would go around `egress`.
+    Some { addresses: Vec<str>, names: bool, sites: bool, web: bool, all_tcp: bool, rest: bool }
+}
+
+/// The rules in the namespace of a machine. What they don't allow any more is cut off, also when it was open already.
+pub fn rules(w: Way) -> str {
+    let go = match w {
+        .Open => "iifname \"tap0\" ip daddr @private goto no\n    iifname \"tap0\" tcp dport 25 goto no\n    iifname \"tap0\" accept"
+        .Shut => "iifname \"tap0\" goto no"
+        .Some { addresses, all_tcp, rest, .. } => "iifname \"tap0\" ip daddr @private goto no\n    iifname \"tap0\" tcp dport 25 goto no${if addresses.len() > 0 && !all_tcp { "\n    iifname \"tap0\" ip daddr { ${std.text.join(addresses, ", ")} } accept" } else { "" }}${if rest { "\n    iifname \"tap0\" udp dport ${if all_tcp { "!= 53" } else { "443" }} goto no\n    iifname \"tap0\" accept" } else { "" }}\n    iifname \"tap0\" goto no"
+    }
+    let turn = match w {
+        .Some { names, sites, all_tcp, web, .. } => {
+            let out = ""
+            // Everything that looks up a name asks us, whatever server it wanted to ask.
+            if names { out.push("iifname \"tap0\" udp dport 53 redirect to :5353\n    iifname \"tap0\" tcp dport 53 redirect to :5353\n    ") }
+            if all_tcp { out.push("iifname \"tap0\" ip protocol tcp ip daddr != @private redirect to :5354") } else if sites { out.push("iifname \"tap0\" tcp dport ${if web { "{ 80, 443 }" } else { "443" }} ip daddr != @private redirect to :5354") }
+            out
+        }
+        _ => ""
+    }
+    "table ip hut
+delete table ip hut
+table ip hut {
+  set private { type ipv4_addr; flags interval; elements = { $PRIVATE } }
+  # Said at once and clearly, so that programs don't wait for nothing, and what was open already is cut off.
+  chain no { meta l4proto tcp reject with tcp reset; reject with icmp type admin-prohibited; }
+  chain turn { type nat hook prerouting priority dstnat; policy accept;
+    $turn
+  }
+  chain leave { type nat hook postrouting priority srcnat; policy accept; oifname \"veth0\" masquerade; }
+  chain pass { type filter hook forward priority filter; policy drop;
+    iifname \"veth0\" ct state established,related accept
+    $go
+  }
+  chain us { type filter hook input priority filter; policy drop;
+    iifname \"lo\" accept
+    ct state established,related accept
+    iifname \"tap0\" udp dport 5353 accept
+    iifname \"tap0\" tcp dport { 5353, 5354 } accept
+    iifname \"tap0\" icmp type echo-request accept
+    iifname \"tap0\" goto no
+  }
+  chain ours { type filter hook output priority filter; policy accept; oifname \"veth0\" ip daddr @private ip daddr != 127.0.0.0/8 reject; }
+}"
+}
+
+pub fn lay_rules(slot: u64, w: Way) needs { std.sys.Process } fails { Silent } {
+    let _ = shell("ip netns exec hut$slot nft -f - <<'END'\n${rules(w)}\nEND")?
+}
+
+/// The rules of the server itself: what comes from machines goes out to the internet, and nowhere else.
+pub fn ground(net: str) needs { std.sys.Process } fails { Silent } {
+    let _ = shell("set -e
+modprobe -a tun veth nf_tables nft_chain_nat nft_masq nft_redir nft_reject_ipv4 2> /dev/null || true
+echo 1 > /proc/sys/net/ipv4/ip_forward
+nft -f - <<'END'
+table inet bloodhut
+delete table inet bloodhut
+table inet bloodhut {
+  set private { type ipv4_addr; flags interval; elements = { $PRIVATE } }
+  chain pass { type filter hook forward priority -10; policy accept;
+    iifname \"hv*\" ip daddr @private drop
+    iifname \"hv*\" meta nfproto ipv6 drop
+  }
+  chain us { type filter hook input priority -10; policy accept;
+    iifname != \"hv*\" accept
+    ct state established,related accept
+    fib daddr type local tcp dport { 80, 443 } ip daddr != @private accept
+    drop
+  }
+  chain leave { type nat hook postrouting priority srcnat; policy accept; ip saddr $net.0.0/16 oifname != \"hv*\" masquerade; }
+}
+END
+# Docker and some firewalls refuse what they don't know. A rule of ours before theirs lets machines through.
+if command -v iptables > /dev/null && iptables -S FORWARD 2> /dev/null | grep -q -- '-P FORWARD DROP'; then
+  for d in -i -o; do iptables -C FORWARD $$d hv+ -j ACCEPT 2> /dev/null || iptables -I FORWARD $$d hv+ -j ACCEPT; done
+fi")?
+}
+
+test "addresses" {
+    assert sides("10.213", 0) == ("10.213.0.1", "10.213.0.2") && sides("10.213", 64) == ("10.213.1.1", "10.213.1.2")
+    assert sides("10.213", SLOTS - 1).0 == "10.213.62.125"
+    assert rules(.Shut).contains("iifname \"tap0\" goto no") && !rules(.Open).contains("redirect")
+    assert rules(.Some { addresses: ["1.2.3.0/24"], names: true, sites: true, all_tcp: false, web: false, rest: false }).contains("tcp dport 443 ip daddr != @private redirect to :5354")
+}

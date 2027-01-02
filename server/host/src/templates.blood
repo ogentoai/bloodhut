@@ -1,0 +1,631 @@
+namespace hut.server
+
+// Images become disks in a machine of our own with Docker in it, the builder. So a Dockerfile of somebody else never runs on the
+// server itself, and neither does anything that reads what came out of it.
+
+/// A Dockerfile that is being made into a template.
+@derive(std.Json)
+pub struct Build {
+    pub id: str
+    pub home: str
+    pub name: str
+    pub size: u64
+    pub port: u64 = 0
+    pub about: str = ""
+    /// created, building, ingesting, succeeded or failed
+    pub status: str
+    pub token: str
+    pub created: u64
+    pub started: u64 = 0
+    pub finished: u64 = 0
+    pub code: str = ""
+    pub why: str = ""
+    pub revision: u64 = 0
+    pub digest: str = ""
+    /// Passwords for this one build, until it begins.
+    pub secrets: Map<str, str> = Map.new()
+    pub logins: Map<str, str> = Map.new()
+    /// An image to fetch instead of a Dockerfile.
+    pub ref_: str = ""
+    pub entrypoint: Vec<str> = []
+    pub system: bool = false
+}
+
+pub const BUILDER: str = "hut-builder"
+
+priv fn build_at(id: str) -> str needs { Book } { "${Book.home()}/builds/$id" }
+
+/// A template as Agent37 shows it.
+pub fn show_template(t: Template, one: bool, home: str, r_: Option<Revision>) -> str {
+    let ours = t.home == "system"
+    let .Some(r) = (if r_ is .Some(_) { r_ } else { t.newest() }) else { return "{}" }
+    let j = js()
+    j.s("name", if home != t.home && !ours { "${t.home}/${t.name}" } else { t.name.clone() })
+    j.s("scope", if ours { "system" } else { "workspace" })
+    if !ours { j.s("status", "ready") }
+    if r.snapshot.len() > 0 { j.s("mode", r.mode) }
+    if ours { j.raw("revision", "null") } else { j.n("revision", r.n) }
+    j.raw("agents", "[]")
+    if one && !ours {
+        let all: Vec<str> = []
+        let i = t.revisions.len()
+        while i > 0 {
+            i -= 1
+            let x = t.revisions[i].clone()
+            if x.gone { continue }
+            let v = js()
+            v.n("revision", x.n)
+            v.so("image_digest", x.image.digest)
+            v.n("created", x.created)
+            v.so("snapshot_id", x.snapshot)
+            v.no("size_bytes", if x.snapshot.len() > 0 { x.bytes } else { 0 })
+            v.so("mode", x.mode)
+            all.push(v.end())
+        }
+        j.raw("revisions", list(all))
+    }
+    if r.image.ref_.len() > 0 { j.s("image_ref", r.image.ref_) }
+    if !ours && r.image.digest.len() > 0 { j.s("image_digest", r.image.digest) }
+    j.so("description", t.description)
+    j.no("default_port", t.port)
+    if !ours { j.raw("entrypoint", if t.entrypoint.len() > 0 { quoted(t.entrypoint) } else { "null" }) }
+    if !ours { j.b("public", t.public) }
+    j.no("created", if ours { 0 } else { t.created })
+    j.no("updated", if ours { 0 } else { t.updated })
+    j.end()
+}
+
+pub fn templates(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    if n == 2 && m == "GET" {
+        let all = every<Template>(TEMPLATES)
+        let out: Vec<str> = []
+        for t in all { if t.home == "system" && t.name != BUILDER && (t.alias.len() > 0 || !t.name.starts_with("hut-")) {
+            let real = if t.alias.len() > 0 { find<Template>(TEMPLATES, "system/${t.alias}") } else { Option.Some(t.clone()) }
+            if real is .Some(x) { out.push(show_template(Template { name: t.name.clone(), ..x.clone() }, false, w.home, .None)) }
+        } }
+        for t in all { if t.home == w.home && t.newest() is .Some(_) { out.push(show_template(t, false, w.home, .None)) } }
+        return reply(200, "{\"data\":${list(out)}}")
+    }
+    if n == 2 && m == "POST" {
+        let q = wish(l.body(a, 65536)?)?
+        let name = q.text("name", "name must be a string.")? ?? fail bad("name is required.")
+        if name.starts_with("agent37-") || name.starts_with("hut-") { fail bad("Names that begin with agent37- are reserved for system templates.") }
+        if !template_name(name) { fail bad("name must be 2 to 63 characters: lowercase letters, digits, and hyphens, starting with a letter.") }
+        if find<Template>(TEMPLATES, "${w.home}/$name") is .Some(t) && t.newest() is .Some(_) { fail fault(409, "template_conflict", "A template named \"$name\" already exists.") }
+        let ref_ = q.text("image_ref", "image_ref must be a string.")? ?? fail bad("image_ref is required. To build a Dockerfile, use POST /v1/template-builds.")
+        let t = import_image(w.home, name, ref_, login_of(q, ref_)?, q.text("description", "description must be a string.")? ?? "", port_of(q)?, entry(q)?)?
+        if q.flag("public", "public must be a boolean.")? is .Some(p) { t.public = p }
+        keep(TEMPLATES, "${w.home}/$name", t)
+        return reply(201, show_template(t, true, w.home, .None))
+    }
+    if n != 3 { fail fault(404, "not_found", "Resource not found.") }
+    let want = a.parts[2].clone()
+    let missing = fault(404, "not_found", "Template not found.")
+    if m == "GET" {
+        let (t, r) = pick(w.home, want) catch { Fault { .. } => fail missing }
+        return reply(200, show_template(Template { name: want[..want.find("@") ?? want.len()].clone(), ..t.clone() }, true, w.home, .Some(r)))
+    }
+    if find<Template>(TEMPLATES, "system/$want") is .Some(_) { fail fault(403, "forbidden", "System templates are read-only.") }
+    let t = find<Template>(TEMPLATES, "${w.home}/$want") ?? fail missing
+    if m == "DELETE" {
+        Book.drop(TEMPLATES, "${w.home}/$want")
+        for r in t.revisions { drop_image(r.image.disk) }
+        return reply(200, "{\"name\":${std.json.encode(want)},\"deleted\":true}")
+    }
+    if m != "PATCH" { return Reply { status: 405, kind: "text/plain", body: [] } }
+    let q = wish(l.body(a, 65536)?)?
+    if q.keys().len() == 0 { fail bad("Provide at least one of name, image_ref, description, default_port, entrypoint, or public to update.") }
+    if q.says("description") { t.description = q.text("description", "description must be a string.")? ?? "" }
+    if q.says("default_port") { t.port = port_of(q)? }
+    if q.flag("public", "public must be a boolean.")? is .Some(p) {
+        for r in t.revisions { if p && r.snapshot.len() > 0 && !r.gone { fail bad("A template that holds a snapshot can't be public.") } }
+        t.public = p
+    }
+    let now = now_s()
+    if q.says("entrypoint") {
+        let e = entry(q)?
+        if e != t.entrypoint && t.newest() is .Some(r) {
+            t.entrypoint = e.clone()
+            t.revisions.push(Revision { n: last_number(t) + 1, created: now, image: Image { ..r.image.clone() }, ..r.clone() })
+        }
+    }
+    if q.text("image_ref", "image_ref must be a string.")? is .Some(ref_) {
+        let same_ = if t.newest() is .Some(r) { r.image.ref_ == ref_ } else { false }
+        if !same_ {
+            let new = import_image(w.home, t.name, ref_, login_of(q, ref_)?, t.description, t.port, t.entrypoint)?
+            t.revisions = new.revisions.clone()
+        }
+    }
+    t.updated = now
+    if q.text("name", "name must be a string.")? is .Some(name) && name != t.name {
+        if !template_name(name) { fail bad("name must be 2 to 63 characters: lowercase letters, digits, and hyphens, starting with a letter.") }
+        if Book.get(TEMPLATES, "${w.home}/$name") is .Some(_) { fail fault(409, "template_conflict", "A template named \"$name\" already exists.") }
+        Book.drop(TEMPLATES, "${w.home}/${t.name}")
+        t.name = name
+    }
+    keep(TEMPLATES, "${w.home}/${t.name}", t)
+    reply(200, show_template(t, true, w.home, .None))
+}
+
+priv fn last_number(t: Template) -> u64 {
+    let n: u64 = 0
+    for r in t.revisions { n = std.num.max(n, r.n) }
+    n
+}
+
+priv fn port_of(q: Wish) -> u64 fails { Fault } {
+    let why = "default_port must be an integer between 1 and 65535."
+    let n = q.whole("default_port", 1, 65535, why)? ?? 0
+    if n == 22022 || n == 22023 { fail bad("default_port $n is reserved.") }
+    n
+}
+
+priv fn entry(q: Wish) -> Vec<str> fails { Fault } {
+    let why = "entrypoint must be a non-empty array of non-empty strings."
+    let e = q.texts("entrypoint", why)? ?? []
+    if q.has("entrypoint") && e.len() == 0 { fail bad(why) }
+    for x in e { if x.len() == 0 || x.contains("\0") { fail bad(why) } }
+    e
+}
+
+/// The login for a registry, as Docker keeps it.
+priv fn login_of(q: Wish, ref_: str) -> Map<str, str> fails { Fault } {
+    let out: Map<str, str> = Map.new()
+    if q.get("registry_auth") is .Some(v) {
+        let u = if v.get_view("username") is .Some(x) { x.as_str() ?? "" } else { "" }
+        let p = if v.get_view("password") is .Some(x) { x.as_str() ?? "" } else { "" }
+        if u.len() == 0 || p.len() == 0 { fail bad("registry_auth must be { \"username\", \"password\" }.") }
+        out.insert(registry_of(ref_), std.enc.base64_str(std.bytes.of_str("$u:$p"), .Standard))
+    }
+    out
+}
+
+/// Where an image comes from. Docker Hub has a name of its own for logins.
+priv fn registry_of(ref_: str) -> str {
+    let first = ref_.split("/")[0].clone()
+    if !ref_.contains("/") || !first.contains(".") && !first.contains(":") && first != "localhost" || first == "docker.io" { "https://index.docker.io/v1/" } else { first }
+}
+
+/// An image that nobody uses any more goes. Sandboxes have copies of their own.
+pub fn drop_image(disk: str) needs { World } {
+    for t in every<Template>(TEMPLATES) { for r in t.revisions { if r.image.disk == disk && !r.gone { return } } }
+    // An update to what it has now would need it, but that one reads the template, which is gone too.
+    if disk.len() > 0 && disk.contains("/") { std.sys.Fs.remove_tree(image_at(disk)) ?? () }
+}
+
+priv fn show_build(b: Build, more: Option<(u64, str)>) -> str {
+    let j = js()
+    j.s("id", b.id)
+    j.s("name", b.name)
+    j.s("status", b.status)
+    if b.code.len() > 0 {
+        let e = js()
+        e.s("code", b.code)
+        e.s("message", b.why)
+        j.raw("error", e.end())
+    } else { j.raw("error", "null") }
+    if b.status == "succeeded" {
+        let t = js()
+        t.s("name", b.name)
+        t.n("revision", b.revision)
+        t.s("image_digest", b.digest)
+        j.raw("template", t.end())
+    } else { j.raw("template", "null") }
+    j.n("created", b.created)
+    j.no("started", b.started)
+    j.no("finished", b.finished)
+    if more is .Some(m) {
+        j.n("offset", m.0)
+        j.s("data", m.1)
+    }
+    j.end()
+}
+
+/// The most that a build may bring along.
+priv const MOST: u64 = 1_000_000_000
+
+pub fn builds(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    if n == 2 && m == "POST" {
+        let q = wish(l.body(a, 65536)?)?
+        let name = q.text("name", "name must be a string.")? ?? fail bad("name is required.")
+        if !template_name(name) { fail bad("name must be 2 to 63 characters: lowercase letters, digits, and hyphens, starting with a letter.") }
+        let why = "size_bytes must be an integer between 1 and 1000000000."
+        let size = q.whole("size_bytes", 1, MOST, why)? ?? fail bad(why)
+        let waiting: u64 = 0
+        for x in every<Build>("builds") { if x.home == w.home && x.status == "created" { waiting += 1 } }
+        if waiting >= 20 { fail fault(409, "build_conflict", "Twenty builds of this workspace wait for their files or for their start. Start one first.") }
+        if is_full() { fail fault(409, "capacity_unavailable", DISK_FULL) }
+        let b = Build { id: "tb_${hex_of(10)}", home: w.home.clone(), name, size, port: port_of(q)?, about: q.text("description", "description must be a string.")? ?? "", status: "created", token: hex_of(24), created: now_s() }
+        std.sys.Fs.make_dir_all(build_at(b.id)) ?? fail fault(500, "internal_error", "There is no room for the build.")
+        keep("builds", b.id, b)
+        let s = Book.set()
+        let j = js()
+        j.s("id", b.id)
+        j.s("name", b.name)
+        j.s("status", b.status)
+        j.s("upload_url", "${s.scheme}://api.${s.domain}/v1/uploads/${b.id}/${b.token}")
+        j.n("expires_at", b.created + 3600)
+        j.n("max_bytes", MOST)
+        j.n("created", b.created)
+        return reply(201, j.end())
+    }
+    if n < 3 { fail fault(404, "not_found", "Resource not found.") }
+    let b = find<Build>("builds", a.parts[2]) ?? fail fault(404, "not_found", "Build not found.")
+    if b.home != w.home { fail fault(404, "not_found", "Build not found.") }
+    if n == 3 && m == "GET" { return reply(200, show_build(b, .None)) }
+    if n == 4 && a.parts[3] == "logs" && m == "GET" {
+        let from = amount(a.q("offset") ?? "0") ?? fail bad("offset must be a non-negative integer.")
+        let all = std.sys.Fs.read("${build_at(b.id)}/log") ?? []
+        let to = std.num.min(all.len(), from + 1_000_000)
+        let text = if from < to { std.text.from_utf8_lossy(all.view_of()[from..to]) } else { "" }
+        return reply(200, show_build(b, .Some((std.num.max(from, to), text))))
+    }
+    if n == 4 && a.parts[3] == "start" && m == "POST" {
+        let q = wish(l.body(a, 1 << 20)?)?
+        if b.status != "created" { fail fault(409, "build_conflict", "This build has already started.") }
+        if !(std.sys.Fs.exists("${build_at(b.id)}/context") ?? false) { fail bad("The build context has not been uploaded yet.") }
+        let running: u64 = 0
+        for x in every<Build>("builds") { if x.home == w.home && (x.status == "building" || x.status == "ingesting") { running += 1 } }
+        if running >= 10 { fail fault(409, "build_conflict", "Ten builds are already running in this workspace.") }
+        if q.get("secrets") is .Some(v) {
+            if !v.is_object() || v.len() > 32 { fail bad("secrets must be an object of up to 32 values.") }
+            for s in members(v) {
+                if s.0.len() == 0 || s.0.len() > 64 || !is_word(small(s.0), "_.-") { fail bad("secrets: \"${clip(s.0, 60)}\" is not a valid id.") }
+                b.secrets.insert(s.0.clone(), s.1.as_str() ?? fail bad("secrets: the value of ${s.0} must be a string."))
+            }
+        }
+        if q.get("registry_auth") is .Some(v) {
+            if !v.is_object() || v.len() > 8 { fail bad("registry_auth must be an object of up to 8 registries.") }
+            for r in members(v) {
+                let u = if r.1.get_view("username") is .Some(x) { x.as_str() ?? "" } else { "" }
+                let p = if r.1.get_view("password") is .Some(x) { x.as_str() ?? "" } else { "" }
+                if u.len() == 0 || p.len() == 0 { fail bad("registry_auth: ${r.0} needs a username and a password.") }
+                b.logins.insert(registry_of("${r.0}/x"), std.enc.base64_str(std.bytes.of_str("$u:$p"), .Standard))
+            }
+        }
+        b.status = "building"
+        b.started = now_s()
+        keep("builds", b.id, b)
+        return reply(200, show_build(b, .None))
+    }
+    fail fault(404, "not_found", "Resource not found.")
+}
+
+/// Takes the files of a build. Whoever knows the address may send them, once an hour at most has passed.
+pub fn upload(mut l: Line, a: Ask) -> Result<Reply, Fault> needs { World } {
+    try {
+        let gone = fault(403, "forbidden", "This upload address is not valid any more.")
+        let b = find<Build>("builds", a.parts[2]) ?? fail gone
+        if !same(b.token, a.parts[3]) || b.status != "created" || b.created + 3600 < now_s() { fail gone }
+        if crowded(b.home) { fail fault(429, "rate_limited", "Too many requests of this workspace are going on at the same time. Retry in a second.") }
+        Now.enter("@hands ${b.home}")
+        defer Now.leave("@hands ${b.home}")
+        let at = "${build_at(b.id)}/context"
+        let fd = std.sys.Fs.open("$at.part", .Truncate) ?? fail fault(500, "internal_error", "There is no room for the build.")
+        let n = try l.pour(a, MOST, { piece => (try std.sys.Fs.write_all(fd, piece)).is_ok() })
+        std.sys.Fs.close_quiet(move fd)
+        let size = n?
+        if size != b.size { fail bad("The upload has $size bytes, and the build was made for ${b.size}.") }
+        std.sys.Fs.rename("$at.part", at) ?? fail fault(500, "internal_error", "There is no room for the build.")
+        reply(200, "{}")
+    }
+}
+
+/// Fetches an image from a registry, and waits until it is a template.
+pub fn import_image(home: str, name: str, ref_: str, logins: Map<str, str>, about: str, port: u64, entrypoint: Vec<str>) -> Template needs { World } fails { Fault } {
+    if ref_.len() > 255 || ref_.contains(" ") || ref_.contains("'") || ref_.contains("\n") || ref_.starts_with("-") || ref_.len() < 3 { fail bad("image_ref is not a valid image reference.") }
+    let b = Build { id: "tb_${hex_of(10)}", home: home.clone(), name: name.clone(), size: 0, port, about: about.clone(), status: "building", token: "", created: now_s(), started: now_s(), ref_: ref_.clone(), logins: logins.clone(), entrypoint: entrypoint.clone(), system: home == "system" }
+    std.sys.Fs.make_dir_all(build_at(b.id)) ?? fail fault(500, "internal_error", "There is no room for the image.")
+    wait_for_build(b)?
+}
+
+/// Builds a folder of this server that has a Dockerfile in it. Only its owner can ask for that.
+pub fn build_folder(name: str, folder: str, about: str, port: u64) -> Template needs { World } fails { Fault } {
+    let b = Build { id: "tb_${hex_of(10)}", home: "system", name: name.clone(), size: 0, port, about: about.clone(), status: "building", token: "", created: now_s(), started: now_s(), system: true }
+    std.sys.Fs.make_dir_all(build_at(b.id)) ?? fail fault(500, "internal_error", "There is no room for the image.")
+    let _ = shell("[ -f ${sh(folder)}/Dockerfile ] || { echo 'There is no Dockerfile in this folder.' >&2; exit 1; }; tar czf ${sh(build_at(b.id))}/context -C ${sh(folder)} .") catch { Silent { why } => fail bad(why) }
+    wait_for_build(b)?
+}
+
+/// Hands a build to the builder, and waits until it is a template.
+priv fn wait_for_build(b: Build) -> Template needs { World } fails { Fault } {
+    let home = b.home.clone()
+    let name = b.name.clone()
+    keep("builds", b.id, b)
+    let until = now_ms() + 2_700_000
+    while now_ms() < until {
+        std.sys.Clock.sleep(std.time.millis(200))
+        let x = find<Build>("builds", b.id) ?? break
+        if x.status == "failed" { fail fault(if x.code == "image_too_large" || x.code == "invalid_request" { 400 } else { 502 }, x.code, x.why) }
+        if x.status == "succeeded" { return find<Template>(TEMPLATES, "$home/$name") ?? break }
+    }
+    fail fault(502, "image_ingest_failed", "The image took too long to copy.")
+}
+
+/// The builder comes with the server, and is a template like any other. Another one in the kit takes its place.
+pub fn know_builder() needs { World } fails { Silent } {
+    let at = "${Book.set().kit}/builder.disk"
+    let s = std.sys.Fs.stat(at) ?? fail silent("$at isn't there, so this server can't make templates.")
+    let disk = "system/builder-${s.len}-${s.modified.ns / 1_000_000_000}"
+    let old = find<Template>(TEMPLATES, "system/$BUILDER")
+    if old is .Some(t) && t.newest() is .Some(r) && r.image.disk == disk && (std.sys.Fs.exists("${image_at(disk)}/system") ?? false) { return }
+    let _ = shell("set -e; mkdir -p ${sh(image_at(disk))}; cp --sparse=always --reflink=auto ${sh(at)} ${sh(image_at(disk))}/new; sync ${sh(image_at(disk))}/new; mv ${sh(image_at(disk))}/new ${sh(image_at(disk))}/system")?
+    let now = now_s()
+    let image = Image { disk: disk.clone(), argv: ["dockerd", "-H", "unix:///var/run/docker.sock"], user: "root", folder: "/data" }
+    keep(TEMPLATES, "system/$BUILDER", Template { home: "system", name: BUILDER, created: now, updated: now, revisions: [Revision { n: 1, image, created: now }] })
+    if old is .Some(t) { for r in t.revisions { if r.image.disk != disk { std.sys.Fs.remove_tree(image_at(r.image.disk)) ?? () } } }
+}
+
+/// Takes the next build that waits, and does it. False if none waits.
+pub fn do_build() -> bool needs { World } {
+    for b in every<Build>("builds") {
+        if b.status != "building" || !Now.hold("build:${b.home}", "build") { continue }
+        defer Now.free("build:${b.home}")
+        // Somebody else may have done it since we looked.
+        let .Some(x) = find<Build>("builds", b.id) else { continue }
+        if x.status != "building" { continue }
+        if find<Template>(TEMPLATES, "system/$BUILDER") is .None { return false }
+        // What was lent for this build is forgotten before it begins.
+        keep("builds", b.id, Build { secrets: Map.new(), logins: Map.new(), ..x.clone() })
+        let r = try one_build(x)
+        let now = now_s()
+        let .Some(y) = find<Build>("builds", b.id) else { continue }
+        match r {
+            .Ok(made) => keep("builds", b.id, Build { status: "succeeded", revision: made.0, digest: made.1.clone(), finished: now, ..y.clone() })
+            .Err(f) => keep("builds", b.id, Build { status: "failed", code: f.code.clone(), why: f.why.clone(), finished: now, ..y.clone() })
+        }
+        for f in ["context", "disk.zst"] { std.sys.Fs.remove("${build_at(b.id)}/$f") ?? () }
+        return true
+    }
+    false
+}
+
+/// What runs in the builder. It gets its parts as files in /data/work, and leaves the disk and what the image says there.
+priv const MAKE: str = "set -eu
+cd /data/work; mkdir -p out ctx; export DOCKER_CONFIG=/data/work/login DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain
+i=0; until docker info > /dev/null 2>&1; do i=$$((i+1)); [ $$i -lt 300 ] || { echo 'Docker did not start.'; exit 90; }; sleep 0.1; done
+if [ -f ref ]; then
+  docker pull --platform linux/amd64 \"$$(cat ref)\" || exit 91
+  docker tag \"$$(cat ref)\" hut-out
+else
+  gzip -t context 2> /dev/null && tar xzf context -C ctx 2> /data/work/tar.log || { echo 'The build context is not a gzipped tar file.'; exit 92; }
+  [ -f ctx/Dockerfile ] || { echo 'There is no Dockerfile at the root of the build context.'; exit 93; }
+  set --; for s in secrets/*; do [ -f \"$$s\" ] && set -- \"$$@\" --secret \"id=$$(basename $$s),src=$$s\"; done
+  docker build --platform linux/amd64 --network host -t hut-out \"$$@\" ctx || exit 94
+fi
+[ \"$$(docker image inspect -f '{{.Os}}/{{.Architecture}}' hut-out)\" = linux/amd64 ] || { echo 'The image is not for linux/amd64.'; exit 95; }
+size=$$(docker image inspect -f '{{.Size}}' hut-out); [ $$size -le 15000000000 ] || { echo \"The image is $$size bytes.\"; exit 96; }
+docker image inspect hut-out > out/image.json
+echo 'Writing the disk, after' $$(cut -d' ' -f1 /proc/uptime) s
+id=$$(docker create hut-out hut); up=$$(docker inspect -f '{{.GraphDriver.Data.UpperDir}}' $$id); up=$${up%/diff}
+# By their short names, because Linux takes no more than a page of them.
+mkdir -p /data/work/root; cd /data/docker/overlay2; mount -t overlay -o ro,lowerdir=$${up##*/}/diff:$$(cat $$up/lower) overlay /data/work/root; cd /data/work
+cat root/etc/passwd > out/passwd 2> /dev/null || true
+need=$$(du -s -B1048576 --apparent-size root | cut -f1); inodes=$$(( $$(find root | wc -l) + 655360 ))
+truncate -s $$(( need * 11 / 10 + 10240 + 256 ))M out/disk
+mkfs.ext4 -q -F -m 0 -N $$inodes -E lazy_itable_init=1,lazy_journal_init=1 -d root out/disk
+umount root; docker container prune -f > /dev/null; docker image prune -f > /dev/null; docker builder prune -f --max-used-space 15gb > /dev/null 2>&1 || true
+"
+
+/// Gives a builder an empty folder to work in.
+priv fn sweep_up(b: Box) needs { World } fails { Fault } {
+    let e = run_in(b, hut.wire.Exec { argv: ["sh", "-c", "umount /data/work/root 2> /dev/null; rm -rf /data/work && mkdir -p /data/work"], user: "root" }, [], 60_000, { _k, _d => true })?
+    if e.code != 0 { fail fault(502, "image_ingest_failed", "The builder can't empty its folder: ${clip(e.err.text(), 300)}") }
+}
+
+/// Makes one image in a builder. Gives the number of the new version and the digest of the image.
+priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
+    let at = build_at(b.id)
+    let log = std.sys.Fs.open("$at/log", .Append) ?? fail fault(500, "internal_error", "There is no room for the log.")
+    defer std.sys.Fs.close_quiet(move log)
+    let .Some(t) = find<Template>(TEMPLATES, "system/$BUILDER") else { fail fault(503, "try_again", "The builder isn't ready yet.") }
+    let .Some(r) = t.newest() else { fail fault(503, "try_again", "The builder isn't ready yet.") }
+    if is_full() { fail fault(409, "capacity_unavailable", DISK_FULL) }
+    let s = strength()
+    let room = most_memory().saturating_sub(awake())
+    let box_ = Box { id: word_of(10), home: "system", status: "", template: BUILDER, image: r.image.clone(), kind: "vm", mount: "/data", cpu: std.num.clamp(s.cpus / 2, 2, 8), memory: std.num.clamp(room, 2, 8), disk: 80, created: now_s(), name: "builder for ${b.name}", boat: .None }
+    // What was built before is still there for the next time. Two at once each begin with the same.
+    let from = "${Book.home()}/disks/.build-${box_.id}"
+    defer std.sys.Fs.remove_tree(from) ?? ()
+    let cache = "${Book.home()}/cache/${encoded(b.home)}"
+    try {
+        std.sys.Fs.make_dir_all(from) ?? fail silent("There is no room for the builder.")
+        clone_file("${image_at(r.image.disk)}/system", "$from/system")?
+        if std.sys.Fs.exists(cache) ?? false { clone_file(cache, "$from/data")? } else { blank(80, "$from/data")? }
+    } catch { Silent { why } => fail fault(503, "try_again", "The builder couldn't begin: $why") }
+    let box1 = create(box_, from) catch { Fault { why, .. } => fail fault(503, "try_again", "The builder couldn't begin: $why") }
+    defer { let _ = try delete(box1.id) }
+    let talk = talk_of(Book.home(), box1.jail)
+    sweep_up(box1)?
+    try {
+        send_text(talk, "/data/work/make.sh", MAKE)?
+        for k in b.secrets.keys_view() { send_text(talk, "/data/work/secrets/$k", b.secrets.lookup(k) ?? "")? }
+        let auths = js()
+        for k in b.logins.keys_view() { auths.raw(k, "{\"auth\":\"${b.logins.lookup(k) ?? ""}\"}") }
+        send_text(talk, "/data/work/login/config.json", "{\"auths\":${auths.end()}}")?
+        if b.ref_.len() > 0 { send_text(talk, "/data/work/ref", b.ref_)? } else { send_file(talk, "$at/context", "/data/work/context")? }
+    } catch { Silent { why } => fail fault(500, "internal_error", "The files of this build couldn't be moved: $why") }
+    let said_: u64 = 0
+    let e = run_in(box1, hut.wire.Exec { argv: ["sh", "/data/work/make.sh"], user: "root" }, [], 2_700_000, { _k, d =>
+        // Of a build that says more than this, nobody reads the rest.
+        said_ += d.len()
+        said_ > 16 << 20 || (try std.sys.Fs.write_all(log, d)).is_ok()
+    })?
+    if e.late { fail fault(504, "build_timeout", "The build ran past the 45-minute limit.") }
+    let last = last_line("${e.out.text()}\n${e.err.text()}")
+    match e.code {
+        0 => {}
+        91 => fail fault(400, "invalid_request", "The image could not be pulled: $last")
+        92 | 93 => fail fault(400, "invalid_request", last)
+        94 => fail fault(400, "build_failed", "A Dockerfile step failed. The build log says which one: $last")
+        95 => fail fault(400, "invalid_image_archive", last)
+        96 => fail fault(400, "image_too_large", "The image is over the 15 GB limit.")
+        _ => fail fault(502, "image_ingest_failed", "The image couldn't be made into a disk: $last")
+    }
+    keep("builds", b.id, Build { status: "ingesting", secrets: Map.new(), logins: Map.new(), ..b.clone() })
+    let mark = "img_${hex_of(10)}"
+    let disk = "${b.home}/$mark"
+    let whole_ = image_at(disk)
+    let to = "$whole_.part"
+    try {
+        let facts = fetch(talk, "/data/work/out/image.json", 1 << 22)?
+        let passwd = fetch(talk, "/data/work/out/passwd", 1 << 20) catch { Silent { .. } => [] }
+        std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for the image.")
+        // Most of the disk is empty, and that weighs nothing this way.
+        let z = std.sys.Fs.open("$to/disk.zst", .Truncate) ?? fail silent("There is no room for the image.")
+        let weight: u64 = 0
+        let c = run_in(box1, hut.wire.Exec { argv: ["sh", "-c", "tar -cS -C /data/work/out disk | zstd -q -1 -T0; rm /data/work/out/disk"], user: "root" }, [], 1_200_000, { k, d =>
+            // An image has a limit, and who builds one could say anything here.
+            weight += d.len()
+            k != 'o' || weight < 24 << 30 && (try std.sys.Fs.write_all(z, d)).is_ok()
+        }) catch { Fault { why, .. } => {
+            std.sys.Fs.close_quiet(move z)
+            fail silent(why)
+        } }
+        std.sys.Fs.close_quiet(move z)
+        if c.code != 0 { fail silent("The disk couldn't be packed: ${clip(c.err.text(), 300)}") }
+        // Somebody else's commands ran in there, so only this one file is taken, and only if it is a real file.
+        let _ = shell("set -e; ulimit -f 100000000; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; sync disk; mv disk system; rm disk.zst")?
+        let image = image_from(facts, std.text.from_utf8_lossy(passwd), disk, if b.ref_.len() > 0 { b.ref_.clone() } else { "" })?
+        // The next build may use the layers that this one made, and nothing else of it: no files, and above all no passwords. An image
+        // from somewhere else has nothing that another build needs.
+        if b.ref_.len() == 0 {
+            let clean = try sweep_up(box1)
+            if clean is .Err(f) { fail silent(f.why) }
+            let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 20 }, 30_000)?
+            let _ = shell("mkdir -p ${sh("${Book.home()}/cache")}")?
+            let copied = try clone_file("${disks_of(box1.id)}/data", "$cache.new")
+            let _ = try answer_to(talk, 'y', [], 20_000)
+            if copied is .Ok(_) { std.sys.Fs.rename("$cache.new", cache) ?? () }
+            // A disk never gets smaller again. When this one is too large, the next build begins without it.
+            if (std.num.parse_u64((shell("du -s -BG ${sh(cache)} | tr -dc '0-9\n' | head -c 6") ?? "0").trim()) ?? 0) > 25 { std.sys.Fs.remove(cache) ?? () }
+        }
+        let now = now_s()
+        let key = "${b.home}/${b.name}"
+        let t1 = find<Template>(TEMPLATES, key) ?? Template { home: b.home.clone(), name: b.name.clone(), created: now, updated: now }
+        // If it was another name for one, it is one of its own now.
+        t1.alias = ""
+        let n = last_number(t1) + 1
+        t1.revisions.push(Revision { n, image: image.clone(), created: now })
+        t1.updated = now
+        if b.port > 0 { t1.port = b.port }
+        if b.about.len() > 0 { t1.description = b.about.clone() }
+        if b.entrypoint.len() > 0 { t1.entrypoint = b.entrypoint.clone() }
+        // Nobody can ask for an older version of a template that is for everybody.
+        let over: Vec<str> = []
+        if b.home == "system" { for i in 0..t1.revisions.len().saturating_sub(2) { if !t1.revisions[i].gone {
+            t1.revisions[i].gone = true
+            over.push(t1.revisions[i].image.disk.clone())
+        } } }
+        std.sys.Fs.rename(to, whole_) ?? fail silent("The image can't be put in place.")
+        keep(TEMPLATES, key, t1)
+        for d in over { drop_image(d) }
+        (n, image.digest.clone())
+    } catch { Silent { why } => {
+        std.sys.Fs.remove_tree(to) ?? ()
+        fail fault(502, "image_ingest_failed", why)
+    } }
+}
+
+priv fn last_line(s: str) -> str {
+    let last = ""
+    for l in s.split("\n") { if l.trim().len() > 0 { last = l.trim() } }
+    clip(last, 400)
+}
+
+/// Writes a file in a machine.
+pub fn send_text(talk: str, path: str, text: str) needs { World } fails { Silent } {
+    let c = ask(talk, 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "write", path: path.clone(), user: "root", mode: 0o600 })))?
+    defer c.close()
+    if text.len() > 0 { let _ = c.say('i', std.bytes.of_str(text)) }
+    let _ = c.say('j', [])
+    let f = c.next(60_000) ?? fail silent("The machine hung up.")
+    if f.kind == 'n' { fail silent(std.text.from_utf8_lossy(f.body)) }
+}
+
+pub fn send_file(talk: str, from: str, path: str) needs { World } fails { Silent } {
+    let c = ask(talk, 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "write", path: path.clone(), user: "root", mode: 0o600 })))?
+    defer c.close()
+    let fd = std.sys.Fs.open(from, .Read) ?? fail silent("$from isn't there.")
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(262_144)
+    while true {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd, mut buf) ?? 0
+        if n == 0 { break }
+        if !c.say('i', buf) { fail silent("The machine hung up.") }
+    }
+    let _ = c.say('j', [])
+    let f = c.next(120_000) ?? fail silent("The machine hung up.")
+    if f.kind == 'n' { fail silent(std.text.from_utf8_lossy(f.body)) }
+}
+
+/// Reads a file from a machine.
+pub fn fetch(talk: str, path: str, most: u64) -> Vec<u8> needs { World } fails { Silent } {
+    let c = ask(talk, 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "read", path: path.clone(), user: "root", most })))?
+    defer c.close()
+    let out = std.bytes.Bytes.new()
+    while true {
+        let f = c.next(60_000) ?? fail silent("The machine hung up.")
+        match f.kind {
+            'o' => out.push_bytes(f.body)
+            'd' => return std.bytes.Bytes.into_vec(move out)
+            _ => fail silent(std.text.from_utf8_lossy(f.body))
+        }
+    }
+    []
+}
+
+/// What an image says, as `docker image inspect` gives it.
+pub fn image_from(facts: [u8], passwd: str, disk: str, ref_: str) -> Image fails { Silent } {
+    let all = std.json.Value.parse_bytes(facts) ?? fail silent("The image says nothing about itself.")
+    let .Some(v) = all.at_view(0) else { fail silent("The image says nothing about itself.") }
+    let i = Image { disk: disk.clone(), ref_: ref_.clone() }
+    if v.get_view("Id") is .Some(x) { i.digest = x.as_str() ?? "" }
+    if ref_.len() > 0 && v.get_view("RepoDigests") is .Some(d) && d.at_view(0) is .Some(x) {
+        let s = x.as_str() ?? ""
+        if s.contains("@") { i.digest = s[(s.find("@") ?? 0) + 1..].clone() }
+    }
+    let .Some(c) = v.get_view("Config") else { fail silent("The image says nothing about itself.") }
+    for k in ["Entrypoint", "Cmd"] { if c.get_view(k) is .Some(l) { for x in items(l) { i.argv.push(x.as_str() ?? "") } } }
+    if c.get_view("Env") is .Some(l) { for x in items(l) { i.env.push(x.as_str() ?? "") } }
+    if c.get_view("User") is .Some(x) { i.user = x.as_str() ?? "" }
+    if c.get_view("WorkingDir") is .Some(x) { i.cwd = x.as_str() ?? "" }
+    if c.get_view("StopSignal") is .Some(x) { i.signal = signal_of(x.as_str() ?? "") }
+    // The home of its user is where its data goes.
+    let name = i.user.split(":")[0].clone()
+    for line in passwd.split("\n") {
+        let f = line.split(":")
+        if f.len() > 5 && (f[0] == name || f[2] == name || name.len() == 0 && f[2] == "0") && f[5].len() > 1 {
+            i.folder = f[5].clone()
+            break
+        }
+    }
+    i
+}
+
+priv fn signal_of(s: str) -> i32 {
+    let n = if s.starts_with("SIG") { s[3..].clone() } else { s.clone() }
+    match n {
+        "HUP" => 1
+        "INT" => 2
+        "QUIT" => 3
+        "KILL" => 9
+        "USR1" => 10
+        "USR2" => 12
+        "WINCH" => 28
+        "RTMIN+3" => 37
+        _ => std.num.clamp(amount(n) ?? 15, 1, 64).to_i32()
+    }
+}
+
+test "what images say" {
+    let facts = "[{\"Id\":\"sha256:ab\",\"RepoDigests\":[\"node@sha256:cd\"],\"Config\":{\"User\":\"node\",\"Env\":[\"A=b\"],\"Entrypoint\":[\"e\"],\"Cmd\":[\"c\",\"d\"],\"WorkingDir\":\"/app\",\"StopSignal\":\"SIGINT\"}}]"
+    let i = image_from(std.bytes.of_str(facts), "root:x:0:0:root:/root:/bin/sh\nnode:x:1000:1000::/home/node:/bin/sh\n", "main/img_1", "node:24")?
+    assert i.digest == "sha256:cd" && i.argv == ["e", "c", "d"] && i.folder == "/home/node" && i.signal == 2 && i.cwd == "/app"
+    assert registry_of("node:24") == "https://index.docker.io/v1/" && registry_of("ghcr.io/a/b:1") == "ghcr.io" && registry_of("acme/app") == "https://index.docker.io/v1/"
+}

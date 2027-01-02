@@ -1,0 +1,132 @@
+namespace hut.server
+
+/// So much of what a command says is given back: the beginning and the end.
+priv const HALF: u64 = 256 * 1024
+
+/// What a program said, of which the middle goes when it is too much.
+pub struct Said { head: std.bytes.Bytes, tail: std.bytes.Bytes, all: u64, half: u64 }
+
+pub fn said(half: u64) -> Said { Said { head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(), all: 0, half } }
+
+pub fn Said.add(mut s: Said, more: [u8]) {
+    s.all += more.len()
+    let n = std.num.min(s.half - s.head.len(), more.len())
+    s.head.push_bytes(more[..n])
+    s.tail.push_bytes(more[n..])
+    if s.tail.len() > 2 * s.half { s.tail.consume(s.tail.len() - s.half) }
+}
+
+pub fn Said.cut(s: Said) -> bool { s.all > 2 * s.half }
+
+pub fn Said.text(s: Said) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.head.len() + s.half + 64)
+    out.push_bytes(s.head)
+    if s.cut() {
+        out.push_str("\n[... truncated ${s.all - 2 * s.half} bytes ...]\n")
+        out.push_bytes(s.tail.view_range(s.tail.len() - s.half, s.tail.len()))
+    } else { out.push_bytes(s.tail) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// How a command ended.
+pub struct Ended { pub code: i64, pub signal: i64, pub out: Said, pub err: Said, pub pid: u64, pub late: bool = false }
+
+/// Runs a command in a sandbox that is awake, and waits for it this long. What it says also goes to `each`, which says false when
+/// nobody listens any more.
+pub fn run_in(b: Box, e: hut.wire.Exec, input: [u8], wait_ms: u64, each: (u8, [u8]) -> bool from { each }) -> Ended needs { World } fails { Fault } { run_long(b, e, input, wait_ms, HALF, each)? }
+
+/// The same, for who wants to hear more of it: twice `half` of each kind.
+pub fn run_long(b: Box, e: hut.wire.Exec, input: [u8], wait_ms: u64, half: u64, each: (u8, [u8]) -> bool from { each }) -> Ended needs { World } fails { Fault } {
+    let c = ask(talk_of(Book.home(), b.jail), 'x', std.bytes.of_str(std.json.encode(e))) catch { Silent { why } => fail fault(502, "upstream_unreachable", why) }
+    defer c.close()
+    let r = Ended { code: -1, signal: 0, out: said(half), err: said(half), pid: 0 }
+    if e.input {
+        if input.len() > 0 { let _ = c.say('i', input) }
+        let _ = c.say('j', [])
+    }
+    let until = if wait_ms == 0 { std.u64.MAX } else { now_ms() + wait_ms }
+    while true {
+        let now = now_ms()
+        if now >= until {
+            r.late = true
+            return r
+        }
+        let .Some(f) = c.next(std.num.min(until - now, 3_600_000)) else {
+            if now_ms() >= until { continue }
+            fail fault(502, "upstream_unreachable", "The machine hung up before the command ended.")
+        }
+        match f.kind {
+            'p' => {
+                r.pid = amount(std.text.from_utf8_lossy(f.body)) ?? 0
+                if e.apart { return r }
+            }
+            'o' => {
+                r.out.add(f.body)
+                if !each('o', f.body) { return r }
+            }
+            'e' => {
+                r.err.add(f.body)
+                if !each('e', f.body) { return r }
+            }
+            'x' => {
+                let x = std.json.decode_bytes<hut.wire.Exit>(f.body) ?? hut.wire.Exit { code: -1 }
+                r.code = x.code
+                r.signal = x.signal
+                return r
+            }
+            'n' => fail fault(409, "try_again", std.text.from_utf8_lossy(f.body))
+            _ => {}
+        }
+    }
+    r
+}
+
+/// Commands that carry a name, so that sending one again doesn't run it again.
+pub shareable service Names {
+    /// Begins one, or says what there is: .None is that it is ours to run.
+    fn begin(key: str, command: str) -> Option<Named>
+    fn end(key: str, status: u64, body: str)
+    /// It went wrong before anybody knew how it ended.
+    fn drop(key: str)
+    fn look(key: str) -> Option<Named>
+}
+
+pub struct Named { pub command: str, pub done: u64 = 0, pub status: u64 = 0, pub body: str = "" }
+
+priv fn names() -> Shared<Mutex<Map<str, Named>>> { std.sync.Shared.new_mutex<Map<str, Named>>(Map.new()) }
+
+pub layer Names.Here: Names needs { std.sys.Clock } {
+    let book: Shared<Mutex<Map<str, Named>>> = names()
+
+    fn begin(key: str, command: str) -> Option<Named> {
+        let now = now_s()
+        std.sync.Shared.with_mutex(book, { mut b =>
+            // Five minutes after its end a name is free again.
+            let old: Vec<str> = []
+            b.for_each({ k, v => if v.done > 0 && v.done + 300 < now { old.push(k.clone()) } })
+            for k in old { let _ = b.remove(k) }
+            let there = b.lookup(key)
+            if there is .None { b.insert(key.clone(), Named { command: command.clone() }) }
+            there
+        })
+    }
+    fn end(key: str, status: u64, body: str) {
+        let now = now_s()
+        std.sync.Shared.with_mutex(book, { mut b => { let _ = b.modify(key, { mut n =>
+            n.done = now
+            n.status = status
+            n.body = body.clone()
+        }) } })
+    }
+    fn drop(key: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.remove(key) } }) }
+    fn look(key: str) -> Option<Named> { std.sync.Shared.with_mutex(book, { b => b.lookup(key) }) }
+}
+
+test "the middle of what is too long goes" {
+    let s = said(4)
+    s.add(b"ab")
+    s.add(b"cdefgh")
+    assert !s.cut() && s.text() == "abcdefgh"
+    s.add(b"ijklmnop")
+    assert s.cut() && s.text() == "abcd\n[... truncated 8 bytes ...]\nmnop"
+}

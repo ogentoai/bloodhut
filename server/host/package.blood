@@ -1,0 +1,9 @@
+/// The server: one program that turns a rented machine with KVM into a home for sandboxes.
+Package {
+    name: "hut.server"
+    src: "src"
+    entry: "hut.server.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [Dep { name: "hut.wire", source: .Path { path: "../wire" } }]
+    ffi: Ffi { symbols: ["chown", "rmdir", "ioctl", "getsockopt", "prctl", "sysconf", "socket", "connect", "getpeername", "open", "fchown", "setsockopt"] }
+}

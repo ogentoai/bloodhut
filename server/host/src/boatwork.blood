@@ -1,0 +1,1001 @@
+namespace hut.server
+
+// What happens inside a sandbox of boat: commands, processes and files.
+
+/// So much of the output of a command boat gives back: 8 MB of each kind.
+priv const LOUD: u64 = 4 << 20
+/// The largest file that goes through JSON.
+priv const INLINE: u64 = 5 << 20
+
+/// A command that somebody ran. What it said is in files beside this.
+@derive(std.Json)
+pub struct Ran {
+    pub id: str
+    pub box: str
+    pub command: str
+    pub cwd: str = ""
+    /// sync, stream or detached
+    pub mode: str
+    pub pid: u64 = 0
+    /// running, exited, timed_out, failed, killed or lost
+    pub status: str = "running"
+    pub code: i64 = -1
+    pub signal: str = ""
+    pub out: u64 = 0
+    pub err: u64 = 0
+    pub cut: bool = false
+    pub started: u64
+    pub finished: u64 = 0
+    /// The folder in the sandbox where a detached command writes.
+    pub dir: str = ""
+}
+
+priv fn ran_key(r: Ran) -> str { "${r.box}/${r.id}" }
+
+priv fn ran_file(r: Ran, err: bool) -> str needs { Book } { "${Book.home()}/ran/${r.box}/${r.id}.${if err { "err" } else { "out" }}" }
+
+pub fn signal_name(n: i64) -> str {
+    match n {
+        1 => "SIGHUP"
+        2 => "SIGINT"
+        3 => "SIGQUIT"
+        6 => "SIGABRT"
+        9 => "SIGKILL"
+        11 => "SIGSEGV"
+        13 => "SIGPIPE"
+        15 => "SIGTERM"
+        _ => if n > 0 { "SIG$n" } else { "" }
+    }
+}
+
+priv fn show_ran(r: Ran) -> str {
+    let j = js()
+    j.s("commandId", r.id)
+    j.s("sandboxId", outer(r.box))
+    j.s("command", r.command)
+    j.so("cwd", r.cwd)
+    j.s("mode", r.mode)
+    j.no("processId", r.pid)
+    j.s("status", r.status)
+    if r.status == "exited" || r.status == "killed" && r.code >= 0 { j.i("exitCode", r.code) } else { j.raw("exitCode", "null") }
+    j.so("signal", r.signal)
+    j.n("stdoutBytes", r.out)
+    j.n("stderrBytes", r.err)
+    j.b("outputTruncated", r.cut)
+    j.s("startedAt", iso(r.started))
+    j.raw("finishedAt", when(r.finished))
+    j.end()
+}
+
+/// Waits until a sandbox can be used, a minute at most.
+pub fn ready(b: Box) -> Box needs { World } fails { Fault } {
+    let until = now_ms() + 60_000
+    while true {
+        let .Some(x) = box(b.id) else { fail no(404, "not_found", "Sandbox not found.") }
+        match x.status {
+            "running" => {
+                Now.touch(x.id)
+                return x
+            }
+            "stopped" | "stopping" | "sleeping" => fail no(409, "machine_not_running", "The sandbox is stopped. Resume it first.")
+            "failed" => fail no(409, "sandbox_not_ready", "The sandbox is in an error, and can't run anything.")
+            _ => {}
+        }
+        if now_ms() > until { fail Fault { detail: "{\"retryable\":true,\"retryAfter\":3}", ..no(409, "sandbox_starting", "The sandbox is still starting.") } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    b.clone()
+}
+
+/// How many bytes of this are whole letters. The last one may still be on its way.
+pub fn whole_letters(b: [u8]) -> u64 {
+    let n = b.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let ch = b[n - back]
+        if ch < 0x80 { return n }
+        if ch >= 0xc0 {
+            let need: u64 = if ch >= 0xf0 { 4 } else if ch >= 0xe0 { 3 } else { 2 }
+            return if need > back { n - back } else { n }
+        }
+    }
+    n
+}
+
+/// What a request for a command says.
+priv struct Order { command: str, cwd: str, env: Vec<str>, input: str, has_input: bool, user: str, seconds: u64, mode: str }
+
+priv fn order_of_command(q: Wish) -> Order fails { Fault } {
+    let command = q.text("command", "command must be a string.")? ?? fail no(400, "invalid_command", "command is required.")
+    if command.trim().len() == 0 || command.contains("\0") { fail no(400, "invalid_command", "command can't be empty.") }
+    let env: Vec<str> = []
+    if q.get("env") is .Some(v) {
+        if !v.is_object() || v.len() > 1000 { fail no(400, "invalid_env", "env must be an object with at most 1,000 variables.") }
+        let all: u64 = 0
+        for m in members(v) {
+            let t = m.1.as_str() ?? fail no(400, "invalid_env", "The value of ${clip(m.0, 128)} must be a string.")
+            if !env_name(m.0) || t.contains("\0") { fail no(400, "invalid_env", "\"${clip(m.0, 128)}\" is not a valid name for a variable.") }
+            all += m.0.len() + t.len()
+            env.push("${m.0}=$t")
+        }
+        if all > 32_768 { fail no(400, "invalid_env", "env has at most 32 KB.") }
+    }
+    let input = q.text("stdin", "stdin must be a string.")?
+    if (input ?? "").len() > 5 << 20 { fail no(413, "stdin_too_large", "stdin has at most 5 MB.") }
+    let why = "timeoutSeconds must be an integer between 1 and 600."
+    let seconds = coded(try q.whole("timeoutSeconds", 1, 600, why), "invalid_timeout")?
+    let cwd = q.text("cwd", "cwd must be a string.")? ?? ""
+    let at = if cwd.len() == 0 { BOAT_HOME } else if cwd.starts_with("/") { cwd } else { std.path.normalize("$BOAT_HOME/$cwd") }
+    let apart = q.flag("detached", "detached must be a boolean.")? ?? false
+    let stream = q.flag("stream", "stream must be a boolean.")? ?? false
+    Order { command, cwd: at, env, input: input ?? "", has_input: q.has("stdin"), user: q.text("user", "user must be a string.")? ?? "user", seconds: seconds ?? 30, mode: if apart { "detached" } else if stream { "stream" } else { "sync" } }
+}
+
+priv fn exec_of(o: Order) -> hut.wire.Exec { hut.wire.Exec { argv: ["bash", "-lc", o.command.clone()], env: o.env.clone(), cwd: o.cwd.clone(), user: o.user.clone(), input: o.has_input } }
+
+/// The way a command runs when nobody waits for it. It writes what it says, and how it ended, next to each other, under a name that no other
+/// command gets. Numbers of processes are used again, and after a start of the machine they begin anew.
+priv const APART: str = "mkdir -p ~/.ascii/processes; f=~/.ascii/processes/$$3; trap : TERM INT HUP; if [ -n \"$$2\" ]; then exec < \"$$2\"; rm -f \"$$2\"; else exec < /dev/null; fi; bash -lc \"$$1\" > \"$$f.log\" 2> \"$$f.err.log\"; c=$$?; printf %s $$c > \"$$f.exit.new\"; mv \"$$f.exit.new\" \"$$f.exit\""
+
+pub fn begin_apart(b: Box, name: str, command: str, cwd: str, user: str, env: Vec<str>, input: [u8]) -> u64 needs { World } fails { Fault } {
+    let file = ""
+    if input.len() > 0 {
+        file = "/tmp/.hut-in-${hex_of(6)}"
+        put_file(talk_of(Book.home(), b.jail), file, input) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
+    }
+    let r = run_in(b, hut.wire.Exec { argv: ["bash", "-c", APART, "hut", command.clone(), file, name.clone()], env: env.clone(), cwd: cwd.clone(), user: user.clone(), apart: true, keep: true }, [], 60_000, { _k, _d => true })?
+    r.pid
+}
+
+pub struct Apart { pub running: bool, pub known: bool, pub code: i64, pub ended: u64, pub out: u64, pub err: u64 }
+
+pub fn apart_dir(user: str) -> str { if user == "root" { "/root/.ascii/processes" } else { "/home/$user/.ascii/processes" } }
+
+/// How a command is doing that nobody waits for. The process of that number is only the right one if it carries the name of the command.
+pub fn look_apart(b: Box, pid: u64, name: str, dir: str) -> Apart needs { World } fails { Fault } {
+    // It may have begun a moment ago, so that not even its folder is there, and it may end between two looks.
+    let script = "x() { [ -f $name.exit ] && echo \"x $$(cat $name.exit) $$(stat -c %Y $name.exit)\"; }; r() { tr '\\0' '\\n' 2> /dev/null < /proc/$pid/cmdline | grep -qx $name && echo r; }; cd ${sh(dir)} 2> /dev/null || cd /; x || r || x || echo l; stat -c %s $name.log $name.err.log 2> /dev/null"
+    let e = run_in(b, hut.wire.Exec { argv: ["sh", "-c", script], user: "root", cwd: "/" }, [], 20_000, { _k, _d => true })?
+    let lines = e.out.text().split("\n")
+    let w = lines[0].split(" ")
+    Apart {
+        running: w[0] == "r", known: w[0] != "l", code: if w.len() > 1 { std.num.parse_i64(w[1]) ?? -1 } else { -1 }, ended: if w.len() > 2 { (amount(w[2]) ?? 0) * 1000 } else { 0 }
+        out: if lines.len() > 1 { amount(lines[1]) ?? 0 } else { 0 }, err: if lines.len() > 2 { amount(lines[2]) ?? 0 } else { 0 }
+    }
+}
+
+/// A part of a file in a sandbox, or nothing if it isn't there.
+pub fn part_of(b: Box, path: str, from: u64, most: u64) -> Vec<u8> needs { World } {
+    let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "read", path: path.clone(), user: "root", from, most }))) ?? return []
+    let out = std.bytes.Bytes.new()
+    while c.next(60_000) is .Some(f) {
+        // Whoever rules the machine could go on for ever.
+        if f.kind != 'o' || out.len() > most { break }
+        out.push_bytes(f.body)
+    }
+    c.close()
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn new_ran(b: Box, o: Order) -> Ran needs { std.sys.Random, std.sys.Clock } { Ran { id: "cmd_${hex_of(12)}", box: b.id.clone(), command: clip(o.command, 65_536), cwd: o.cwd.clone(), mode: o.mode.clone(), started: now_ms() } }
+
+/// Writes a command down, with what it said, if its sandbox is one that is watched.
+priv fn write_ran(b: Box, r: Ran, out: [u8], err: [u8]) needs { World } {
+    if !boat_of(b).monitoring { return }
+    if out.len() + err.len() > 0 { std.sys.Fs.make_dir_all("${Book.home()}/ran/${r.box}") ?? () }
+    if out.len() > 0 { std.sys.Fs.write(ran_file(r, false), out.to_vec()) ?? () }
+    if err.len() > 0 { std.sys.Fs.write(ran_file(r, true), err.to_vec()) ?? () }
+    keep("ran", ran_key(r), r)
+}
+
+priv fn ended(r: Ran, code: i64, signal: i64, late: bool) -> Ran needs { std.sys.Clock } { Ran { status: if late { "timed_out" } else if signal > 0 { "killed" } else { "exited" }, code: if late { -1 } else { code }, signal: if late { "SIGKILL" } else { signal_name(signal) }, finished: now_ms(), ..r.clone() } }
+
+priv fn command(mut l: Line, a: Ask, b0: Box) -> Option<Reply> needs { World } fails { Fault } {
+    let q = boat_wish(l.body(a, 64 << 20)?)?
+    let o = order_of_command(q)?
+    Now.enter("run:${b0.id}")
+    defer Now.leave("run:${b0.id}")
+    let b = ready(b0)?
+    let r = new_ran(b, o)
+    if o.mode == "detached" {
+        let pid = begin_apart(b, r.id, o.command, o.cwd, o.user, o.env, std.bytes.of_str(o.input))?
+        let d = Ran { pid, dir: apart_dir(o.user), ..r.clone() }
+        // Without a note of it nobody could ask for it later, so this one is always written down.
+        keep("ran", ran_key(d), d)
+        let j = fine("command.started")
+        j.b("success", true)
+        j.s("commandId", d.id)
+        j.n("processId", pid)
+        j.n("pid", pid)
+        j.s("command", o.command)
+        j.s("cwd", o.cwd)
+        j.s("startedAt", iso(d.started))
+        j.s("logPath", "${d.dir}/${d.id}.log")
+        j.s("errLogPath", "${d.dir}/${d.id}.err.log")
+        return .Some(reply(200, j.end()))
+    }
+    if o.mode == "stream" {
+        stream(mut l, a, b, o, r)
+        return .None
+    }
+    let e = run_long(b, exec_of(o), std.bytes.of_str(o.input), o.seconds * 1000, LOUD, { _k, _d => true })?
+    let out = e.out.text()
+    let err = e.err.text()
+    let d = Ran { out: e.out.all, err: e.err.all, cut: e.out.cut() || e.err.cut(), ..ended(r, e.code, e.signal, e.late) }
+    write_ran(b, d, std.bytes.of_str(out), std.bytes.of_str(err))
+    let j = fine("command.finished")
+    j.b("success", !e.late && e.code == 0)
+    j.s("commandId", d.id)
+    if e.late { j.raw("exitCode", "null") } else { j.i("exitCode", e.code) }
+    j.so("signal", d.signal)
+    j.b("oomKilled", false)
+    j.s("stdout", out)
+    j.s("stderr", err)
+    j.b("stdoutTruncated", e.out.cut())
+    j.b("stderrTruncated", e.err.cut())
+    j.b("timedOut", e.late)
+    j.s("cwd", o.cwd)
+    j.s("startedAt", iso(d.started))
+    j.s("finishedAt", iso(d.finished))
+    .Some(reply(200, j.end()))
+}
+
+/// One line of an answer that is given piece by piece.
+priv fn Line.tell(mut l: Line, mut j: Js) -> bool needs { std.sys.Net } { l.piece(std.bytes.of_str("${j.end()}\n")) }
+
+priv fn frame(kind: str) -> Js {
+    let j = js()
+    j.s("type", kind)
+    j
+}
+
+/// Runs a command and passes on what it says as it says it.
+priv fn stream(mut l: Line, a: Ask, b: Box, o: Order, r: Ran) needs { World } {
+    if !l.begin(a, 200, "application/x-ndjson", []) { return }
+    let c = ask(talk_of(Book.home(), b.jail), 'x', std.bytes.of_str(std.json.encode(exec_of(o)))) catch { Silent { why } => {
+        let j = frame("error")
+        j.s("error", "sandbox_unresponsive")
+        j.s("message", why)
+        j.b("retryable", true)
+        let _ = l.tell(mut j)
+        let _ = l.end()
+        return
+    } }
+    if o.has_input {
+        if o.input.len() > 0 { let _ = c.say('i', std.bytes.of_str(o.input)) }
+        let _ = c.say('j', [])
+    }
+    let first = frame("started")
+    first.s("commandId", r.id)
+    let here = l.tell(mut first)
+    let until = now_ms() + o.seconds * 1000
+    let kept = [said(LOUD), said(LOUD)]
+    let rest = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let done: Option<Ran> = .None
+    let failed_ = ""
+    while here {
+        let now = now_ms()
+        if now >= until {
+            done = .Some(ended(r, -1, 9, true))
+            break
+        }
+        let .Some(f) = c.next(std.num.min(until - now, 15_000)) else {
+            if now_ms() >= until || now_ms() + 50 >= now + 15_000 {
+                if now_ms() < until {
+                    let j = frame("heartbeat")
+                    here = l.tell(mut j)
+                }
+                continue
+            }
+            failed_ = "The machine hung up before the command ended."
+            break
+        }
+        match f.kind {
+            'o' | 'e' => {
+                let i: u64 = if f.kind == 'o' { 0 } else { 1 }
+                kept[i].add(f.body)
+                rest[i].push_bytes(f.body)
+                let n = whole_letters(rest[i])
+                if n > 0 {
+                    let j = frame(if i == 0 { "stdout" } else { "stderr" })
+                    j.s("data", std.text.from_utf8_lossy(rest[i].view_range(0, n)))
+                    rest[i].consume(n)
+                    here = l.tell(mut j)
+                }
+            }
+            'x' => {
+                let x = std.json.decode_bytes<hut.wire.Exit>(f.body) ?? hut.wire.Exit { code: -1 }
+                done = .Some(ended(r, x.code, x.signal, false))
+                break
+            }
+            'n' => {
+                failed_ = std.text.from_utf8_lossy(f.body)
+                break
+            }
+            _ => {}
+        }
+    }
+    // Without `keep` the command goes when the connection goes.
+    c.close()
+    let d = Ran { out: kept[0].all, err: kept[1].all, cut: kept[0].cut() || kept[1].cut(), ..(done ?? Ran { status: if here { "failed" } else { "killed" }, finished: now_ms(), ..r.clone() }) }
+    write_ran(b, d, std.bytes.of_str(kept[0].text()), std.bytes.of_str(kept[1].text()))
+    if !here { return }
+    if failed_.len() > 0 {
+        let j = frame("error")
+        j.s("error", "sandbox_unresponsive")
+        j.s("message", failed_)
+        let _ = l.tell(mut j)
+    } else {
+        let late = d.status == "timed_out"
+        let j = frame("exit")
+        j.s("commandId", d.id)
+        j.b("success", !late && d.code == 0)
+        if late { j.raw("exitCode", "null") } else { j.i("exitCode", d.code) }
+        j.so("signal", d.signal)
+        j.b("timedOut", late)
+        j.b("oomKilled", false)
+        j.b("stdoutTruncated", false)
+        j.b("stderrTruncated", false)
+        j.s("cwd", d.cwd)
+        j.s("startedAt", iso(d.started))
+        j.s("finishedAt", iso(d.finished))
+        let _ = l.tell(mut j)
+    }
+    let _ = l.end()
+}
+
+/// The note of a detached command, by its number.
+priv fn detached(b: Box, number: str) -> Ran needs { Book } fails { Fault } {
+    let pid = std.num.parse_u64(number) ?? 0
+    let found: Option<Ran> = .None
+    for id in Book.ids("ran") {
+        if !id.starts_with("${b.id}/") { continue }
+        if find<Ran>("ran", id) is .Some(r) && r.pid == pid && r.mode == "detached" && (if found is .Some(o) { r.started > o.started } else { true }) { found = .Some(r) }
+    }
+    found ?? fail no(404, "process_not_found", "There is no detached command with this number.")
+}
+
+/// Looks how a detached command is doing, and writes that down.
+priv fn refresh(b: Box, r: Ran) -> Ran needs { World } fails { Fault } {
+    if r.finished > 0 || b.status != "running" { return r.clone() }
+    let s = look_apart(b, r.pid, r.id, r.dir)?
+    let d = Ran { out: s.out, err: s.err, ..r.clone() }
+    if !s.running {
+        d.status = if !s.known { "lost" } else if s.code > 128 { "killed" } else { "exited" }
+        d.code = s.code
+        d.signal = if s.code > 128 { signal_name(s.code - 128) } else { "" }
+        d.finished = if s.ended > 0 { std.num.max(s.ended, r.started) } else { now_ms() }
+        keep("ran", ran_key(d), d)
+    }
+    d
+}
+
+priv fn command_status(a: Ask, b0: Box) -> Reply needs { World } fails { Fault } {
+    let b = ready(b0)?
+    let r = refresh(b, detached(b, a.parts[5])?)?
+    let j = fine("command.status")
+    j.b("success", true)
+    j.n("processId", r.pid)
+    j.n("pid", r.pid)
+    j.s("status", if r.finished == 0 { "running" } else if r.status == "lost" { "lost" } else { "exited" })
+    j.b("known", r.status != "lost")
+    j.b("running", r.finished == 0)
+    if r.finished > 0 && r.code >= 0 { j.i("exitCode", r.code) } else { j.raw("exitCode", "null") }
+    j.so("signal", r.signal)
+    j.b("oomKilled", false)
+    j.s("command", r.command)
+    j.s("cwd", r.cwd)
+    j.s("startedAt", iso(r.started))
+    j.raw("finishedAt", when(r.finished))
+    let most = std.num.clamp(amount(a.q("tailBytes") ?? "") ?? 8_388_608, 1, 8_388_608)
+    let by_offset = a.q("stdoutOffset") is .Some(_) || a.q("stderrOffset") is .Some(_)
+    let more = false
+    for s in [("stdout", "log", r.out), ("stderr", "err.log", r.err)] {
+        let from = if by_offset { amount(a.q("${s.0}Offset") ?? "0") ?? fail no(400, "invalid_offset", "${s.0}Offset must be a number.") } else { s.2.saturating_sub(most) }
+        if from > s.2 { from = 0 }
+        let data = part_of(b, "${r.dir}/${r.id}.${s.1}", from, if by_offset { 8_388_608 } else { most })
+        let n = if r.finished > 0 && from + data.len() >= s.2 { data.len() } else { whole_letters(data) }
+        j.s(s.0, std.text.from_utf8_lossy(data.view_of()[..n]))
+        j.b("${s.0}Truncated", !by_offset && from > 0)
+        j.n("${s.0}Offset", from)
+        j.n("${s.0}NextOffset", from + n)
+        if from + n < s.2 { more = true }
+    }
+    j.s("logPath", "${r.dir}/${r.id}.log")
+    j.s("errLogPath", "${r.dir}/${r.id}.err.log")
+    j.b("more", more)
+    reply(200, j.end())
+}
+
+priv fn stop_command(a: Ask, b0: Box) -> Reply needs { World } fails { Fault } {
+    let b = ready(b0)?
+    let r = refresh(b, detached(b, a.parts[5])?)?
+    let was = r.finished == 0
+    if was {
+        let p = r.pid
+        let _ = run_in(b, hut.wire.Exec { argv: ["sh", "-c", "kill -TERM -- -$p 2> /dev/null; i=0; while kill -0 -- -$p 2> /dev/null; do i=$$((i+1)); [ $$i -lt 50 ] || { kill -KILL -- -$p; break; }; sleep 0.1; done"], user: "root", cwd: "/" }, [], 20_000, { _k, _d => true })?
+        r = refresh(b, r)?
+        r.status = "killed"
+        if r.signal.len() == 0 { r.signal = "SIGTERM" }
+        if r.finished == 0 { r.finished = now_ms() }
+        keep("ran", ran_key(r), r)
+    }
+    let j = fine("command.stopped")
+    j.n("processId", r.pid)
+    j.b("running", false)
+    j.b("signaled", was)
+    j.raw("command", show_ran(r))
+    reply(200, j.end())
+}
+
+/// Passes on what a detached command writes, until it ends or ten minutes are over.
+priv fn attach(mut l: Line, a: Ask, b0: Box) needs { World } fails { Fault } {
+    let b = ready(b0)?
+    let r = detached(b, a.parts[5])?
+    let at: [u64; 2] = [amount(a.q("stdoutOffset") ?? "0") ?? 0, amount(a.q("stderrOffset") ?? "0") ?? 0]
+    if !l.begin(a, 200, "application/x-ndjson", []) { return }
+    let first = frame("attached")
+    first.n("processId", r.pid)
+    first.n("stdoutOffset", at[0])
+    first.n("stderrOffset", at[1])
+    let here = l.tell(mut first)
+    let began = now_ms()
+    let spoke = began
+    while here {
+        let now = refresh(b, r) catch { Fault { why, .. } => {
+            let j = frame("error")
+            j.s("error", "sandbox_unresponsive")
+            j.s("message", why)
+            let _ = l.tell(mut j)
+            break
+        } }
+        let moved = false
+        for i in 0..2u64 {
+            let size = if i == 0 { now.out } else { now.err }
+            if at[i] >= size { continue }
+            let data = part_of(b, "${r.dir}/${r.id}.${if i == 0 { "log" } else { "err.log" }}", at[i], 262_144)
+            let n = if now.finished > 0 && at[i] + data.len() >= size { data.len() } else { whole_letters(data) }
+            if n == 0 { continue }
+            at[i] += n
+            moved = true
+            let j = frame(if i == 0 { "stdout" } else { "stderr" })
+            j.s("data", std.text.from_utf8_lossy(data.view_of()[..n]))
+            j.n("nextOffset", at[i])
+            here = here && l.tell(mut j)
+        }
+        let t = now_ms()
+        if moved {
+            spoke = t
+            continue
+        }
+        if now.finished > 0 {
+            let j = frame("exit")
+            j.s("status", if now.status == "lost" { "lost" } else { "exited" })
+            if now.code >= 0 { j.i("exitCode", now.code) } else { j.raw("exitCode", "null") }
+            j.so("signal", now.signal)
+            let _ = l.tell(mut j)
+            break
+        }
+        if t > began + 600_000 {
+            let j = frame("reconnect")
+            j.n("stdoutOffset", at[0])
+            j.n("stderrOffset", at[1])
+            let _ = l.tell(mut j)
+            break
+        }
+        if t > spoke + 15_000 {
+            spoke = t
+            let j = frame("heartbeat")
+            here = l.tell(mut j)
+        }
+        std.sys.Clock.sleep(std.time.millis(150))
+    }
+    let _ = l.end()
+}
+
+/// Before a sandbox stops, what its detached commands said is taken along. None of them lives on.
+pub fn collect(b: Box) needs { World } {
+    for id in Book.ids("ran") {
+        if !id.starts_with("${b.id}/") { continue }
+        let .Some(r) = find<Ran>("ran", id) else { continue }
+        if r.mode != "detached" || (std.sys.Fs.exists(ran_file(r, false)) ?? false) { continue }
+        let d = if b.pid > 0 { refresh(b, r) ?? r.clone() } else { r.clone() }
+        if d.finished == 0 {
+            d.status = "lost"
+            d.finished = now_ms()
+        }
+        keep("ran", id, d)
+        if b.pid > 0 && boat_of(b).monitoring { write_ran(b, d, part_of(b, "${d.dir}/${d.id}.log", d.out.saturating_sub(2 * LOUD), 2 * LOUD), part_of(b, "${d.dir}/${d.id}.err.log", d.err.saturating_sub(2 * LOUD), 2 * LOUD)) }
+    }
+}
+
+/// Takes away notes of commands from before yesterday, and those of sandboxes that are gone.
+pub fn forget_commands(now: u64) needs { World } {
+    for id in Book.ids("ran") {
+        let .Some(r) = find<Ran>("ran", id) else { continue }
+        if box(r.box) is .Some(_) && (r.finished == 0 && r.mode == "detached" || std.num.max(r.started, r.finished) + 86_400_000 > now * 1000) { continue }
+        Book.drop("ran", id)
+        for e in [false, true] { std.sys.Fs.remove(ran_file(r, e)) ?? () }
+    }
+}
+
+priv fn history(a: Ask, b: Box) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    let all: Vec<Ran> = []
+    for id in Book.ids("ran") { if id.starts_with("${b.id}/") && find<Ran>("ran", id) is .Some(r) { all.push(r) } }
+    if n == 5 {
+        let modes = a.q("mode") ?? ""
+        let some: Vec<Ran> = [r.clone() for r in all if (modes.len() == 0 || modes == "commands" || modes.split(",").contains(r.mode)) && (if a.q("q") is .Some(t) { small(r.command).contains(small(t)) } else { true }) && (if a.q("startedAfter") is .Some(t) { iso(r.started) >= t } else { true })]
+        some.sort_by({ x, y => y.started.cmp(x.started) })
+        let limit = page_limit(a, 20, 100)?
+        let from = std.num.min(page_start(a), some.len())
+        let to = std.num.min(from + limit, some.len())
+        let j = fine("command.list")
+        j.raw("commands", list([show_ran(r) for r in some.slice(from, to)]))
+        if to < some.len() { j.s("nextCursor", "c$to") } else { j.raw("nextCursor", "null") }
+        return reply(200, j.end())
+    }
+    let found: Option<Ran> = .None
+    for r in all { if r.id == a.parts[5] { found = .Some(r.clone()) } }
+    let .Some(r0) = found else { fail no(404, "not_found", "There is no such command.") }
+    let r = if r0.mode == "detached" && b.status == "running" { refresh(b, r0) ?? r0 } else { r0 }
+    if n == 6 {
+        let j = fine("command.info")
+        j.raw("command", show_ran(r))
+        return reply(200, j.end())
+    }
+    let err = a.q("stream") == .Some("stderr")
+    let size = if err { r.err } else { r.out }
+    let from = std.num.min(amount(a.q("offset") ?? "0") ?? 0, size)
+    let most = std.num.clamp(amount(a.q("limit") ?? "") ?? 1_048_576, 1, 1_048_576)
+    let stored = std.sys.Fs.read(ran_file(r, err)) ?? []
+    let data: Vec<u8> = if stored.len() > 0 || r.mode != "detached" || b.status != "running" { stored.view_of()[std.num.min(from, stored.len())..std.num.min(from + most, stored.len())].to_vec() } else { part_of(b, "${r.dir}/${r.pid}.${if err { "err.log" } else { "log" }}", from, most) }
+    let coded = a.q("encoding") == .Some("base64")
+    let j = fine("command.logs")
+    j.s("commandId", r.id)
+    j.s("stream", if err { "stderr" } else { "stdout" })
+    j.n("offset", from)
+    j.n("nextOffset", from + data.len())
+    j.n("size", size)
+    j.s("encoding", if coded { "base64" } else { "utf8" })
+    j.s("data", if coded { std.enc.base64_str(data, .Standard) } else { std.text.from_utf8_lossy(data) })
+    j.b("done", r.finished > 0 && (data.len() == 0 || from + data.len() >= size))
+    reply(200, j.end())
+}
+
+priv fn processes(b: Box) -> Reply needs { World } fails { Fault } {
+    let j = fine("process.list")
+    let rows: Vec<str> = []
+    let live = b.status == "running"
+    if live {
+        let e = run_in(b, hut.wire.Exec { argv: ["ps", "-eo", "pid=,ppid=,user:32=,pcpu=,rss=,etimes=,args=", "--sort=-pcpu", "-ww"], user: "root", cwd: "/" }, [], 20_000, { _k, _d => true })?
+        for line in e.out.text().split("\n") {
+            let w: Vec<str> = [x.clone() for x in line.split(" ") if x.len() > 0]
+            if w.len() < 7 || w[6].starts_with("[") || w[6] == "ps" { continue }
+            let p = js()
+            p.n("pid", amount(w[0]) ?? 0)
+            p.n("parentPid", amount(w[1]) ?? 0)
+            p.s("user", w[2])
+            p.raw("cpuPercent", if is_number(std.text.join(w[3].split("."), "")) { w[3].clone() } else { "0" })
+            p.raw("memoryMB", "${(amount(w[4]) ?? 0) / 1024}")
+            p.s("startedAt", iso(now_ms().saturating_sub((amount(w[5]) ?? 0) * 1000)))
+            p.s("command", clip(std.text.join(w.slice(6, w.len()), " "), 1000))
+            p.raw("commandId", "null")
+            rows.push(p.end())
+        }
+    }
+    j.b("live", live)
+    j.raw("sampledAt", when(if live { now_ms() } else { 0 }))
+    j.n("total", rows.len())
+    j.raw("processes", list(rows.slice(0, std.num.min(rows.len(), 500))))
+    reply(200, j.end())
+}
+
+// Files
+
+/// Asks the agent for something with a file, as the user of the sandbox, and says what is wrong in boat's words.
+priv fn about_file(b: Box, f: hut.wire.File) -> hut.wire.Done needs { World } fails { Fault } {
+    let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { user: "user", ..f.clone() }))) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
+    let x = c.next(120_000)
+    c.close()
+    let .Some(y) = x else { fail no(504, "sandbox_unresponsive", "The sandbox didn't answer.") }
+    if y.kind == 'd' { return std.json.decode_bytes<hut.wire.Done>(y.body) ?? hut.wire.Done {} }
+    fail file_fault(std.text.from_utf8_lossy(y.body))
+}
+
+priv fn file_fault(why: str) -> Fault { if why.contains("There is no") || small(why).contains("no such file") || small(why).contains("not found") { no(404, "file_not_found", why) } else if small(why).contains("permission") || small(why).contains("denied") || why.contains("doesn't allow") { no(403, "file_forbidden", why) } else { no(400, "file_failed", why) } }
+
+priv fn show_entry(e: hut.wire.Entry, path: str) -> Js {
+    let j = js()
+    j.s("name", piece(path, (path.rfind("/") ?? 0) + 1, path.len()))
+    j.s("path", path)
+    j.b("isDir", e.kind == "folder")
+    j.b("isSymlink", e.kind == "link")
+    j.n("size", e.size)
+    j.s("mode", octal(e.mode))
+    j.s("modifiedAt", iso(e.changed))
+    j
+}
+
+pub fn octal(n: u64) -> str { "${n >> 9 & 7}${n >> 6 & 7}${n >> 3 & 7}${n & 7}" }
+
+pub fn from_octal(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 5 { return .None }
+    let n: u64 = 0
+    for ch in std.bytes.of_str(s) {
+        if ch < '0' || ch > '7' { return .None }
+        n = n * 8 + (ch - '0').to_u64()
+    }
+    if n > 0o7777 { .None } else { .Some(n) }
+}
+
+/// The answer about one file: what it is now.
+priv fn file_info(b: Box, path: str, kind: str) -> Reply needs { World } fails { Fault } {
+    let d = about_file(b, hut.wire.File { what: "info", path: path.clone() })?
+    if d.entries.len() == 0 { fail no(404, "file_not_found", "There is no $path.") }
+    if d.entries.len() == 0 { fail no(404, "file_not_found", "There is no $path.") }
+    let x = show_entry(d.entries[0], path)
+    let e = x.end()
+    reply(200, "{\"ok\":true,\"type\":\"$kind\",\"success\":true,${e[1..]}")
+}
+
+priv fn files(mut l: Line, a: Ask, w: Who, b0: Box) -> Reply needs { World } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    let what = if n > 5 { a.parts[5].clone() } else { "" }
+    let writes = m != "GET" && what != "download-url"
+    may_do(w, if what == "changes" { "exec" } else if writes { "file.write" } else { "file.read" })?
+    let q = if m == "POST" || m == "PUT" { boat_wish(l.body(a, 8 << 20)?)? } else { Wish { v: std.json.object().finish() } }
+    let b = ready(b0)?
+    let talk = talk_of(Book.home(), b.jail)
+    let given = if q.has("path") { q.text("path", "path must be a string.")? ?? "" } else { a.q("path") ?? "" }
+    if n == 5 {
+        if given.len() == 0 { fail no(400, "invalid_path", "path is required.") }
+        let path = boat_path(given)?
+        match m {
+            "GET" => {
+                let d = about_file(b, hut.wire.File { what: "info", path: path.clone() })?
+                if d.entries.len() > 0 && d.entries[0].kind == "folder" { fail no(400, "is_directory", "$path is a directory.") }
+                let data = read_whole(b, path)?
+                let coded = a.q("encoding") == .Some("base64")
+                let j = fine("file.read")
+                j.b("success", true)
+                j.s("path", path)
+                j.s("encoding", if coded { "base64" } else { "utf8" })
+                j.n("size", data.len())
+                j.s("content", if coded { std.enc.base64_str(data, .Standard) } else { std.text.from_utf8_lossy(data) })
+                return reply(200, j.end())
+            }
+            "PUT" => {
+                let content = q.text("content", "content must be a string.")? ?? fail no(400, "invalid_content", "content is required.")
+                let coded = (q.text("encoding", "encoding must be utf8 or base64.")? ?? "utf8") == "base64"
+                let data: Vec<u8> = if coded { std.enc.base64_decode_vec(std.bytes.of_str(content), .Standard) ?? fail no(400, "invalid_content", "content is not valid base64.") } else { std.bytes.of_str(content) }
+                if data.len() > INLINE { fail too_large(data.len()) }
+                put_file(talk, path, data) catch { Silent { why } => fail file_fault(why) }
+                let j = fine("file.written")
+                j.b("success", true)
+                j.s("path", path)
+                j.s("encoding", if coded { "base64" } else { "utf8" })
+                j.n("size", data.len())
+                return reply(200, j.end())
+            }
+            "DELETE" => {
+                if path == BOAT_HOME || path == "/tmp" { fail no(400, "invalid_path", "$path itself can't be deleted.") }
+                let _ = about_file(b, hut.wire.File { what: "delete", path: path.clone(), deep: a.q("recursive") == .Some("true") })?
+                let j = fine("file.deleted")
+                j.b("success", true)
+                j.s("path", path)
+                return reply(200, j.end())
+            }
+            _ => fail no(405, "method_not_allowed", "This address doesn't know ${clip(m, 20)}.")
+        }
+    }
+    let path = if what == "move" || what == "replace" || what == "changes" { "" } else { boat_path(given)? }
+    match "$m $what" {
+        "GET list" => {
+            let d = about_file(b, hut.wire.File { what: "list", path: path.clone(), most: 10_000 })?
+            let j = fine("file.list")
+            j.b("success", true)
+            j.s("path", path)
+            let rows: Vec<str> = []
+            for e in d.entries {
+                let x = show_entry(e, "$path/${e.name}")
+                rows.push(x.end())
+            }
+            j.raw("files", list(rows))
+            j.b("truncated", d.more)
+            return reply(200, j.end())
+        }
+        "GET info" => return file_info(b, path, "file.info")?
+        "GET search" => {
+            let pattern = a.q("pattern") ?? fail no(400, "invalid_pattern", "pattern is required.")
+            let e = run_long(b, hut.wire.Exec { argv: ["sh", "-c", "[ -e \"$$1\" ] || { echo \"There is no $$1.\" >&2; exit 3; }; find \"$$1\" -mindepth 1 -name \"$$2\" -print0 | head -z -n 10001", "hut", path.clone(), pattern], user: "user", cwd: "/" }, [], 120_000, LOUD, { _k, _d => true })?
+            if e.code == 3 { fail no(404, "file_not_found", "There is no $path.") }
+            let found = [x.clone() for x in e.out.text().split("\0") if x.len() > 0]
+            let j = fine("file.search")
+            j.b("success", true)
+            j.raw("files", quoted(found.slice(0, std.num.min(found.len(), 10_000))))
+            j.b("truncated", found.len() > 10_000)
+            let wrong_ = [x.clone() for x in e.err.text().split("\n") if x.trim().len() > 0]
+            if wrong_.len() > 0 { j.raw("errors", quoted(wrong_.slice(0, std.num.min(wrong_.len(), 100)))) }
+            return reply(200, j.end())
+        }
+        "GET find" => {
+            let pattern = a.q("pattern") ?? fail no(400, "invalid_pattern", "pattern is required.")
+            let e = run_long(b, hut.wire.Exec { argv: ["sh", "-c", "grep -rnIZ $$1 -e \"$$2\" -- \"$$3\" > /tmp/.hut-find-$$$$ 2> /tmp/.hut-err-$$$$; c=$$?; head -n 1001 /tmp/.hut-find-$$$$; head -c 8000 /tmp/.hut-err-$$$$ >&2; rm -f /tmp/.hut-find-$$$$ /tmp/.hut-err-$$$$; exit $$c", "hut", if a.q("regex") == .Some("true") { "-E" } else { "-F" }, pattern, path.clone()], user: "user", cwd: "/" }, [], 120_000, LOUD, { _k, _d => true })?
+            if e.code == 2 && e.out.all == 0 { fail no(400, "invalid_pattern", clip(e.err.text().trim(), 300)) }
+            let rows: Vec<str> = []
+            for line in e.out.text().split("\n") {
+                let cut = line.find("\0") ?? continue
+                let rest = line[cut + 1..].clone()
+                let colon = rest.find(":") ?? continue
+                let x = js()
+                x.s("file", line[..cut])
+                x.n("line", amount(rest[..colon]) ?? 0)
+                let t = rest[colon + 1..].clone()
+                x.s("content", clip(t, 500))
+                rows.push(x.end())
+            }
+            let j = fine("file.find")
+            j.b("success", true)
+            j.raw("matches", list(rows.slice(0, std.num.min(rows.len(), 1000))))
+            j.b("truncated", rows.len() > 1000)
+            let wrong_ = [x.clone() for x in e.err.text().split("\n") if x.trim().len() > 0]
+            if wrong_.len() > 0 { j.raw("errors", quoted(wrong_)) }
+            return reply(200, j.end())
+        }
+        "GET changes" => return changes(b)?
+        "POST folder" => {
+            let mode = mode_in(q)?
+            let _ = about_file(b, hut.wire.File { what: "folder", path: path.clone(), mode: mode ?? 0 })?
+            return file_info(b, path, "folder.created")?
+        }
+        "POST permissions" => {
+            let mode = mode_in(q)? ?? fail no(400, "invalid_mode", "mode is required, as in \"755\".")
+            let _ = about_file(b, hut.wire.File { what: "mode", path: path.clone(), mode })?
+            return file_info(b, path, "file.permissions_set")?
+        }
+        "POST move" => {
+            let from = boat_path(q.text("source", "source must be a string.")? ?? fail no(400, "invalid_path", "source is required."))?
+            let to = boat_path(q.text("destination", "destination must be a string.")? ?? fail no(400, "invalid_path", "destination is required."))?
+            if !(q.flag("overwrite", "overwrite must be a boolean.")? ?? false) && (try about_file(b, hut.wire.File { what: "info", path: to.clone() })) is .Ok(_) { fail no(409, "file_exists", "$to is there already. Send overwrite to replace it.") }
+            let e = run_in(b, hut.wire.Exec { argv: ["sh", "-c", "mkdir -p -- \"$$(dirname -- \"$$2\")\" && mv -fT -- \"$$1\" \"$$2\"", "hut", from.clone(), to.clone()], user: "user", cwd: "/" }, [], 600_000, { _k, _d => true })?
+            if e.code != 0 { fail file_fault(clip(e.err.text().trim(), 300)) }
+            let j = fine("file.moved")
+            j.b("success", true)
+            j.s("path", from)
+            j.s("destination", to)
+            return reply(200, j.end())
+        }
+        "POST replace" => {
+            let paths = q.texts("paths", "paths must be a list of strings.")? ?? []
+            let old = q.text("pattern", "pattern must be a string.")? ?? ""
+            let new = q.text("newValue", "newValue must be a string.")? ?? fail no(400, "invalid_content", "newValue is required. Use \"\" to delete the matches.")
+            if paths.len() == 0 || paths.len() > 100 || old.len() == 0 { fail no(400, "invalid_request", "Send 1 to 100 paths, and a pattern.") }
+            let rows: Vec<str> = []
+            for p in paths {
+                let x = js()
+                let r: Result<u64, Fault> = try { replace_in(b, boat_path(p)?, old, new)? }
+                x.s("file", p)
+                x.b("success", r is .Ok(_))
+                match r {
+                    .Ok(k) => x.n("replacements", k)
+                    .Err(f) => x.s("error", f.why)
+                }
+                rows.push(x.end())
+            }
+            let j = fine("file.replaced")
+            j.b("success", true)
+            j.raw("results", list(rows))
+            return reply(200, j.end())
+        }
+        "POST download-url" | "POST upload-url" => {
+            let up = what == "upload-url"
+            let why = "ttlSeconds must be an integer between 1 and 3600."
+            let until = now_s() + (coded(try q.whole("ttlSeconds", 1, 3600, why), "invalid_ttl")? ?? 900)
+            let token = link_for(b.id, path, up, until)
+            let s = Book.set()
+            let j = fine(if up { "file.upload_url" } else { "file.download_url" })
+            j.s("url", "${s.scheme}://api.${s.domain}/api/v1/file-links/$token")
+            j.s("method", if up { "PUT" } else { "GET" })
+            j.s("path", path)
+            j.s("expiresAt", iso(until * 1000))
+            return reply(200, j.end())
+        }
+        _ => {}
+    }
+    fail no(404, "not_found", "There is nothing at this address.")
+}
+
+priv fn mode_in(q: Wish) -> Option<u64> fails { Fault } {
+    let .Some(t) = q.text("mode", "mode must be a string like \"755\".")? else { return .None }
+    .Some(from_octal(t) ?? fail no(400, "invalid_mode", "mode must be octal, as in \"755\"."))
+}
+
+priv fn too_large(size: u64) -> Fault { Fault { detail: "{\"maxBytes\":$INLINE,\"sizeBytes\":$size}", ..no(413, "file_too_large", "The file is larger than 5 MiB. Use a download or an upload URL.") } }
+
+/// A file of at most 5 MB.
+priv fn read_whole(b: Box, path: str) -> Vec<u8> needs { World } fails { Fault } {
+    let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "read", path: path.clone(), user: "user", most: INLINE + 1 }))) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
+    defer c.close()
+    let out = std.bytes.Bytes.new()
+    while true {
+        let f = c.next(60_000) ?? fail no(504, "sandbox_unresponsive", "The sandbox didn't answer.")
+        match f.kind {
+            'o' => {
+                out.push_bytes(f.body)
+                if out.len() > INLINE + 1 { fail too_large(out.len()) }
+            }
+            'd' => {
+                let d = std.json.decode_bytes<hut.wire.Done>(f.body) ?? hut.wire.Done {}
+                if out.len() > INLINE { fail too_large(std.num.max(d.size, out.len())) }
+                return std.bytes.Bytes.into_vec(move out)
+            }
+            _ => fail file_fault(std.text.from_utf8_lossy(f.body))
+        }
+    }
+    []
+}
+
+priv fn replace_in(b: Box, path: str, old: str, new: str) -> u64 needs { World } fails { Fault } {
+    let data = read_whole(b, path)?
+    let from = std.bytes.of_str(old)
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let at: u64 = 0
+    let count: u64 = 0
+    while true {
+        let i = std.bytes.find(data, at, data.len(), from)
+        if i >= data.len() { break }
+        out.push_bytes(data.view_of()[at..i])
+        out.push_str(new)
+        if out.len() > INLINE { fail too_large(out.len()) }
+        at = i + from.len()
+        count += 1
+    }
+    if count == 0 { return 0 }
+    out.push_bytes(data.view_of()[at..])
+    if out.len() > INLINE { fail too_large(out.len()) }
+    put_file(talk_of(Book.home(), b.jail), path, out) catch { Silent { why } => fail file_fault(why) }
+    count
+}
+
+/// What isn't committed yet, in every checkout of git that is in the home.
+priv fn changes(b: Box) -> Reply needs { World } fails { Fault } {
+    let script = "export GIT_OPTIONAL_LOCKS=0; find $BOAT_HOME -maxdepth 6 \\( -name node_modules -prune \\) -o -name .git -print 2> /dev/null | head -n 200 | while read -r g; do d=$${g%/.git}; printf 'D%s\\0' \"$$d\"; printf 'B%s\\0' \"$$(git -C \"$$d\" symbolic-ref --short -q HEAD)\"; timeout 20 git -C \"$$d\" status --porcelain=v1 -z --untracked-files=all 2> /dev/null; done"
+    let e = run_long(b, hut.wire.Exec { argv: ["sh", "-c", script], user: "user", cwd: "/" }, [], 60_000, LOUD, { _k, _d => true })?
+    let outs: Vec<str> = []
+    let rows: Vec<str> = []
+    let dir = ""
+    let branch = ""
+    let count: u64 = 0
+    let parts = e.out.text().split("\0")
+    let i: u64 = 0
+    while i <= parts.len() {
+        let p = if i < parts.len() { parts[i].clone() } else { "D" }
+        i += 1
+        if p.starts_with("D") && (p.len() == 1 || p.byte(1) == '/') {
+            if dir.len() > 0 {
+                let j = js()
+                j.s("path", dir)
+                j.so("branch", branch)
+                j.raw("changes", list(rows))
+                outs.push(j.end())
+            }
+            dir = p[1..].clone()
+            rows = []
+            branch = ""
+            continue
+        }
+        if p.starts_with("B") && (p.len() < 3 || p.byte(2) != ' ' || branch.len() == 0 && rows.len() == 0) && !(p.len() > 3 && p.byte(2) == ' ') {
+            branch = p[1..].clone()
+            continue
+        }
+        if p.len() < 4 || count >= 5000 { continue }
+        count += 1
+        let x = piece(p, 0, 2)
+        let j = js()
+        j.s("path", "$dir/${piece(p, 3, p.len())}")
+        if x == "??" { j.s("status", "untracked") } else if x.contains("R") {
+            j.s("status", "renamed")
+            if i < parts.len() { j.s("from", "$dir/${parts[i]}") }
+            i += 1
+        } else if x.contains("A") { j.s("status", "added") } else if x.contains("D") { j.s("status", "deleted") } else { j.s("status", "modified") }
+        rows.push(j.end())
+    }
+    let j = fine("file.changes")
+    j.b("success", true)
+    j.raw("checkouts", list(outs))
+    j.b("truncated", count >= 5000 || e.late)
+    reply(200, j.end())
+}
+
+/// A link that carries one file, one way, for a while.
+priv fn link_for(id: str, path: str, up: bool, until: u64) -> str needs { Book, std.sys.Random } {
+    let what = std.enc.hex_str(std.bytes.of_str("${if up { "u" } else { "d" }} $id $until $path"))
+    "$what.${signed(sign_secret(), "file $what")[..40]}"
+}
+
+/// Brings a file in or out with a link. Whoever has the link may do that.
+pub fn file_link(mut l: Line, a: Ask, rid: str) -> Option<Reply> needs { World } {
+    let r: Result<Option<Reply>, Fault> = try { carry_file(mut l, a)? }
+    match r {
+        .Ok(x) => x.clone()
+        .Err(f) => .Some(oops(f, rid))
+    }
+}
+
+priv fn carry_file(mut l: Line, a: Ask) -> Option<Reply> needs { World } fails { Fault } {
+    let gone = no(403, "link_expired", "This link is not valid any more.")
+    let t = a.parts[3].split(".")
+    if t.len() != 2 || !same(t[1], signed(sign_secret(), "file ${t[0]}")[..40]) { fail gone }
+    let said = std.text.from_utf8_lossy(std.enc.hex_decode_vec(t[0]) ?? fail gone)
+    let w = said.split(" ")
+    if w.len() < 4 || (std.num.parse_u64(w[2]) ?? 0) < now_s() { fail gone }
+    let path = std.text.join(w.slice(3, w.len()), " ")
+    let up = w[0] == "u"
+    if up && a.method != "PUT" || !up && a.method != "GET" && a.method != "HEAD" { fail no(405, "method_not_allowed", "This link is for ${if up { "PUT" } else { "GET" }}.") }
+    let b = ready(box(w[1]) ?? fail no(404, "not_found", "Sandbox not found."))?
+    Now.enter(b.id)
+    defer Now.leave(b.id)
+    let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: if up { "write" } else { "read" }, path: path.clone(), user: "user" }))) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
+    defer c.close()
+    if up {
+        let _ = l.pour(a, std.u64.MAX, { piece => c.say('i', piece) })?
+        let _ = c.say('j', [])
+        let f = c.next(120_000) ?? fail no(504, "sandbox_unresponsive", "The sandbox didn't answer.")
+        if f.kind == 'n' { fail file_fault(std.text.from_utf8_lossy(f.body)) }
+        return .Some(reply(200, "{\"ok\":true}"))
+    }
+    let begun = false
+    while true {
+        let f = c.next(120_000) ?? break
+        if f.kind == 'n' { fail file_fault(std.text.from_utf8_lossy(f.body)) }
+        if !begun {
+            begun = true
+            let name = path[(path.rfind("/") ?? 0) + 1..].clone()
+            if !l.begin(a, 200, "application/octet-stream", [("Content-Disposition", "attachment; filename*=UTF-8''${encoded(name)}")]) { return .None }
+        }
+        if f.kind == 'd' {
+            let _ = l.end()
+            return .None
+        }
+        if !l.piece(f.body) { return .None }
+    }
+    .None
+}
+
+/// Everything that is about one sandbox of boat and has a name of its own.
+pub fn boat_inside(mut l: Line, a: Ask, w: Who, b: Box) -> Option<Reply> needs { World, Names } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    let what = a.parts[4].clone()
+    match what {
+        "commands" => {
+            may_do(w, "exec")?
+            if n == 5 && m == "POST" { return command(mut l, a, b)? }
+            if n == 6 && m == "GET" { return .Some(command_status(a, b)?) }
+            if n == 6 && m == "DELETE" { return .Some(stop_command(a, b)?) }
+            if n == 7 && a.parts[6] == "stream" && m == "GET" {
+                attach(mut l, a, b)?
+                return .None
+            }
+        }
+        "command-history" => if m == "GET" {
+            may_do(w, "exec")?
+            if !boat_of(b).monitoring { fail no(409, "monitoring_off", "This sandbox was made with monitoring off.") }
+            return .Some(history(a, b)?)
+        }
+        "processes" => if m == "GET" && n == 5 {
+            may_do(w, "sandbox.read")?
+            return .Some(processes(b)?)
+        }
+        "files" => return .Some(files(mut l, a, w, b)?)
+        _ => return .Some(boat_about(mut l, a, w, b)?)
+    }
+    fail no(404, "not_found", "There is nothing at this address.")
+}
+
+test "letters that arrive in pieces" {
+    assert whole_letters(b"abc") == 3 && whole_letters([0x61, 0xe2, 0x82]) == 1 && whole_letters([0xe2, 0x82, 0xac]) == 3 && whole_letters([0xf0, 0x9f]) == 0 && whole_letters([]) == 0
+    assert octal(0o755) == "0755" && from_octal("644") == .Some(0o644) && from_octal("9") is .None
+    assert signal_name(15) == "SIGTERM" && signal_name(0) == ""
+}

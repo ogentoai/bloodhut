@@ -1,0 +1,150 @@
+namespace hut.server
+
+priv const WHAT: str = "network must be \"allow-all\", \"deny-all\", or an object with any of allow, proxy and rules."
+
+/// The value of `network` at Agent37: "allow-all", "deny-all", or an object.
+pub fn read_network(v: std.json.Value) -> Network fails { Fault } {
+    if v.as_str() is .Some(s) {
+        if s == "allow-all" { return Network {} }
+        if s == "deny-all" { return Network { mode: "shut" } }
+        fail bad(WHAT)
+    }
+    if !v.is_object() { fail bad(WHAT) }
+    let n = Network {}
+    for m in members(v) {
+        match m.0 {
+            "allow" => {
+                if !m.1.is_array() || m.1.len() > 100 { fail bad("network.allow must be a list of up to 100 domains and IPv4 addresses or ranges.") }
+                n.mode = "list"
+                for e in items(m.1) { n.allow.push(entry_of(e.as_str() ?? fail bad("network.allow must be a list of up to 100 domains and IPv4 addresses or ranges."))?) }
+            }
+            "proxy" => if !m.1.is_null() { n.proxy = proxy_of(m.1.as_str() ?? fail bad("network.proxy must be a URL."))? }
+            "rules" => {
+                if !m.1.is_object() || m.1.len() > 100 { fail bad("network.rules must be an object of up to 100 sites.") }
+                let heavy: u64 = 0
+                for r in members(m.1) {
+                    let rule = rule_of(r.0, r.1)?
+                    if rule.heads.len() > 0 || rule.forward.len() > 0 { heavy += 1 }
+                    n.rules.push(rule)
+                }
+                if heavy > 20 { fail bad("At most 20 sites can have headers or forward_to.") }
+            }
+            _ => fail bad("Unknown network field \"${m.0}\". Use allow, proxy and rules.")
+        }
+    }
+    n
+}
+
+/// A name of a site, maybe with a star before it. Nothing if it isn't one.
+pub fn site_of(raw: str) -> Option<str> {
+    let s = small(raw.trim())
+    if s.ends_with(".") { s = s[..s.len() - 1].clone() }
+    let bare = if s.starts_with("*.") { s[2..].clone() } else { s.clone() }
+    if bare.len() == 0 || bare.len() > 253 || !bare.contains(".") || !is_word(bare, ".-_") || bare.starts_with(".") || bare.ends_with(".") || bare.contains("..") { return .None }
+    for l in bare.split(".") { if l.len() > 63 || l.starts_with("-") || l.ends_with("-") { return .None } }
+    // The last part of an address is a number. That of a name never is.
+    let parts = bare.split(".")
+    if is_number(parts[parts.len() - 1]) { return .None }
+    .Some(s)
+}
+
+/// An entry of a list: a site, or addresses in their shortest form.
+pub fn entry_of(raw: str) -> str fails { Fault } {
+    if site_of(raw) is .Some(s) { return s }
+    addresses_of(raw) ?? fail bad("network.allow: \"${clip(raw, 80)}\" is not a domain or an IPv4 address or range.")
+}
+
+/// An address or a range of them, written as a range that begins where it begins.
+pub fn addresses_of(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let cut = s.find("/") ?? s.len()
+    let ip = std.sys.Ipv4Addr.parse(s[..cut]) ?? return .None
+    let bits: u64 = if cut < s.len() { amount(s[cut + 1..]) ?? return .None } else { 32 }
+    if bits > 32 { return .None }
+    let mask: u32 = if bits == 0 { 0 } else { (0xffff_ffffu64 << (32 - bits) & 0xffff_ffff).to_u32() }
+    .Some("${std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits(ip.bits() & mask))}/$bits")
+}
+
+priv fn proxy_of(raw: str) -> str fails { Fault } {
+    let s = raw.trim()
+    let why = "network.proxy must be a socks5://, http:// or https:// URL with a public host."
+    if s.contains("***") { fail bad("network.proxy still has the hidden login in it. Send the real one.") }
+    let at = s.find("://") ?? fail bad(why)
+    let scheme = small(s[..at])
+    if scheme != "socks5" && scheme != "http" && scheme != "https" { fail bad(why) }
+    let rest = s[at + 3..].clone()
+    if rest.contains("/") && !rest.ends_with("/") || rest.len() == 0 { fail bad(why) }
+    "$scheme://${if rest.ends_with("/") { rest[..rest.len() - 1].clone() } else { rest }}"
+}
+
+priv fn rule_of(site: str, v: std.json.Value) -> Rule fails { Fault } {
+    let s = site_of(site) ?? fail bad("network.rules: \"${clip(site, 80)}\" is not a domain.")
+    if !v.is_object() { fail bad("network.rules: a site has an object with headers, forward_to, or neither.") }
+    let r = Rule { site: s.clone() }
+    for m in members(v) {
+        match m.0 {
+            "headers" => for h in members(m.1) {
+                let value = h.1.as_str() ?? fail bad("network.rules: the value of a header is text.")
+                if value == "***" { fail bad("network.rules: a header of $s still has its hidden value. Send the real one, or a saved key.") }
+                if value.contains("\n") || value.contains("\r") || value.len() > 8192 { fail bad("network.rules: the value of a header is one line of up to 8 KB.") }
+                let name = small(h.0)
+                let ours = ["host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "expect", "te", "trailer", "http2-settings", "x-forwarded-host"]
+                let taken = false
+                for o in ours { if o == name { taken = true } }
+                if taken || !is_word(name, "-_") || name.starts_with("proxy-") { fail bad("network.rules: the header ${clip(h.0, 60)} cannot be set.") }
+                r.heads.push(Pair { name: h.0.clone(), value })
+            }
+            "forward_to" => if !m.1.is_null() {
+                let to = m.1.as_str() ?? fail bad("network.rules: forward_to is an https:// URL.")
+                if !to.starts_with("https://") || to.contains("?") || to.contains("#") || to.contains("@") { fail bad("network.rules: forward_to is an https:// URL without a login, ? or #.") }
+                r.forward = to
+            }
+            _ => fail bad("network.rules: unknown field \"${m.0}\". Use headers and forward_to.")
+        }
+    }
+    if r.heads.len() > 20 { fail bad("network.rules: at most 20 headers per site.") }
+    r
+}
+
+/// The same value as it is shown: no secrets in it.
+pub fn show_network(n: Network) -> str {
+    if n.mode == "shut" { return "\"deny-all\"" }
+    if n.mode == "open" && n.proxy.len() == 0 && n.rules.len() == 0 { return "\"allow-all\"" }
+    let j = js()
+    if n.mode == "list" { j.raw("allow", quoted(n.allow)) }
+    if n.proxy.len() > 0 {
+        let at = (n.proxy.find("://") ?? 0) + 3
+        let login = n.proxy.find("@") ?? 0
+        j.s("proxy", if login > 0 { "${n.proxy[..at]}***${n.proxy[login..]}" } else { n.proxy.clone() })
+    }
+    if n.rules.len() > 0 {
+        let all = js()
+        for r in n.rules {
+            let one = js()
+            if r.heads.len() > 0 {
+                let heads = js()
+                // A saved key is shown by its name, and can be sent back.
+                for h in r.heads { heads.s(h.name, if h.value.contains("{{") && h.value.contains("}}") { h.value.clone() } else { "***" }) }
+                one.raw("headers", heads.end())
+            }
+            if r.forward.len() > 0 { one.s("forward_to", r.forward) }
+            all.raw(r.site, one.end())
+        }
+        j.raw("rules", all.end())
+    }
+    j.end()
+}
+
+test "networks as people write them" {
+    let n = read_network(std.json.Value.parse("{\"allow\":[\"GitHub.com\",\"*.npmjs.org\",\"203.0.113.9/24\",\"8.8.8.8\"]}")?)?
+    assert show_network(n) == "{\"allow\":[\"github.com\",\"*.npmjs.org\",\"203.0.113.0/24\",\"8.8.8.8/32\"]}"
+    assert show_network(read_network(std.json.Value.parse("\"allow-all\"")?)?) == "\"allow-all\""
+    let login = "name:word@"
+    let p = read_network(std.json.Value.parse("{\"proxy\":\"socks5://${login}1.2.3.4:1080\",\"rules\":{\"api.openai.com\":{\"headers\":{\"Authorization\":\"Bearer sk\",\"X\":\"{{KEY}}\"}}}}")?)?
+    assert show_network(p) == "{\"proxy\":\"socks5://***@1.2.3.4:1080\",\"rules\":{\"api.openai.com\":{\"headers\":{\"Authorization\":\"***\",\"X\":\"{{KEY}}\"}}}}"
+    for wrong in ["{\"allow\":[\"http://x.com\"]}", "{\"allow\":[\"1.2.3.4.5\"]}", "{\"allow\":[\"x\"]}", "{\"foo\":1}", "\"maybe\"", "{\"rules\":{\"a.com\":{\"headers\":{\"Host\":\"x\"}}}}"] {
+        let v = std.json.Value.parse(wrong)?
+        let r = try read_network(v)
+        assert r is .Err(_)
+    }
+}

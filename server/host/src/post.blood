@@ -1,0 +1,153 @@
+namespace hut.server
+
+// Webhooks: whoever asked for it hears it when a sandbox gets another status.
+
+priv struct Bag {
+    letters: Vec<Letter> = []
+    /// How many letters are under way to each address now.
+    under_way: Map<str, u64> = Map.new()
+}
+
+priv fn bag() -> Shared<Mutex<Bag>> { std.sync.Shared.new_mutex<Bag>(Bag {}) }
+
+/// So many letters wait at most. When somebody's server is down for long, the oldest are lost first.
+priv const BAG: u64 = 2000
+
+pub layer Post.Here: Post needs { Book, std.sys.Random, std.sys.Clock } {
+    let letters: Shared<Mutex<Bag>> = bag()
+
+    fn changed(b: Box, old: str) {
+        if b.home == "system" { return }
+        if b.boat is .Some(_) {
+            let kind = match b.status {
+                "running" => "sandbox.ready"
+                "failed" => "sandbox.error"
+                "stopped" => "sandbox.archived"
+                _ => return
+            }
+            let id = "evt_${hex_of(16)}"
+            let text = "{\"id\":\"$id\",\"type\":\"$kind\",\"createdAt\":\"${iso(now_ms())}\",\"data\":{\"sandbox\":{\"id\":\"${outer(b.id)}\",\"name\":${std.json.encode(b.name)}},\"previousState\":\"${state_of(old)}\",\"state\":\"${state_of(b.status)}\"}}"
+            for h in every<Hook>("hooks") { if h.home == b.home && h.way == "boat" && h.events.contains(kind) { write_down(letters, Letter { hook: h.id.clone(), id: id.clone(), body: text.clone(), at: now_s(), kind: kind.clone() }) } }
+            return
+        }
+        let body = ""
+        for h in every<Hook>("hooks") {
+            if h.home != b.home || h.way != "agent37" { continue }
+            if body.len() == 0 {
+                let d = js()
+                d.s("id", b.id)
+                d.s("status", b.status)
+                d.so("previous_status", old)
+                d.raw("status_reason", show_reason(b.reason))
+                d.so("name", b.name)
+                d.raw("metadata", if b.metadata.len() > 0 { b.metadata.clone() } else { "null" })
+                body = "{\"type\":\"instance.status.updated\",\"timestamp\":\"${iso(now_ms())}\",\"data\":${d.end()}}"
+            }
+            write_down(letters, Letter { hook: h.id.clone(), id: uuid(), body: body.clone(), at: now_s() })
+        }
+    }
+    fn write(l: Letter) { write_down(letters, l) }
+    fn next() -> Option<Letter> {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(letters, { mut b =>
+            let found: Option<u64> = .None
+            // Somebody whose server is slow or down only keeps themselves waiting.
+            for i in 0..b.letters.len() { if b.letters[i].due <= now && (b.under_way.lookup(b.letters[i].hook) ?? 0) < 2 {
+                found = .Some(i)
+                break
+            } }
+            if found is .Some(i) {
+                let l = b.letters[i].clone()
+                let _ = try b.letters.remove(i)
+                b.under_way.insert(l.hook.clone(), (b.under_way.lookup(l.hook) ?? 0) + 1)
+                .Some(l)
+            } else { Option<Letter>.None }
+        })
+    }
+    fn done(hook: str) {
+        std.sync.Shared.with_mutex(letters, { mut b =>
+            let n = b.under_way.lookup(hook) ?? 1
+            if n > 1 { b.under_way.insert(hook.clone(), n - 1) } else { let _ = b.under_way.remove(hook) }
+        })
+    }
+}
+
+priv fn write_down(letters: Shared<Mutex<Bag>>, l: Letter) {
+    std.sync.Shared.with_mutex(letters, { mut b =>
+        if b.letters.len() >= BAG { let _ = try b.letters.remove(0) }
+        b.letters.push(l.clone())
+    })
+}
+
+/// As in 6f1c0d0e-2a4b-4c1e-9d3a-8b7e5f0a1c2d
+pub fn uuid() -> str needs { std.sys.Random } {
+    let h = hex_of(16)
+    "${h[..8]}-${h[8..12]}-4${h[13..16]}-a${h[17..20]}-${h[20..]}"
+}
+
+/// The signature of Standard Webhooks.
+pub fn signature(secret: str, id: str, at: u64, body: str) -> str {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(if secret.starts_with("whsec_") { secret[6..].clone() } else { secret.clone() }), .Standard) ?? std.bytes.of_str(secret)
+    "v1,${std.enc.base64_str(std.crypto.hmac_sha256(raw, std.bytes.of_str("$id.$at.$body")), .Standard)}"
+}
+
+/// Brings letters round for as long as this server lives. One that doesn't arrive is tried again after a second, and after five more.
+pub fn deliver() needs { World } {
+    while true {
+        let .Some(l) = Post.next() else {
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue
+        }
+        if find<Hook>("hooks", l.hook) is .Some(h) {
+            let (status, why) = send_letter(h, l, l.tries + 1)
+            let ok = status >= 200 && status < 300
+            if !ok && l.tries < 2 { Post.write(Letter { tries: l.tries + 1, due: now_ms() + if l.tries == 0 { 1000 } else { 5000 }, ..l.clone() }) } else if !ok || h.failed_at > 0 {
+                revise<Hook>("hooks", l.hook, { mut x =>
+                    x.failed_at = if ok { 0 } else { now_s() }
+                    x.failed_status = if ok { 0 } else { status }
+                    x.failed_error = if ok { "" } else { why.clone() }
+                })
+            }
+        }
+        Post.done(l.hook)
+    }
+}
+
+/// Sends one letter, once. Gives the status, or a word for what went wrong.
+priv fn send_letter(h: Hook, l: Letter, turn_: u64) -> (u64, str) needs { World } {
+    let rest = h.url[8..].clone()
+    let end = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
+    let host = rest[..end].clone()
+    let name = host[..host.find(":") ?? host.len()].clone()
+    let port = if host.contains(":") { host[(host.find(":") ?? 0) + 1..].clone() } else { "443" }
+    // A name on the internet may point at something that is only for us. So it is looked up once, and that address is used.
+    let found = (shell("getent ahostsv4 ${sh(name)} | cut -d' ' -f1 | head -1") ?? "").trim()
+    if !is_public(found) { return (0, "connection_failed") }
+    let now = now_s()
+    let args: Vec<str> = ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "-m", "5", "--proto", "=https", "--resolve", "$name:$port:$found", "-X", "POST", "-H", "Content-Type: application/json", "-H", "User-Agent: Bloodhut/$VERSION"]
+    let heads: Vec<str> = if h.way == "boat" { ["X-Ascii-Event: ${l.kind}", "X-Ascii-Delivery: ${l.id}", "X-Ascii-Timestamp: $now", "X-Ascii-Signature: v1=${signed(h.secret, "${l.id}.$now.${l.body}")}", "X-Ascii-Attempt: $turn_"] } else { ["webhook-id: ${l.id}", "webhook-timestamp: $now", "webhook-signature: ${signature(h.secret, l.id, now, l.body)}"] }
+    for x in heads {
+        args.push("-H")
+        args.push(x.clone())
+    }
+    args.push("--data-raw")
+    args.push(l.body.clone())
+    args.push(h.url.clone())
+    let r = std.sys.Process.run_status(std.sys.Command { args, timeout_ns: 8_000_000_000, ..std.sys.command("curl") }) ?? return (0, "connection_failed")
+    let status = std.num.parse_u64(r.stdout.trim()) ?? 0
+    if r.status is .Code(c) { if c == 28 { return (0, "timeout") } else if c == 35 || c == 60 || c == 51 { return (0, "tls_error") } else if c != 0 && status == 0 { return (0, "connection_failed") } }
+    (status, "")
+}
+
+/// Is this an address on the internet, and not one of our own?
+pub fn is_public(ip: str) -> bool {
+    if addresses_of(ip) is .None { return false }
+    for r in PRIVATE.split(", ") { if within(r, ip) { return false } }
+    true
+}
+
+test "letters are signed as the standard says" {
+    // The example of Standard Webhooks itself.
+    assert signature("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw", "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, "{\"test\": 2432232314}") == "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    assert is_public("8.8.8.8") && !is_public("10.1.2.3") && !is_public("169.254.169.254") && !is_public("") && !is_public("127.0.0.1")
+}

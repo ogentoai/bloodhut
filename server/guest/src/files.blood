@@ -1,0 +1,146 @@
+namespace hut.agent
+
+priv fn kind_of(k: std.sys.FileKind) -> str {
+    match k {
+        .File => "file"
+        .Dir => "folder"
+        .Symlink => "link"
+        _ => "other"
+    }
+}
+
+priv fn entry(path: str, name: str) -> Option<hut.wire.Entry> needs { std.sys.Fs } {
+    let s = std.sys.Fs.lstat(path) ?? return .None
+    .Some(hut.wire.Entry { name: name.clone(), kind: kind_of(s.kind), size: s.len, mode: s.mode.to_u64() & 0o7777, changed: (s.modified.ns / 1_000_000).to_u64(), to: if s.kind is .Symlink { std.sys.Fs.read_link(path) ?? "" } else { "" } })
+}
+
+/// Everything about files that a command could also do, without needing one in the image.
+pub fn file(conn: i32, mut box: hut.wire.Inbox, f: hut.wire.File, h: Home) needs { Sys, std.sys.Fs } fails { Trouble } {
+    let .Some(g) = h.go.clone() else { fail trouble("This machine has no sandbox yet.") }
+    enter(h)?
+    // A process that is in the sandbox itself, and not only its children, because of how Linux counts processes.
+    if h.first <= 0 && !move_in() { fail trouble("The system of this sandbox can't be entered.") }
+    let .Some(p) = person(if f.user.len() > 0 { f.user.clone() } else { g.user.clone() }, "") else { fail trouble("There is no such user in this sandbox.") }
+    let _ = Sys.umask(0o022)
+    if !wear(p) { fail trouble("This user can't be worn.") }
+    let at = if f.path.starts_with("/") { f.path.clone() } else if f.path == "~" { p.home.clone() } else if f.path.starts_with("~/") { "${p.home}/${f.path[2..]}" } else { "${p.home}/${f.path}" }
+    at = std.path.normalize(at)
+    try {
+        match f.what {
+            "read" => {
+                let s = std.sys.Fs.stat(at)?
+                if s.kind is .Dir { fail trouble("$at is a folder.") }
+                let fd = open(at, 0, 0)
+                if fd < 0 { fail trouble("$at can't be read.") }
+                let left = if f.most == 0 { std.u64.MAX } else { f.most }
+                if f.from > 0 { let _ = skip(fd, f.from) }
+                let buf: [u8; 262144] = [0; 262144]
+                while left > 0 {
+                    let n = Sys.read(fd, mut buf)
+                    if n <= 0 { break }
+                    let part_ = std.num.min(n.to_u64(), left)
+                    if !say(conn, 'o', buf[..part_]) { return }
+                    left -= part_
+                }
+                let _ = say_json(conn, 'd', hut.wire.Done { size: s.len })
+            }
+            "write" => {
+                let dir = std.path.parent(at) ?? "/"
+                folders(dir, 0o755)
+                // If the name is a link, the file it leads to is written.
+                let real = std.sys.Fs.resolve(at) ?? at.clone()
+                let old: u32 = if (try std.sys.Fs.stat(real)) is .Ok(s) { s.mode.to_u32() & 0o7777 } else { 0o644 }
+                let mode = if f.mode > 0 { f.mode.to_u32() } else { old }
+                let new = "$real.hut-${Sys.pid()}"
+                // O_WRONLY | O_CREAT | O_EXCL
+                let fd = open(new, 0xc1, 0o600)
+                if fd < 0 { fail trouble("$at can't be written: the folder doesn't allow it.") }
+                let whole = false
+                let ok = true
+                let size: u64 = 0
+                while ok && hear(conn, mut box) is .Some(i) {
+                    if i.kind != 'i' {
+                        whole = i.kind == 'j'
+                        break
+                    }
+                    size += i.body.len()
+                    ok = send(fd, i.body)
+                }
+                ok = ok && whole && Sys.fchmod(fd, mode) == 0
+                let _ = Sys.close(fd)
+                provide { std.mem.Arena } {
+                    ok = ok && Sys.rename(c(new), c(real)) == 0
+                    if !ok {
+                        let _ = Sys.unlink(c(new))
+                        fail trouble("$at couldn't be written. Is the disk full?")
+                    }
+                }
+                let _ = say_json(conn, 'd', hut.wire.Done { size })
+            }
+            "list" => {
+                let most = if f.most == 0 { 10_000 } else { f.most }
+                let out: Vec<hut.wire.Entry> = []
+                let more = false
+                let todo: Vec<str> = [""]
+                while todo.len() > 0 && !more {
+                    let dir = todo.remove(0) ?? break
+                    let names = [e.name.clone() for e in std.sys.Fs.list(if dir.len() == 0 { at.clone() } else { "$at/$dir" }) ?? []]
+                    if dir.len() == 0 { let _ = std.sys.Fs.list(at)? }
+                    names.sort()
+                    for n in names {
+                        let name = if dir.len() == 0 { n.clone() } else { "$dir/$n" }
+                        let .Some(e) = entry("$at/$name", name) else { continue }
+                        if out.len() >= most {
+                            more = true
+                            break
+                        }
+                        if f.deep && e.kind == "folder" { todo.push(name) }
+                        out.push(e)
+                    }
+                }
+                let _ = say_json(conn, 'd', hut.wire.Done { entries: out, more })
+            }
+            "info" => {
+                let .Some(e) = entry(at, at) else { fail trouble("There is no $at.") }
+                let _ = say_json(conn, 'd', hut.wire.Done { entries: [e] })
+            }
+            "folder" => {
+                folders(at, if f.mode > 0 { f.mode.to_u32() } else { 0o755 })
+                if !(std.sys.Fs.stat(at)?.kind is .Dir) { fail trouble("$at is not a folder.") }
+                let _ = say_json(conn, 'd', hut.wire.Done {})
+            }
+            "move" => {
+                let to = if f.to.starts_with("/") { f.to.clone() } else { "${p.home}/${f.to}" }
+                folders(std.path.parent(to) ?? "/", 0o755)
+                std.sys.Fs.rename(at, to)?
+                let _ = say_json(conn, 'd', hut.wire.Done {})
+            }
+            "delete" => {
+                if std.sys.Fs.lstat(at)?.kind is .Dir {
+                    if f.deep { std.sys.Fs.remove_tree(at)? } else { provide { std.mem.Arena } { if Sys.rmdir(c(at)) != 0 { fail trouble("$at isn't empty.") } } }
+                } else { std.sys.Fs.remove(at)? }
+                let _ = say_json(conn, 'd', hut.wire.Done {})
+            }
+            "mode" => {
+                provide { std.mem.Arena } { if Sys.chmod(c(at), f.mode.to_u32()) != 0 { fail trouble("The mode of $at can't be changed.") } }
+                let _ = say_json(conn, 'd', hut.wire.Done {})
+            }
+            _ => fail trouble("The agent can't do ${f.what} with a file.")
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail trouble("$path: ${std.sys.IoKind.message(kind)}")
+        Trouble { why } => fail trouble(why)
+    }
+}
+
+/// Reads over the beginning of a file.
+priv fn skip(fd: i32, n: u64) -> bool needs { Sys } {
+    let buf: [u8; 65536] = [0; 65536]
+    let left = n
+    while left > 0 {
+        let got = Sys.read(fd, mut buf[..std.num.min(left, 65536)])
+        if got <= 0 { return false }
+        left -= got.to_u64()
+    }
+    true
+}

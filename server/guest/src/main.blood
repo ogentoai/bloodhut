@@ -1,0 +1,320 @@
+namespace hut.agent
+
+pub const VERSION: str = "1"
+
+/// A machine says how it is this often, in milliseconds.
+priv const PULSE: i64 = 30_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Sys } {
+        // Only as the first program of a machine.
+        if Sys.pid() != 1 { return 2 }
+        wake_up()
+        watch_over()
+        0
+    }
+}
+
+priv fn listener() -> i32 needs { Sys } {
+    // AF_VSOCK, SOCK_STREAM
+    let fd = Sys.socket(40, 1 | CLOEXEC | NONBLOCK, 0)
+    let a = std.bytes.Bytes.new()
+    a.push_u16_le(40)
+    a.push_u16_le(0)
+    a.push_u32_le(hut.wire.PORT)
+    // Any address.
+    a.push_u32_le(0xffff_ffff)
+    a.push_u32_le(0)
+    let _ = Sys.bind(fd, a.view_of())
+    let _ = Sys.listen(fd, 256)
+    fd
+}
+
+/// The agent itself: takes questions, looks after the program of the sandbox, and passes on what it says.
+priv fn watch_over() needs { Sys, std.sys.Fs } {
+    let door_ = listener()
+    let _ = Sys.signal(PIPE, 1)
+    let mask: [u64; 16] = [0; 16]
+    mask[0] = 1 << 16
+    let _ = Sys.sigprocmask(0, mask, 0)
+    let news = Sys.signalfd(-1, mask, CLOEXEC | NONBLOCK)
+    let h = Home {}
+    let pulse: i64 = 0
+    let buf: [u8; 1024] = [0; 1024]
+    while true {
+        let now = now_ms()
+        if h.again > 0 && now >= h.again && !h.ending { h.begin() }
+        // Whoever asked to hold still is gone.
+        if h.still > 0 && now >= h.still { h.move_again() }
+        if h.ending && !h.ended && h.until > 0 && now >= h.until && h.first > 0 {
+            let _ = Sys.kill(h.first, KILL)
+            h.until = now + 2000
+        }
+        if h.ended && h.asked >= 0 {
+            // Everything else that still runs in there went with its first process.
+            let_go(mount_of(h))
+            let _ = say(h.asked, 'd', b"")
+            let _ = Sys.close(h.asked)
+            h.asked = -1
+        }
+        if h.watchers.len() > 0 && now >= pulse {
+            pulse = now + PULSE
+            h.tell('m', std.bytes.of_str(std.json.encode(figures(mut h))))
+        }
+        let next: i64 = now + 3_600_000
+        for t in [h.again, h.still, if h.ending && !h.ended { h.until } else { 0 }, if h.watchers.len() > 0 { pulse } else { 0 }] { if t > 0 && t < next { next = t } }
+        let want: Vec<u64> = [ask(door_, IN), ask(news, IN), ask(h.said, IN)]
+        for w in h.watchers { want.push(ask(w, 0x2000)) }
+        let count = want.len()
+        let _ = Sys.poll(mut want, count, std.num.max(next - now, 1).to_i32())
+        if want[1] >> 48 != 0 {
+            let _ = Sys.read(news, mut buf)
+            h.bury()
+        }
+        if want[2] >> 48 != 0 { h.listen_to_program() }
+        for i in 3..count {
+            if want[i] >> 48 == 0 { continue }
+            let fd = (want[i] & 0xffff_ffff).to_i32()
+            h.watchers.retain({ x => x != fd })
+            let _ = Sys.close(fd)
+        }
+        if want[0] >> 48 != 0 {
+            while true {
+                let conn = Sys.accept(door_, 0, 0, CLOEXEC)
+                if conn < 0 { break }
+                receive(conn, mut h)
+            }
+        }
+    }
+}
+
+priv fn mount_of(h: Home) -> str { if h.go is .Some(g) { g.mount.clone() } else { "" } }
+
+priv fn word_hex(all: str, name: str) -> u64 {
+    for line in all.split("\n") {
+        if !line.starts_with(name) { continue }
+        let n: u64 = 0
+        for ch in std.bytes.of_str(line[name.len()..].trim()) {
+            let low = ch | 32
+            n = (n << 4) | (if ch >= '0' && ch <= '9' { (ch - '0').to_u64() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u64() + 10 } else { 0 })
+        }
+        return n
+    }
+    0
+}
+
+/// The number after a name, in what Linux says about itself.
+priv fn word(all: str, name: str) -> u64 {
+    for line in all.split("\n") {
+        if !line.starts_with(name) { continue }
+        let n: u64 = 0
+        let begun = false
+        for ch in std.bytes.of_str(line[name.len()..]) {
+            if ch >= '0' && ch <= '9' {
+                n = n * 10 + (ch - '0').to_u64()
+                begun = true
+            } else if begun { break }
+        }
+        return n
+    }
+    0
+}
+
+priv fn figures(mut h: Home) -> hut.wire.Figures needs { Sys } {
+    let memory = text_of("/proc/meminfo")
+    let all = word(memory, "MemTotal:") * 1024
+    let cpu: u64 = 0
+    let first = text_of("/proc/stat").split("\n")
+    if first.len() > 0 {
+        let i: u64 = 0
+        for x in first[0].split(" ") {
+            let n = std.num.parse_u64(x) ?? continue
+            // user, nice, system, then idle and iowait, then irq, softirq
+            if i != 3 && i != 4 && i < 7 { cpu += n }
+            i += 1
+        }
+    }
+    let killed = word(text_of("/proc/vmstat"), "oom_kill ")
+    if killed > h.killed {
+        h.killed = killed
+        h.tell('v', std.bytes.of_str(std.json.encode(hut.wire.Event { kind: "memory", restarts: h.restarts })))
+    }
+    let system = room(ROOT)
+    let data = if mount_of(h).len() > 1 { room("$ROOT${mount_of(h)}") } else { system }
+    hut.wire.Figures { cpu_ms: cpu * 10, memory: all.saturating_sub(word(memory, "MemAvailable:") * 1024), memory_all: all, disk: data.0, disk_all: data.1, system: system.0, system_all: system.1, killed }
+}
+
+/// Takes one question. What changes the agent itself happens here, and the rest in a process of its own.
+priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
+    // The server asks at once. A connection that says nothing may not keep everybody waiting.
+    let seconds = std.bytes.Bytes.new()
+    seconds.push_u64_le(5)
+    seconds.push_u64_le(0)
+    let _ = Sys.set_option(conn, 1, 20, seconds.view_of())
+    let box = hut.wire.Inbox.new()
+    let .Some(f) = hear(conn, mut box) else {
+        let _ = Sys.close(conn)
+        return
+    }
+    let stays = false
+    try {
+        match f.kind {
+            'h' => { let _ = say_json(conn, 'd', hut.wire.State { version: VERSION, state: h.state(), restarts: h.restarts, exit: h.exit, said: h.total }) }
+            't' => {
+                set_clock((std.json.decode_bytes<hut.wire.Now>(f.body)?).now_us)
+                let _ = say(conn, 'd', b"")
+            }
+            'g' => {
+                if h.go is .Some(_) { fail trouble("This machine has a sandbox already.") }
+                let g = std.json.decode_bytes<hut.wire.Go>(f.body)?
+                set_clock(g.now_us)
+                furnish(g)?
+                h.go = .Some(g)
+                h.begin()
+                let _ = say(conn, 'd', b"")
+            }
+            'u' => {
+                // Some of this is written to the disks. That would wait until they move again, and nobody could tell them to.
+                if h.still > 0 { fail trouble("The disks hold still for a moment. Try again.") }
+                change(mut h, std.json.decode_bytes<hut.wire.Change>(f.body)?)
+                let _ = say(conn, 'd', b"")
+            }
+            'w' => {
+                let from = (std.json.decode_bytes<hut.wire.Since>(f.body)?).from
+                // What it missed, as far as that is still here.
+                let old = h.total - h.log.len()
+                let at = if from > h.total { 0 } else { std.num.max(from, old) - old }
+                let at_: u64 = at
+                let ok = true
+                while ok && at_ < h.log.len() {
+                    let to = std.num.min(at_ + 262_144, h.log.len())
+                    ok = say(conn, 'l', h.log.view_range(at_, to))
+                    at_ = to
+                }
+                if ok {
+                    let _ = Sys.fcntl(conn, 4, NONBLOCK)
+                    h.watchers.push(conn)
+                    stays = true
+                    let _ = say(conn, 'm', std.bytes.of_str(std.json.encode(figures(mut h))))
+                }
+            }
+            'z' => {
+                let seconds_ = (std.json.decode_bytes<hut.wire.Hold>(f.body)?).seconds
+                Sys.sync()
+                hold(true, mount_of(h))
+                h.still = now_ms() + std.num.min(seconds_, 60).to_i64() * 1000
+                let _ = say(conn, 'd', b"")
+            }
+            'y' => {
+                h.move_again()
+                let _ = say(conn, 'd', b"")
+            }
+            'q' => {
+                h.move_again()
+                let seconds_ = (std.json.decode_bytes<hut.wire.Hold>(f.body)?).seconds
+                h.ending = true
+                h.again = 0
+                if h.go is .Some(g) && h.first > 0 {
+                    // systemd has a signal of its own for the end of the day.
+                    let sig = if is_init(g.argv) { 37 } else if g.stop_signal > 0 { g.stop_signal } else { TERM }
+                    // Number 1 never gets a signal that it doesn't listen for. Waiting for it would be for nothing. Ours passes it on.
+                    let hears = !is_first(g.argv) || word_hex(text_of("/proc/${h.first}/status"), "SigCgt:") >> (sig - 1).to_u64() & 1 == 1
+                    h.until = now_ms() + if hears || is_init(g.argv) { seconds_.to_i64() * 1000 } else { 0 }
+                    let _ = Sys.kill(h.first, sig)
+                } else { h.ended = true }
+                h.asked = conn
+                stays = true
+            }
+            // There may be a lot to write, and everybody else has to be helped meanwhile.
+            'k' => if Sys.fork() == 0 {
+                Sys.sync()
+                let _ = say(conn, 'd', b"")
+                part(conn)
+                Sys.exit(0)
+            }
+            'r' => if Sys.fork() == 0 {
+                let ok = grow_to(mount_of(h), std.num.parse_u64(std.text.from_utf8_lossy(f.body)) ?? 0)
+                let _ = if ok { say(conn, 'd', b"") } else { say(conn, 'n', b"The machine doesn't see that its disk is larger.") }
+                part(conn)
+                Sys.exit(0)
+            }
+            _ => {
+                if Sys.fork() == 0 {
+                    serve(conn, mut box, f, h)
+                    part(conn)
+                    Sys.exit(0)
+                }
+            }
+        }
+    } catch {
+        Trouble { why } => { let _ = say(conn, 'n', std.bytes.of_str(why)) }
+        std.json.Bad { .. } => { let _ = say(conn, 'n', "The agent can't read this question.") }
+    }
+    if !stays { let _ = Sys.close(conn) }
+}
+
+priv fn serve(conn: i32, mut box: hut.wire.Inbox, f: hut.wire.Frame, h: Home) needs { Sys, std.sys.Fs } {
+    let _ = Sys.set_option(conn, 1, 20, [0; 16])
+    let _ = Sys.signal(CHILD, 0)
+    let _ = Sys.sigprocmask(2, [0; 16], 0)
+    try {
+        match f.kind {
+            'x' => command(conn, mut box, std.json.decode_bytes<hut.wire.Exec>(f.body)?, h)?
+            'c' => door(conn, mut box, (std.json.decode_bytes<hut.wire.Port>(f.body)?).port)?
+            's' => ssh(conn, h)?
+            'f' => file(conn, mut box, std.json.decode_bytes<hut.wire.File>(f.body)?, h)?
+            _ => fail trouble("The agent doesn't know this question.")
+        }
+    } catch {
+        Trouble { why } => { let _ = say(conn, 'n', std.bytes.of_str(why)) }
+        std.json.Bad { .. } => { let _ = say(conn, 'n', "The agent can't read this question.") }
+    }
+}
+
+/// Closing a connection in which something is still unread can overtake the answer. So this says that nothing more comes, and
+/// reads on until the server has closed its side.
+priv fn part(conn: i32) needs { Sys } {
+    let _ = Sys.shutdown(conn, 1)
+    let _ = Sys.fcntl(conn, 4, 0)
+    let seconds = std.bytes.Bytes.new()
+    seconds.push_u64_le(10)
+    seconds.push_u64_le(0)
+    let _ = Sys.set_option(conn, 1, 20, seconds.view_of())
+    let buf: [u8; 4096] = [0; 4096]
+    while Sys.read(conn, mut buf) > 0 {}
+}
+
+priv fn set_clock(now_us: u64) needs { Sys } {
+    let t: [i64; 2] = [0, 0]
+    let _ = Sys.time(0, mut t)
+    let here = t[0] * 1_000_000 + t[1] / 1000
+    let there = std.num.min(now_us, 1 << 60).to_i64()
+    if here - there > 5_000 || there - here > 5_000 { let _ = Sys.set_time(0, [there / 1_000_000, there % 1_000_000 * 1000]) }
+}
+
+priv fn change(mut h: Home, c_: hut.wire.Change) needs { Sys } {
+    if c_.now_us > 0 { set_clock(c_.now_us) }
+    let .Some(g) = h.go.clone() else { return }
+    if c_.env is .Some(e) { g.env = e.clone() }
+    if c_.ssh is .Some(k) { g.ssh = k.clone() }
+    if c_.name.len() > 0 && c_.name != g.name {
+        g.name = c_.name.clone()
+        name_it(g.name)
+    }
+    if c_.dns is .Some(d) {
+        g.dns = d.clone()
+        resolve(d, false)
+    }
+    if c_.ca is .Some(x) && x != g.ca {
+        g.ca = x.clone()
+        trust(x)
+    }
+    let_in(g.ssh, c_.ssh_key ?? "", environment(g, Person {}, []))
+    h.go = .Some(g)
+}
+
+test "numbers in what Linux says" {
+    assert word("MemTotal:       16384 kB\nMemAvailable:    1024 kB\n", "MemAvailable:") == 1024
+    assert word_hex("SigIgn:\t00\nSigCgt:\t0000000000004a02\n", "SigCgt:") == 0x4a02
+    assert word("a 1\noom_kill 7\n", "oom_kill ") == 7 && word("", "x") == 0
+}

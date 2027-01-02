@@ -1,0 +1,786 @@
+namespace hut.server
+
+// Agent37's API. Texts and codes are those that the real one gives.
+
+/// A key that opens this server, kept by its digest only.
+@derive(std.Json)
+pub struct Key {
+    pub id: str
+    pub home: str
+    pub name: str
+    /// What it begins and ends with, so that people recognise it.
+    pub hint: str
+    pub created: u64
+    pub expires: u64 = 0
+    pub used: u64 = 0
+    /// Addresses that may use it. Nothing means all.
+    pub from: Vec<str> = []
+    /// Only these sandboxes, and only these deeds. Nothing means all.
+    pub only: Vec<str> = []
+    pub may: Vec<str> = []
+    pub revoked: bool = false
+    pub preset: str = ""
+}
+
+/// Who asks.
+pub struct Who { pub home: str, pub key: Key }
+
+/// Finds the key that somebody showed. The part before the underscore only says for which API it was made.
+pub fn who(shown: str, from: str) -> Option<Who> needs { Book, std.sys.Clock } {
+    let bare = bare_key(shown)
+    if bare.len() < 20 { return .None }
+    let .Some(k) = find<Key>("keys", digest(bare)) else { return .None }
+    let now = now_s()
+    if k.revoked || k.expires > 0 && k.expires <= now { return .None }
+    let _ = from
+    // Only if nobody took it back at this very moment.
+    if now > k.used + 60 { revise<Key>("keys", digest(bare), { mut x => x.used = now }) }
+    .Some(Who { home: k.home.clone(), key: k })
+}
+
+/// A key that may do everything. The limited ones are made with boat's API, and only that one knows what their limits mean.
+pub fn is_whole(k: Key) -> bool { k.may.len() == 0 && k.only.len() == 0 }
+
+pub const ONLY_BOAT: str = "This API key has limits, and is only good for the API that it was made with."
+
+priv fn bare_key(shown: str) -> str {
+    for p in ["sk_live_", "boat_", "box_", "hut_"] { if shown.starts_with(p) { return shown[p.len()..].clone() } }
+    shown.clone()
+}
+
+/// The words of an error on the API itself.
+pub fn wrong(f: Fault) -> Reply {
+    let e = js()
+    e.s("code", f.code)
+    e.s("message", f.why)
+    if f.detail.len() > 0 { e.s("detail", f.detail) }
+    let j = js()
+    j.raw("error", e.end())
+    reply(f.status, j.end())
+}
+
+/// The words of an error between a visitor and a sandbox.
+pub fn flat(status: u64, code: str, why: str) -> Reply {
+    let j = js()
+    j.s("error", code)
+    if why.len() > 0 { j.s("message", why) }
+    if code == "invalid_api_key" && why.contains("requires") { j.s("docs", "https://www.agent37.com/docs/agents-api/urls") }
+    Reply { heads: [("Cache-Control", "no-store")], ..reply(status, j.end()) }
+}
+
+pub fn url_of(label: str) -> str needs { Book } {
+    let s = Book.set()
+    "${s.scheme}://$label.${s.domain}"
+}
+
+/// A domain that somebody brought. `certified` is when it got its certificate.
+@derive(std.Json)
+pub struct Domain { pub home: str, pub name: str, pub active: bool, pub created: u64, pub certified: u64 = 0 }
+
+pub fn domains_of(home: str) -> Vec<str> needs { Book } {
+    let all: Vec<Domain> = [d.clone() for d in every<Domain>("domains") if d.home == home && d.active]
+    [d.name.clone() for d in all]
+}
+
+pub fn show_port(b: Box, p: Port) -> str needs { Book } {
+    let j = js()
+    j.n("port", p.port)
+    j.s("url", url_of(p.host))
+    j.raw("domain_urls", quoted(["https://${p.host}.$d" for d in domains_of(b.home)]))
+    j.so("prefix", p.prefix)
+    j.so("label", p.label)
+    j.n("created", p.created)
+    j.end()
+}
+
+pub fn show_reason(r: Option<Reason>) -> str {
+    let .Some(x) = r else { return "null" }
+    let j = js()
+    j.s("code", x.code)
+    j.s("message", x.message)
+    if x.detail.len() > 0 { j.s("detail", x.detail) }
+    j.s("operation", x.operation)
+    j.n("at", x.at)
+    j.end()
+}
+
+pub fn show_size(b: Box) -> str { "{\"cpu\":${b.cpu},\"memory\":${b.memory},\"disk\":${b.disk}}" }
+
+/// A sandbox as Agent37 shows it.
+pub fn show(b: Box) -> str needs { Book } {
+    let j = js()
+    j.s("id", b.id)
+    j.s("status", b.status)
+    j.raw("status_reason", show_reason(b.reason))
+    j.s("template", b.template)
+    j.no("template_revision", b.revision)
+    j.so("image_ref", b.image.ref_)
+    j.so("image_digest", b.image.digest)
+    j.s("type", b.kind)
+    j.s("region", b.place)
+    if b.place.starts_with("us") { j.s("subregion", if b.place == "us" { "us-east" } else { b.place.clone() }) }
+    j.s("mount_path", if b.mount.len() > 0 { b.mount.clone() } else { "/" })
+    j.raw("resources", show_size(b))
+    j.s("url", url_of(b.id))
+    j.raw("domain_urls", quoted(["https://${b.id}.$d" for d in domains_of(b.home)]))
+    j.raw("public_ports", list([show_port(b, p) for p in b.ports if p.token.len() == 0]))
+    j.so("name", b.name)
+    j.raw("metadata", if b.metadata.len() > 0 { b.metadata.clone() } else { "null" })
+    j.b("auto_sleep", b.auto_sleep)
+    j.b("auto_wake", b.auto_wake)
+    j.n("idle_timeout_seconds", b.idle)
+    j.no("auto_delete_seconds", b.auto_delete)
+    j.raw("network", show_network(b.network))
+    if b.status == "sleeping" || b.status == "waking" { j.no("slept_at", b.slept) }
+    j.b("past_due", false)
+    j.n("created", b.created)
+    j.end()
+}
+
+priv fn ack(id: str) -> str needs { Book } {
+    let j = js()
+    j.s("id", id)
+    if box(id) is .Some(b) {
+        j.s("status", b.status)
+        if b.reason is .Some(_) && b.status == "sleeping" { j.raw("status_reason", show_reason(b.reason)) }
+    }
+    j.end()
+}
+
+/// Everything below /v1. `visitor` is the address of who asks.
+pub fn agent37(mut l: Line, a: Ask) -> Reply needs { World, Names } {
+    let shown = a.head("authorization")
+    let box_key = a.head("x-agent37-key")
+    let on_box = a.host.starts_with("sandbox.") || box_key.len() > 0 && !shown.starts_with("Bearer ")
+    let key = if box_key.len() > 0 { box_key } else if shown.starts_with("Bearer ") { shown[7..].trim() } else { "" }
+    if a.method == "PUT" && a.parts.len() == 4 && a.parts[1] == "uploads" { return answered(upload(mut l, a)) }
+    if key.len() == 0 {
+        if on_box { return flat(401, "invalid_api_key", "This instance URL requires authentication. Call it with an X-Agent37-Key: sk_live_... header, or open it in a browser with a signed URL.") }
+        return wrong(fault(401, "invalid_api_key", "Missing API key. Send it as a Bearer token."))
+    }
+    let .Some(w) = who(key, "") else {
+        if on_box { return flat(401, "invalid_api_key", "The API key or signed URL you provided is invalid, expired, or revoked.") }
+        return wrong(fault(401, "invalid_api_key", "Missing, malformed, or revoked API key."))
+    }
+    if !is_whole(w.key) { return if on_box { flat(403, "forbidden", ONLY_BOAT) } else { wrong(fault(403, "forbidden", ONLY_BOAT)) } }
+    if crowded(w.home) { return Reply { heads: [("Retry-After", "1")], ..wrong(fault(429, "rate_limited", "Too many requests of this workspace are going on at the same time. Retry in a second.")) } }
+    Now.enter("@hands ${w.home}")
+    defer Now.leave("@hands ${w.home}")
+    let from = visitor(a)
+    if !let_through(w.key.from, from) {
+        let why = "This API key can't be used from $from."
+        return if on_box { flat(403, "ip_not_allowed", why) } else { wrong(fault(403, "ip_not_allowed", why)) }
+    }
+    if on_box {
+        // On the address of the sandboxes only commands and logs are served, and what isn't there is said in one word.
+        let known = a.parts.len() == 4 && a.parts[1] == "instances" && (a.parts[3] == "exec" || a.parts[3] == "logs")
+        let there = if known && box(a.parts[2]) is .Some(b) { b.home == w.home && b.status != "failed" || a.parts[3] == "logs" } else { false }
+        if !there { return flat(404, "not_found", "") }
+    }
+    let r: Result<Reply, Fault> = try { route(mut l, a, w)? }
+    match r {
+        .Ok(x) => x
+        .Err(f) => if on_box && (f.status == 502 || f.status == 503 && f.code.starts_with("wake")) { flat(f.status, f.code, f.why) } else { wrong(f) }
+    }
+}
+
+priv fn answered(r: Result<Reply, Fault>) -> Reply {
+    match r {
+        .Ok(x) => x.clone()
+        .Err(f) => wrong(f)
+    }
+}
+
+/// The address of whoever asks, as the program in front of us says it. Without one, nobody is believed about that.
+pub fn visitor(a: Ask) -> str {
+    if a.peer.len() > 0 { return a.peer.clone() }
+    let all = a.head("x-forwarded-for")
+    let parts = all.split(",")
+    parts[parts.len() - 1].trim()
+}
+
+pub fn let_through(list: Vec<str>, from: str) -> bool {
+    if list.len() == 0 { return true }
+    for e in list {
+        if e == from { return true }
+        if addresses_of(e) is .Some(r) && within(r, from) { return true }
+    }
+    false
+}
+
+/// Is this address in this range?
+pub fn within(range_: str, ip: str) -> bool {
+    let cut = range_.find("/") ?? return false
+    let bits = range_[cut + 1..].clone()
+    if addresses_of("$ip/$bits") is .Some(x) { x == range_ } else { false }
+}
+
+priv fn route(mut l: Line, a: Ask, w: Who) -> Reply needs { World, Names } fails { Fault } {
+    let n = a.parts.len()
+    let m = a.method.clone()
+    let what = if n > 1 { a.parts[1].clone() } else { "" }
+    let nothing = fault(404, "not_found", "Resource not found.")
+    match what {
+        "instances" => {
+            if n == 2 {
+                if m == "GET" {
+                    let all: Vec<Box> = [b.clone() for b in boxes() if b.home == w.home && b.boat is .None]
+                    all.sort_by({ x, y => if y.created == x.created { y.id.cmp(x.id) } else { y.created.cmp(x.created) } })
+                    return reply(200, "{\"data\":${list([show(b) for b in all])}}")
+                }
+                if m == "POST" { return make(mut l, a, w)? }
+                return Reply { status: 405, kind: "text/plain", body: [] }
+            }
+            instance(mut l, a, w, a.parts[2])?
+        }
+        "templates" => templates(mut l, a, w)?
+        "template-builds" => builds(mut l, a, w)?
+        "ssh-keys" => ssh_keys(mut l, a, w)?
+        "webhooks" => webhooks(mut l, a, w)?
+        "secrets" => secrets(mut l, a, w)?
+        "domains" => domains(mut l, a, w)?
+        "members" => members_(mut l, a, w)?
+        "usage" => usage(a, w)?
+        "billing" => {
+            if n == 2 && m == "GET" { return reply(200, "{\"balance_usd\":1000000,\"tier\":5,\"memory_limit_gb\":${most_memory()},\"instance_limit\":${std.num.max(most_memory() / 4, 1)},\"auto_top_up\":{\"enabled\":false,\"threshold_usd\":0,\"amount_usd\":0},\"past_due\":false}") }
+            fail nothing
+        }
+        "feedback" => {
+            let text = std.text.from_utf8_lossy(l.body(a, 65536)?)
+            note("feedback: ${clip(text, 2000)}")
+            reply(201, "{\"received\":true}")
+        }
+        _ => fail nothing
+    }
+}
+
+/// Reads what everybody can say about a sandbox, at its start and later.
+priv fn labels(mut b: Box, q: Wish) needs { Book } fails { Fault } {
+    if q.says("name") {
+        let v = q.text("name", "name must be a string of up to 200 characters.")? ?? ""
+        if v.len() > 200 { fail bad("name must be a string of up to 200 characters.") }
+        b.name = v
+    }
+    if q.says("metadata") {
+        let now = if b.metadata.len() > 0 { std.json.Value.parse(b.metadata) ?? std.json.object().finish() } else { std.json.object().finish() }
+        let text = ""
+        if q.get("metadata") is .Some(v) {
+            if !v.is_object() { fail bad("metadata must be an object.") }
+            if v.len() > 0 {
+                // What is there stays, and what is sent goes over it.
+                let m = std.OrderedMap.new<str, std.json.Value>()
+                for x in members(now) { m.insert(x.0.clone(), x.1.clone()) }
+                for x in members(v) { m.insert(x.0.clone(), x.1.clone()) }
+                let j = js()
+                m.for_each({ k, x => j.raw(k, std.json.Value.encode(x)) })
+                text = j.end()
+            }
+        }
+        if text.len() > 4096 { fail bad("metadata must be at most 4 KB serialized.") }
+        b.metadata = text
+    }
+    if q.flag("auto_sleep", "auto_sleep must be a boolean.")? is .Some(v) { b.auto_sleep = v }
+    if q.flag("auto_wake", "auto_wake must be a boolean.")? is .Some(v) { b.auto_wake = v }
+    if q.whole("idle_timeout_seconds", 300, 259_200, "idle_timeout_seconds must be an integer between 300 and 259200.")? is .Some(v) { b.idle = v }
+    if q.says("auto_delete_seconds") { b.auto_delete = q.whole("auto_delete_seconds", 3600, 31_536_000, "auto_delete_seconds must be null or an integer between 3600 and 31536000.")? ?? 0 }
+    if q.get("network") is .Some(v) { b.network = read_network(v)? }
+    if q.get("env") is .Some(v) { environment(mut b, v)? }
+}
+
+priv fn environment(mut b: Box, v: std.json.Value) needs { Book } fails { Fault } {
+    if !v.is_object() { fail bad("env must be an object of string values.") }
+    for m in members(v) {
+        let k = m.0.clone()
+        if k.len() == 0 || !is_word(small(k), "_") || small(k) == k && k != "_" || k.byte(0) >= '0' && k.byte(0) <= '9' { fail bad("env: \"${clip(k, 80)}\" is not a valid name. Use uppercase letters, digits and underscores, starting with a letter.") }
+        for taken in ["AGENT37_INSTANCE_ID", "AGENT37_RUNTIME_IMAGE_REF", "AGENT37_AGENT_TYPE", "AGENT37_GATEWAY_PORT", "OPENCLAW_GATEWAY_PORT", "OPENCLAW_CONTROL_UI_INSTANCE_ORIGIN"] { if k == taken { fail bad("env: $k is set by the platform.") } }
+        if m.1.is_null() {
+            let _ = b.env.remove(k)
+            continue
+        }
+        if m.1.as_str() is .Some(s) {
+            if s.len() > 128 * 1024 { fail bad("env: $k is longer than 128 KB.") }
+            if s.contains("\0") { fail bad("env: $k has a zero byte in it.") }
+            b.env.insert(k, s)
+            continue
+        }
+        if m.1.get_view("secret") is .Some(name) && name.as_str() is .Some(s) {
+            if Book.get("secrets", "${b.home}/$s") is .None { fail bad("env: there is no saved key \"$s\".") }
+            b.env.insert(k, "\u{1}secret:$s")
+            continue
+        }
+        fail bad("env: the value of $k must be a string, or { \"secret\": \"NAME\" }.")
+    }
+    let all: u64 = 0
+    for k in b.env.keys_view() { all += k.len() + (b.env.lookup(k) ?? "").len() }
+    if all > 256 * 1024 { fail bad("env is larger than 256 KB in total.") }
+}
+
+/// So much disk a sandbox of this size gets if nobody says how much.
+pub fn usual_disk(memory: u64) -> u64 { std.num.max(memory * 3 / 4, 4) }
+
+/// Reads how large a sandbox should be. More processors than this server has become as many as it has.
+pub fn size_for(mut b: Box, v: Option<std.json.Value>) needs { Book, std.sys.Fs } fails { Fault } {
+    let s = strength()
+    let .Some(x) = v else { return }
+    if !x.is_object() { fail bad("resources must be an object with cpu, memory and disk.") }
+    let q = Wish { v: x.clone() }
+    let most = most_memory()
+    let why = "Unsupported resource combination. This server takes 1-${s.cpus} vCPU / 1-$most GB / 1-2000 GB disk."
+    let old = b.memory
+    if q.whole("cpu", 1, 1024, why)? is .Some(n) { b.cpu = std.num.min(n, s.cpus) }
+    if q.whole("memory", 1, most, why)? is .Some(n) { b.memory = n }
+    if q.whole("disk", 1, 2000, why)? is .Some(n) { b.disk = n } else if b.memory != old && b.mount.len() > 0 { b.disk = std.num.max(usual_disk(b.memory), b.disk) }
+}
+
+/// Everything about a new sandbox that comes from its template.
+pub fn from_template(home: str, want: str) -> (Box, Revision) needs { Book, std.sys.Random, std.sys.Clock } fails { Fault } {
+    let (t, r) = pick(home, want)?
+    let image = Image { argv: if t.entrypoint.len() > 0 { t.entrypoint.clone() } else { r.image.argv.clone() }, port: if t.port > 0 { t.port } else { r.image.port }, ref_: if t.home != home && t.home != "system" { "" } else { r.image.ref_.clone() }, ..r.image.clone() }
+    let b = Box {
+        id: word_of(10), home: home.clone(), status: "provisioning", template: want.clone(), revision: if t.home == "system" { 0 } else { r.n }, image, kind: "default", place: Book.set().place
+        mount: if r.snapshot.len() > 0 { r.mount.clone() } else { r.image.folder.clone() }, cpu: 2, memory: 4, disk: 4, created: now_s()
+    }
+    if r.snapshot.len() > 0 {
+        b.cpu = r.cpu
+        b.memory = r.memory
+        b.disk = r.disk
+        b.kind = r.kind.clone()
+        b.place = r.place.clone()
+        b.fresh = false
+    }
+    (b, r)
+}
+
+priv fn make(mut l: Line, a: Ask, w: Who) -> Reply needs { World, Names } fails { Fault } {
+    let body = l.body(a, 1 << 20)?
+    let once = a.head("idempotency-key")
+    if once.len() > 0 {
+        if once.len() > 255 || !is_word(small(once), "-_") { fail bad("Idempotency-Key must be 1 to 255 letters, digits, hyphens, or underscores.") }
+        let mark = digest(std.text.from_utf8_lossy(body))
+        let key = "${w.home}/$once"
+        if find<Once>("once", key) is .Some(o) && o.at + 86_400 > now_s() && box(o.id) is .Some(b) && b.status != "failed" {
+            if o.mark != mark { fail fault(409, "idempotency_key_reused", "This Idempotency-Key was already used with a different request body.") }
+            return reply(200, show(b))
+        }
+        let b = new_box(body, w)?
+        keep("once", key, Once { id: b.0.id.clone(), mark, at: now_s() })
+        return reply(201, show(create(b.0.clone(), b.1)?))
+    }
+    let b = new_box(body, w)?
+    reply(201, show(create(b.0.clone(), b.1)?))
+}
+
+@derive(std.Json)
+pub struct Once { pub id: str, pub mark: str, pub at: u64 }
+
+/// Reads a request for a new sandbox. Also gives the folder of the snapshot that it begins from, if there is one.
+priv fn new_box(body: [u8], w: Who) -> (Box, str) needs { World } fails { Fault } {
+    let q = wish(body)?
+    let kind = q.text("type", "type must be \"default\", \"performance\", or \"vm\".")?
+    if kind is .Some(k) && k != "default" && k != "performance" && k != "vm" { fail bad("type must be \"default\", \"performance\", or \"vm\".") }
+    let places = "region must be one of: us, us-east, us-west, eu, ap-south."
+    let place = q.text("region", places)?
+    if place is .Some(p) && p != "us" && p != "us-east" && p != "us-west" && p != "eu" && p != "ap-south" { fail bad(places) }
+    let want = q.text("template", "template must be a string.")? ?? "agent37-base"
+    let (b, r) = from_template(w.home, want)?
+    if r.snapshot.len() > 0 {
+        if kind is .Some(k) && k != r.kind { fail bad("This template is a snapshot of a \"${r.kind}\" instance, so type must be \"${r.kind}\".") }
+    } else if kind is .Some(k) { b.kind = k }
+    if place is .Some(p) { b.place = p }
+    let disk = b.disk
+    size_for(mut b, q.get("resources"))?
+    if r.snapshot.len() > 0 && b.disk < disk { fail bad("disk must be at least $disk GB, the size of the snapshot.") }
+    if q.text("mount_path", "mount_path must be an absolute path.")? is .Some(p) {
+        let clean = std.path.normalize(p)
+        if !p.starts_with("/") || clean == "/" || clean.contains("..") || clean.len() > 500 { fail bad("mount_path must be an absolute path other than \"/\".") }
+        for no in ["/proc", "/sys", "/dev", "/.hut"] { if clean == no || clean.starts_with("$no/") { fail bad("mount_path can't be in $no.") } }
+        if r.snapshot.len() == 0 { b.mount = clean }
+    }
+    labels(mut b, q)?
+    if q.get("public_ports") is .Some(v) {
+        if !v.is_array() { fail bad("public_ports must be a list.") }
+        for p in items(v) { add_port(mut b, Wish { v: p.clone() })? }
+    }
+    let from = if r.snapshot.len() > 0 { image_at(r.image.disk) } else { "" }
+    // The programs only come along at the size at which they were saved.
+    b.dozes = r.mode == "full" && b.cpu == r.cpu && b.memory == r.memory && b.disk == r.disk
+    b.kit = r.image.kit.clone()
+    (b, from)
+}
+
+pub fn add_port(mut b: Box, q: Wish) -> Port needs { std.sys.Clock, std.sys.Random } fails { Fault } {
+    let n = q.whole("port", 1, 65535, "port must be an integer between 1 and 65535.")? ?? fail bad("port must be an integer between 1 and 65535.")
+    if n == 22022 || n == 22023 { fail bad("port $n is reserved and cannot be exposed publicly.") }
+    let prefix = q.text("prefix", "prefix must be 1-30 lowercase letters, digits, or hyphens, with no leading or trailing hyphen.")? ?? ""
+    if q.has("prefix") && (!is_word(prefix, "-") || prefix.len() > 30 || prefix.starts_with("-") || prefix.ends_with("-")) { fail bad("prefix must be 1-30 lowercase letters, digits, or hyphens, with no leading or trailing hyphen.") }
+    let label = q.text("label", "label must be a string of up to 64 characters.")? ?? ""
+    if label.len() > 64 { fail bad("label must be a string of up to 64 characters.") }
+    for p in b.ports { if p.port == n { fail fault(409, "public_port_exists", "Port $n already has a public URL. Delete it first to rotate.") } }
+    if b.ports.len() >= 50 { fail bad("An instance can have at most 50 public ports.") }
+    let p = Port { port: n, host: if prefix.len() > 0 { "$prefix-${b.id}" } else { hex_of(10) }, prefix, label, created: now_s() }
+    b.ports.push(p.clone())
+    p
+}
+
+priv fn instance(mut l: Line, a: Ask, w: Who, id: str) -> Reply needs { World, Names } fails { Fault } {
+    let b = must(id, w.home)?
+    if b.boat is .Some(_) { fail fault(404, "not_found", "Instance not found.") }
+    let n = a.parts.len()
+    let m = a.method.clone()
+    let nothing = fault(404, "not_found", "Resource not found.")
+    if n == 3 {
+        match m {
+            "GET" => return reply(200, show(b))
+            "DELETE" => {
+                delete(id)?
+                return reply(200, "{\"id\":\"$id\",\"deleted\":true}")
+            }
+            "PATCH" => {
+                let q = wish(l.body(a, 1 << 20)?)?
+                let any = false
+                for k in ["name", "metadata", "env", "auto_sleep", "auto_wake", "idle_timeout_seconds", "auto_delete_seconds", "network", "region"] { if q.says(k) { any = true } }
+                if !any { fail bad("Provide at least one of name, metadata, env, auto_sleep, auto_wake, idle_timeout_seconds, auto_delete_seconds, network, or region to update.") }
+                if q.text("region", "region can only be changed to \"us\".")? is .Some(p) && p != b.place && !(p == "us" && b.place.starts_with("us")) { fail bad("region can only be changed from a US coast to \"us\".") }
+                // Once to see if it is right, and then on the newest version.
+                let copy = b.clone()
+                labels(mut copy, q)?
+                let done = amend(id, { mut x =>
+                    if q.says("name") { x.name = copy.name.clone() }
+                    if q.says("metadata") { x.metadata = copy.metadata.clone() }
+                    if q.says("env") { x.env = copy.env.clone() }
+                    // Only what was asked for. Something else may have changed meanwhile.
+                    if q.says("auto_sleep") { x.auto_sleep = copy.auto_sleep }
+                    if q.says("auto_wake") { x.auto_wake = copy.auto_wake }
+                    if q.says("idle_timeout_seconds") { x.idle = copy.idle }
+                    if q.says("auto_delete_seconds") { x.auto_delete = copy.auto_delete }
+                    if q.says("network") { x.network = copy.network.clone() }
+                    if q.says("region") { x.place = "us" }
+                }) ?? fail fault(404, "not_found", "Instance not found.")
+                if q.says("network") && done.pid > 0 {
+                    connect(done, done.slot, true) catch { Silent { why } => fail fault(503, "try_again", "The policy is saved and reaches the instance within two minutes: $why") }
+                    // Sites with a key show a certificate of ours, and programs in there have to trust it.
+                    if done.network.rules.len() > b.network.rules.len() && done.status == "running" { let _ = try greet_again(done) }
+                }
+                return reply(200, show(box(id) ?? done))
+            }
+            _ => return Reply { status: 405, kind: "text/plain", body: [] }
+        }
+    }
+    let deed = a.parts[3].clone()
+    if deed == "crons" { return crons(mut l, a, b)? }
+    if deed == "integrations" { fail bad("This server has no integrations of its own. Give the agent keys in its env, or in network rules.") }
+    if n == 4 && m == "POST" {
+        match deed {
+            "start" => {
+                start(id)?
+                return reply(200, ack(id))
+            }
+            "stop" => {
+                stop(id)?
+                return reply(200, ack(id))
+            }
+            "sleep" => {
+                sleep(id)?
+                return reply(200, ack(id))
+            }
+            "restart" => {
+                restart(id)?
+                return reply(200, ack(id))
+            }
+            "update" => {
+                let q = wish(l.body(a, 65536)?)?
+                let why = "Update accepts only an optional \"template\" field: a template name, with or without an \"@<version>\" pin."
+                for k in q.keys() { if k != "template" { fail bad(why) } }
+                let want = q.text("template", why)?
+                if b.status == "sleeping" { wake(id, true)? }
+                update(id, want ?? b.template)?
+                let now = must(id, w.home)?
+                let j = js()
+                j.s("id", id)
+                j.s("status", now.status)
+                if want is .Some(t) { j.s("template", t) }
+                j.so("image_ref", now.image.ref_)
+                j.so("image_digest", now.image.digest)
+                j.no("template_revision", now.revision)
+                return reply(200, j.end())
+            }
+            "resize" => {
+                let q = wish(l.body(a, 65536)?)?
+                let copy = b.clone()
+                size_for(mut copy, .Some(q.v.clone()))?
+                if !q.has("disk") { copy.disk = b.disk }
+                if !q.has("cpu") && !q.has("memory") && !q.has("disk") { fail bad("Provide at least one of cpu, memory, or disk.") }
+                resize(id, copy.cpu, copy.memory, copy.disk)?
+                let now = must(id, w.home)?
+                return reply(200, "{\"id\":\"$id\",\"status\":\"${now.status}\",\"resources\":${show_size(now)}}")
+            }
+            "fork" => return reply(201, show(fork_box(b, wish(l.body(a, 65536)?)?)?))
+            "snapshot" => return reply(200, snapshot(b, wish(l.body(a, 65536)?)?)?)
+            "restore" => {
+                let q = wish(l.body(a, 65536)?)?
+                let why = "Restore accepts exactly one field, \"backup\": the id of a backup listed on this instance."
+                for k in q.keys() { if k != "backup" { fail bad(why) } }
+                let k = q.text("backup", why)? ?? fail bad(why)
+                if k.len() != 20 || !is_word(k, "") { fail bad(why) }
+                restore(b, k)?
+                return reply(200, ack(id))
+            }
+            "exec" => return exec(b, l.body(a, 1 << 20)?)?
+            "backups" => return reply(201, back_up(b, false)?)
+            "signed-url" => return reply(200, sign(b, wish(l.body(a, 65536)?)?)?)
+            "public-ports" => {
+                let q = wish(l.body(a, 65536)?)?
+                let copy = b.clone()
+                let p = add_port(mut copy, q)?
+                let _ = amend(id, { mut x => x.ports.push(p.clone()) })
+                return reply(201, show_port(b, p))
+            }
+            _ => {}
+        }
+    }
+    if n == 4 && m == "GET" {
+        match deed {
+            "logs" => return reply(200, logs(b, a)?)
+            "metrics" => return reply(200, metrics(b, a)?)
+            "events" => return events_of(a, b)?
+            // What services of Agent37's own cost. There are none here.
+            "usage" => return reply(200, "{\"period\":\"${day_of(now_s())[..7]}\",\"total_micros\":0,\"by_integration\":{\"llm\":{\"cost_micros\":0,\"calls\":0,\"input_tokens\":0,\"output_tokens\":0},\"brave\":{\"cost_micros\":0,\"calls\":0},\"composio\":{\"cost_micros\":0,\"calls\":0},\"perflo\":{\"cost_micros\":0,\"calls\":0}}}")
+            "backups" => return reply(200, "{\"data\":${list(backups_of(id))}}")
+            "public-ports" => return reply(200, "{\"data\":${list([show_port(b, p) for p in b.ports if p.token.len() == 0])}}")
+            "budget" => return reply(200, "{\"monthly_cap_micros\":0,\"monthly_consumed_micros\":0,\"monthly_remaining_micros\":0,\"monthly_period\":\"${day_of(now_s())[..7]}\",\"credit_remaining_micros\":0,\"updated_at\":${b.created}}")
+            _ => {}
+        }
+    }
+    if n == 5 && deed == "signed-url" && a.parts[4] == "revoke" && m == "POST" {
+        let why = "url is not a signed URL of this instance."
+        let url = wish(l.body(a, 65536)?)?.text("url", why)? ?? fail bad(why)
+        let mark = mark_of(b, url) ?? fail bad(why)
+        keep("revoked", mark, Once { id: id.clone(), mark: "", at: now_s() })
+        return reply(200, "{\"revoked\":true}")
+    }
+    if n == 5 && deed == "public-ports" && m == "DELETE" {
+        let want = amount(a.parts[4]) ?? 0
+        let there = false
+        for p in b.ports { if p.port == want && p.token.len() == 0 { there = true } }
+        if !there { fail fault(404, "not_found", "No public URL exists for that port.") }
+        let _ = amend(id, { mut x => x.ports.retain({ p => p.port != want }) })
+        return reply(200, "{\"port\":$want,\"deleted\":true}")
+    }
+    if deed == "budget" && (m == "PATCH" || m == "POST") { return reply(200, "{\"monthly_cap_micros\":0,\"monthly_consumed_micros\":0,\"monthly_remaining_micros\":0,\"monthly_period\":\"${day_of(now_s())[..7]}\",\"credit_remaining_micros\":0,\"updated_at\":${now_s()}}") }
+    fail nothing
+}
+
+/// Runs a command as Agent37 does.
+priv fn exec(b: Box, body: [u8]) -> Reply needs { World, Names } fails { Fault } {
+    let q = wish(body)?
+    let why = "command is required and must be a non-empty string."
+    let command = q.text("command", why)? ?? fail bad(why)
+    if command.len() == 0 { fail bad(why) }
+    if command.contains("\0") { fail bad("command must not contain null bytes.") }
+    let root = false
+    if q.get("user") is .Some(u) {
+        if u.as_str() != .Some("root") { fail bad("user must be \"root\"; omit it to run as the image's default user.") }
+        root = true
+    }
+    let apart = q.flag("background", "background must be true or false.")? ?? false
+    let name = q.text("name", "name must be a string of 1 to 128 characters.")? ?? ""
+    if q.has("name") && (name.len() == 0 || name.len() > 128) { fail bad("name must be a string of 1 to 128 characters.") }
+    let key = "${b.id}/$name"
+    let mark = "$root $apart $command"
+    if name.len() > 0 {
+        let until = now_ms() + 900_000
+        while Names.begin(key, mark) is .Some(there) {
+            if there.command != mark { fail bad("This name is already taken by a different command.") }
+            if there.done > 0 { return reply(there.status, there.body) }
+            if now_ms() > until { fail fault(504, "try_again", "The command is still running.") }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    let r = exec_now(b, command, root, apart) catch { Fault { status, code, why: w, detail } => {
+        let f = Fault { status, code, why: w, detail }
+        // Nobody knows if it ran, so who sends it again wants it to.
+        if name.len() > 0 { Names.drop(key) }
+        fail f
+    } }
+    if name.len() > 0 { Names.end(key, r.status, std.text.from_utf8_lossy(r.body)) }
+    r
+}
+
+priv fn exec_now(b: Box, command: str, root: bool, apart: bool) -> Reply needs { World } fails { Fault } {
+    // Counted before it wakes, so that it isn't put to sleep again right between the two.
+    if Now.inside("run:${b.id}") >= 48 { fail fault(503, "try_again", "This instance already runs 48 commands. Retry in a moment.") }
+    Now.enter("run:${b.id}")
+    Now.touch(b.id)
+    defer {
+        Now.leave("run:${b.id}")
+        Now.touch(b.id)
+    }
+    wake(b.id, true)?
+    let now = must(b.id, b.home)?
+    let e = hut.wire.Exec { argv: ["sh", "-c", command.clone()], user: if root { "root" } else { "" }, keep: true, apart }
+    let r = run_in(now, e, [], 900_000, { _k, _d => true })?
+    if apart { return reply(200, "{\"pid\": ${r.pid}}") }
+    if r.late { fail fault(504, "try_again", "The command is still running after 15 minutes. It goes on inside the instance.") }
+    let j = js()
+    j.i("exit_code", r.code)
+    j.s("stdout", r.out.text())
+    j.s("stderr", r.err.text())
+    j.b("truncated", r.out.cut() || r.err.cut())
+    reply(200, j.end())
+}
+
+priv fn logs(b: Box, a: Ask) -> str needs { World } fails { Fault } {
+    let tail: u64 = 500
+    if a.q("tail") is .Some(t) {
+        let n = amount(t) ?? 0
+        if n == 0 { fail bad("tail must be a positive integer (max 2000).") }
+        tail = std.num.min(n, 2000)
+    }
+    let text = log_of(b.id)
+    let cut = text.len() > 512 * 1024
+    if cut { text = text[text.floor_char_boundary(text.len() - 512 * 1024)..].clone() }
+    let lines = text.split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1].len() == 0 { lines.truncate(lines.len() - 1) }
+    let from = lines.len().saturating_sub(tail)
+    let j = js()
+    j.s("logs", std.text.join(lines.slice(from, lines.len()), "\n"))
+    j.b("truncated", cut)
+    if b.status == "provisioning" { j.raw("health", "null") } else {
+        let h = js()
+        h.b("running", b.pid > 0)
+        h.n("restart_count", b.restarts)
+        h.raw("exit_code", "null")
+        let short = Book.get("killed", b.id) is .Some(_)
+        h.b("oom_suspected", short)
+        if b.pid > 0 {
+            let marks = Now.measured(b.id)
+            let memory = if short { "critical" } else if marks.len() > 0 && marks[marks.len() - 1].memory * 10 > b.memory * 1024 * 1024 * 1024 * 9 { "pressure" } else { "healthy" }
+            let disk = if marks.len() > 0 && marks[marks.len() - 1].disk * 10 > b.disk * 1024 * 1024 * 1024 * 9 { "pressure" } else { "healthy" }
+            let all = if memory == "critical" { "critical" } else if memory == "pressure" || disk == "pressure" { "pressure" } else { "healthy" }
+            h.raw("resource_verdict", "{\"memory\":\"$memory\",\"cpu\":\"healthy\",\"disk\":\"$disk\",\"overall\":\"$all\"}")
+        } else { h.raw("resource_verdict", "null") }
+        j.raw("health", h.end())
+    }
+    j.n("fetched_at", now_s())
+    j.end()
+}
+
+/// What the program of a sandbox said, the newest at the end.
+pub fn log_of(id: str) -> str needs { Book, std.sys.Fs } {
+    let at = "${Book.home()}/logs/$id.log"
+    let now = std.sys.Fs.read(at) ?? []
+    if now.len() < 600 * 1024 {
+        let old = std.sys.Fs.read("$at.1") ?? []
+        old.append_cloned(now)
+        now = old
+    }
+    std.text.from_utf8_lossy(now)
+}
+
+priv fn metrics(b: Box, a: Ask) -> str needs { World } fails { Fault } {
+    let hours: u64 = 24
+    if a.q("hours") is .Some(t) {
+        hours = amount(t) ?? 0
+        if hours == 0 || hours > 336 { fail bad("hours must be an integer between 1 and 336.") }
+    }
+    let step = std.num.max(hours * 3600 / 360 / 60, 1) * 60
+    let now = now_s()
+    let marks = [m for m in Now.measured(b.id) if m.at + hours * 3600 >= now]
+    let cpu: Vec<str> = []
+    let memory: Vec<str> = []
+    let disk: Vec<str> = []
+    let last = Mark { at: 0, cpu_ms: 0, memory: 0, disk: 0, system: 0 }
+    for m in marks {
+        if last.at > 0 && m.at < last.at + step { continue }
+        // After a start it counts from nothing again.
+        if last.at > 0 && m.cpu_ms >= last.cpu_ms && m.at < last.at + 3 * step {
+            let thousandths = (m.cpu_ms - last.cpu_ms) / std.num.max(m.at - last.at, 1)
+            cpu.push("[${m.at},${thousandths / 1000}.${pad3(thousandths % 1000)}]")
+        }
+        if m.memory > 0 { memory.push("[${m.at},${m.memory}]") }
+        disk.push("[${m.at},${m.disk}]")
+        last = m
+    }
+    "{\"series\":{\"cpu_cores\":${list(cpu)},\"memory_bytes\":${list(memory)},\"disk_bytes\":${list(disk)}},\"limits\":{\"cpu_cores\":${b.cpu},\"memory_bytes\":${b.memory << 30},\"disk_bytes\":${b.disk << 30}},\"hours\":$hours,\"step_seconds\":$step,\"fetched_at\":$now}"
+}
+
+pub fn pad3(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+/// A copy of a sandbox, with disks of its own.
+priv fn fork_box(b0: Box, q: Wish) -> Box needs { World } fails { Fault } {
+    if b0.status != "running" && b0.status != "stopped" && b0.status != "sleeping" { fail bad("Only running, stopped, or sleeping instances can be forked.") }
+    let b = b0.clone()
+    let alive = q.text("mode", "mode must be \"filesystem\" or \"full\".")? ?? "filesystem"
+    if alive != "filesystem" && alive != "full" { fail bad("mode must be \"filesystem\" or \"full\".") }
+    let c = b.clone()
+    c.id = word_of(10)
+    c.created = now_s()
+    c.jail = ""
+    c.pid = 0
+    c.slot = 0
+    c.runs = 0
+    c.restarts = 0
+    c.slept = 0
+    c.reason = .None
+    c.ports = []
+    c.dozes = false
+    size_for(mut c, q.get("resources"))?
+    if q.get("resources") is .None || c.disk < b.disk {
+        if q.get("resources") is .Some(r) && r.get_view("disk") is .Some(_) { fail bad("disk can only match or grow, since the fork holds the same files.") }
+        c.disk = b.disk
+    }
+    labels(mut c, Wish { v: without(q.v, ["network", "env"]) })?
+    b = hold_as(b.id, "fork", ["running", "stopped", "sleeping"])?
+    defer Now.free(b.id)
+    c.disk = std.num.max(c.disk, b.disk)
+    let from = "${Book.home()}/disks/.copy-${c.id}"
+    defer std.sys.Fs.remove_tree(from) ?? ()
+    c.dozes = alive == "full" && b.status == "running" && c.cpu == b.cpu && c.memory == b.memory && c.disk == b.disk
+    let r: Result<(), Silent> = try { if c.dozes { copy_alive(b, from)? } else { copy_disks(b, from)? } }
+    if r is .Err(e) { fail fault(502, "provisioning_failed", "The copy couldn't be made: ${e.why}") }
+    create(c, from)?
+}
+
+priv fn without(v: std.json.Value, names_: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    for m in members(v) { if !names_.contains(m.0) { o.push(m.0, m.1) } }
+    o.finish()
+}
+
+/// Saves a sandbox as a template.
+priv fn snapshot(b: Box, q: Wish) -> str needs { World } fails { Fault } {
+    let why = "name must be 2 to 63 characters: lowercase letters, numbers, and hyphens, starting with a letter."
+    let name = q.text("name", why)? ?? fail bad(why)
+    if !template_name(name) { fail bad(why) }
+    let mode = q.text("mode", "mode must be \"filesystem\" or \"full\".")? ?? "filesystem"
+    if mode != "filesystem" && mode != "full" { fail bad("mode must be \"filesystem\" or \"full\".") }
+    if mode == "full" && b.kind == "default" { fail bad("mode \"full\" is for vm and performance instances.") }
+    if b.status != "running" && b.status != "stopped" && b.status != "sleeping" { fail bad("Only running, stopped, or sleeping instances can be snapshotted.") }
+    let t = save_as(b, b.home, name, q.text("description", "description must be a string.")?, mode == "full")?
+    show_template(t, true, t.home, .None)
+}
+
+pub fn template_name(s: str) -> bool { s.len() >= 2 && s.len() <= 63 && is_word(s, "-") && s.byte(0) >= 'a' && s.byte(0) <= 'z' && !s.starts_with("agent37-") }
+
+/// Saves a sandbox as the next version of a template.
+pub fn save_as(b0: Box, home: str, name: str, about: Option<str>, alive: bool) -> Template needs { World } fails { Fault } {
+    let b = hold_as(b0.id, "snapshot", ["running", "stopped", "sleeping"])?
+    defer Now.free(b.id)
+    let mark = "snap_${hex_of(10)}"
+    let disk = "$home/$mark"
+    let to = image_at(disk)
+    let full = alive && b.status == "running"
+    copy_to(b, to, full) catch { Silent { why } => fail fault(502, "provisioning_failed", "The snapshot couldn't be taken: $why") }
+    // It has to be good for a long time, also if the power goes a moment from now.
+    let bytes = std.num.parse_u64((shell("sync ${sh(to)}/*; du -s -B1 ${sh(to)} | cut -f1") ?? "0").trim()) ?? 0
+    let now = now_s()
+    let old = find<Template>(TEMPLATES, "$home/$name")
+    let t = old ?? Template { home: home.clone(), name: name.clone(), created: now, updated: now }
+    let n: u64 = 0
+    for x in t.revisions { n = std.num.max(n, x.n) }
+    t.revisions.push(Revision { n: n + 1, image: Image { disk, kit: if full { b.kit.clone() } else { "" }, ..b.image.clone() }, created: now, snapshot: mark, bytes, mode: if full { "full" } else { "filesystem" }, cpu: b.cpu, memory: b.memory, disk: b.disk, kind: b.kind.clone(), place: b.place.clone(), mount: b.mount.clone() })
+    t.updated = now
+    if about is .Some(d) { t.description = d.clone() }
+    keep(TEMPLATES, "$home/$name", t)
+    t
+}

@@ -1,0 +1,162 @@
+namespace hut.server
+
+priv const HELP: str = "bloodhut-server: a home for sandboxes on a server of your own
+
+  bloodhut-server serve [options]     run the server
+      --data DIR        where everything is kept (/var/lib/bloodhut, on XFS or Btrfs)
+      --kit DIR         the kernel, the agent and Firecracker (/opt/bloodhut)
+      --domain NAME     the name that all addresses are below, like boxes.example.com
+      --scheme http     for addresses without HTTPS
+      --port N          where it listens on this server (7474)
+      --public          also listen for the outside, without a program in front
+      --memory GB       all sandboxes that are awake together (what this server has, less 2)
+      --region NAME     what it says when somebody asks where a sandbox is (eu)
+      --net A.B         the first half of its inner addresses (10.213)
+      --ssh-ports N     the first of a thousand ports for SSH to sandboxes of boat (24000)
+      --dns ADDRESS     answer for names on port 53 of this address: to prove certificates, and for domains that people bring
+      --address A.B.C.D where the outside finds this server, if its domain doesn't say so
+
+  bloodhut-server key new NAME [WORKSPACE]     make a key
+  bloodhut-server key list                     what keys there are
+  bloodhut-server key drop ID                  take a key back
+  bloodhut-server template add NAME IMAGE [ALSO…]   make a template for everybody, from an image or from a folder with a Dockerfile
+  bloodhut-server template add agent37-hermes  one that Agent37 publishes, by its name
+  bloodhut-server template list                what templates there are for everybody
+  bloodhut-server template drop NAME           take one away. Sandboxes that began with it go on
+  bloodhut-server status                       what is going on
+  bloodhut-server rest                         let everybody sleep, because this whole server starts again
+  bloodhut-server back                         let them wake up again. They also do when the server begins
+  bloodhut-server finish                       begin nothing new and end what is going on, because a newer server takes over
+"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Os } {
+        let words: Vec<str> = []
+        let set = Setting {}
+        let i: u64 = 0
+        while std.sys.Env.arg(i) is .Some(a) {
+            i += 1
+            if !a.starts_with("--") {
+                words.push(a)
+                continue
+            }
+            if a == "--public" {
+                set.public = true
+                continue
+            }
+            if a == "--help" { break }
+            let v = std.sys.Env.arg(i) ?? ""
+            i += 1
+            match a {
+                "--data" => set.data = v
+                "--kit" => set.kit = v
+                "--domain" => set.domain = small(v)
+                "--scheme" => set.scheme = v
+                "--port" => set.port = (std.num.parse_u64(v) ?? 7474).to_u16()
+                "--memory" => set.memory = std.num.parse_u64(v) ?? 0
+                "--region" => set.place = v
+                "--net" => set.net = v
+                "--warm" => set.warm = std.num.parse_u64(v) ?? 2
+                "--ssh-ports" => set.ssh = std.num.parse_u64(v) ?? 24000
+                "--dns" => set.dns = v
+                "--address" => set.address = v
+                _ => {
+                    std.sys.Stdio.eprintln("There is no option $a.\n\n$HELP")
+                    return 2
+                }
+            }
+        }
+        if words.len() == 0 {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        // The server starts this one by itself, in the network of a machine.
+        if words[0] == "gate" && words.len() > 1 { return guard(words[1]) }
+        if words[0] != "serve" { return errand(words, set) }
+        if set.domain.len() == 0 {
+            // Every browser and most programs take these names for this computer itself.
+            set.domain = "localhost:${set.port}"
+            set.scheme = "http"
+        }
+        try {
+            make_ready(set)?
+            let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(if set.public { 0 } else { 2_130_706_433 }), set.port)
+            let l = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) ?? fail silent("Port ${set.port} is taken already.")
+            std.sys.Net.set_nonblocking(l, true) ?? ()
+            let gate_ = std.os.into_raw(move l)
+            provide { Book.Kept(set.clone()) } { provide { Now.Here, Nets.Here, Post.Here, Work.Here, Names.Here, Pumps.Here, Lobby.Here } { serve(gate_) } }
+            0
+        } catch {
+            Silent { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("${set.data} can't be used: $path")
+                1
+            }
+        }
+    }
+}
+
+priv fn serve(gate_: i32) needs { World, Names, Pumps, Lobby, std.tasks.Tasks } {
+    if Book.get("marks", "admin") is .None { Book.put("marks", "admin", hex_of(24)) }
+    settle_in()
+    know_builder() catch { Silent { why } => note(why) }
+    Work.add("plant 2 4")
+    let s = strength()
+    note("bloodhut-server $VERSION on ${s.model}, ${s.cpus} processors, ${most_memory()} GB for sandboxes, ${boxes().len()} sandboxes, at ${Book.set().scheme}://${Book.set().domain}")
+    let door = std.sync.Channel.unbounded<i32>()
+    scope {
+        let all = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..HANDS + OTHERS { all.push_linear(fork { hand(i, door) }) }
+        receive(gate_, door)
+        std.Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.release(move door)
+}
+
+/// The threads that don't help visitors. Blood has at most 254 in all.
+priv const OTHERS: u64 = 38
+
+/// Every thread has its own work. Most of them help visitors.
+priv fn hand(i: u64, door: std.sync.Channel<i32>) needs { World, Names, Pumps, Lobby } {
+    match i {
+        0 | 1 => pump()
+        2 => weave()
+        3 => care()
+        4 => listen()
+        5 | 6 | 7 | 8 => chores(false)
+        9 | 10 | 11 => deliver()
+        12 | 22 | 23 => build_all()
+        13 => ssh_doors(door)
+        14 => name_server()
+        15 => certify_all()
+        16 => keep_asleep()
+        17 | 18 | 19 | 20 | 21 => deliver()
+        24 | 25 => chores(false)
+        26 | 27 | 28 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 => chores(true)
+        _ => greet(door)
+    }
+}
+
+/// Everything that has to be true before the first sandbox.
+priv fn make_ready(set: Setting) needs { Os, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Stdio } fails { Silent } {
+    std.sys.Process.ignore_sigpipe()
+    if !(std.sys.Fs.exists("/dev/kvm") ?? false) { fail silent("This server has no /dev/kvm. It needs to be a real machine, or a virtual one that lets others run in it (nested virtualization).") }
+    for f in ["kernel", "agent", "tools", "firecracker", "jailer", "ssh-keygen"] { if !(std.sys.Fs.exists("${set.kit}/$f") ?? false) { fail silent("${set.kit}/$f is missing. Run the installer again.") } }
+    // Only the gates, which are other users, have to get to something in here: their own folder in egress.
+    let _ = shell("set -e; mkdir -p ${sh(set.data)}; cd ${sh(set.data)}; for d in state jail disks logs templates backups seeds blanks builds cache kit usage first ran crons lost; do mkdir -p $$d; chmod 700 $$d; done; mkdir -p egress; chmod 711 . egress")?
+    std.sys.Fs.write("${set.data}/.try", [1]) ?? fail silent("${set.data} can't be written to.")
+    clone_file("${set.data}/.try", "${set.data}/.try2") catch { Silent { .. } => fail silent("${set.data} has to be on XFS or Btrfs, because copies of disks share what is the same there.") }
+    for f in [".try", ".try2"] { std.sys.Fs.remove("${set.data}/$f") ?? () }
+    // Each machine gets a part of the processors and of the memory, and not more.
+    let _ = shell("set -e; cd /sys/fs/cgroup; [ -f cgroup.controllers ] || { echo 'This server needs cgroup v2.' >&2; exit 1; }; for c in cpu memory pids; do echo +$$c > cgroup.subtree_control 2> /dev/null || true; done; mkdir -p bloodhut; for c in cpu memory pids; do echo +$$c > bloodhut/cgroup.subtree_control; done")?
+    ground(set.net)?
+    // What seeds depend on. Another kernel or another processor, and they are made again.
+    let mark = shell("cd ${sh(set.kit)} && (sha256sum kernel agent tools firecracker; grep -m1 'model name' /proc/cpuinfo) | sha256sum | cut -c1-12")?.trim()
+    let _ = shell("set -e; to=${sh(set.data)}/kit/$mark; mkdir -p $$to; cd ${sh(set.kit)}; for f in kernel agent tools firecracker jailer; do [ -f $$to/$$f ] || { cp $$f $$to/$$f.new && sync $$to/$$f.new && mv $$to/$$f.new $$to/$$f; }; done")?
+    let dir = "${set.data}/state/marks"
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.sys.Fs.write_durable("$dir/kit.json", std.bytes.of_str(mark), .Stable) ?? fail silent("$dir can't be written to.")
+}
