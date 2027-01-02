@@ -187,14 +187,38 @@ priv fn show_hut_and(b: Box, first: str) -> str needs { Book } {
     j.end()
 }
 
+/// People and programs find a hut by its name, so there is only one with it.
+priv fn alone_with(b: Box) needs { Book } fails { Fault } {
+    if b.name.len() == 0 { return }
+    for x in boxes() { if x.home == b.home && x.id != b.id && x.name == b.name && x.boat is .None && x.status != "deleting" { fail fault(409, "name_taken", "There is a hut called ${b.name} already.") } }
+}
+
+/// Who wants a name waits here for who was first, until that one is written down.
+priv fn queue_for_names(home: str) needs { Now, std.sys.Clock } { while !Now.hold("@names $home", "name") { std.sys.Clock.sleep(std.time.nanos(500_000)) } }
+
+/// Makes a hut as it is described. If that doesn't work nothing stays of it, because nobody would hear what it is called.
+priv fn raise(move b: Box, from: str) -> Box needs { World } fails { Fault } {
+    let id = b.id.clone()
+    let home = b.home.clone()
+    if b.name.len() > 0 {
+        queue_for_names(home)
+        defer Now.free("@names $home")
+        alone_with(b)?
+        announce(move b)?
+    } else { announce(move b)? }
+    complete(id, from) catch { Fault { status, code, why, detail } => {
+        let _ = try delete(id)
+        fail Fault { status, code, why, detail }
+    } }
+}
+
 /// Reads what can be said about a hut at its start, and later.
 priv fn habits(mut b: Box, q: Wish) needs { Book } fails { Fault } {
     if q.says("name") {
         let v = q.text("name", "name is a text of up to 200 letters.")? ?? ""
         if v.len() > 200 { fail bad("name is a text of up to 200 letters.") }
-        // People and programs find a hut by its name, so there is only one with it.
-        if v.len() > 0 { for x in boxes() { if x.home == b.home && x.id != b.id && x.name == v && x.boat is .None && x.status != "deleting" { fail fault(409, "name_taken", "There is a hut called $v already.") } } }
         b.name = v
+        alone_with(b)?
     }
     if q.get("env") is .Some(v) {
         if !v.is_object() { fail bad("env is an object with the value of each name.") }
@@ -236,6 +260,8 @@ priv fn change_hut(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
     for k in q.keys() { if !one_of(k, ["name", "env", "internet", "sleep_after", "delete_after"]) { fail bad("The ${clip(k, 80)} of a hut can't be changed. Its name, env, internet, sleep_after and delete_after can.") } }
     // Once to see if it is right, and then on the newest version.
     let copy = b.clone()
+    if q.says("name") { queue_for_names(b.home) }
+    defer if q.says("name") { Now.free("@names ${b.home}") }
     habits(mut copy, q)?
     let done = amend(b.id, { mut x =>
         if q.says("name") { x.name = copy.name.clone() }
@@ -296,7 +322,7 @@ priv fn new_hut(mut l: Line, a: Ask, w: Who) -> Reply needs { World, Names } fai
     b.dozes = r.mode == "full" && b.cpu == r.cpu && b.memory == r.memory && b.disk == r.disk
     b.kit = r.image.kit.clone()
     let id = b.id.clone()
-    let now = create(b, if saved { image_at(r.image.disk) } else { "" })?
+    let now = raise(b, if saved { image_at(r.image.disk) } else { "" })?
     let said_ = ""
     try {
         if !saved && own_folder(now) == WORK { let _ = about(now, hut.wire.File { what: "folder", path: WORK, user: "root" })? }
@@ -328,7 +354,7 @@ priv fn fork_hut(b0: Box, q: Wish) -> Vec<Box> needs { World } fails { Fault } {
     let out: Vec<Box> = []
     for _ in 0..count {
         let c = Box { id: word_of(10), name: like.name.clone(), env: like.env.clone(), network: like.network.clone(), auto_sleep: like.auto_sleep, idle: like.idle, auto_delete: like.auto_delete, created: now_s(), jail: "", pid: 0, slot: 0, runs: 0, restarts: 0, slept: 0, metered: 0, reason: .None, ports: [], dozes: alive, ..b.clone() }
-        let made: Result<Box, Fault> = try { create(c, from)? }
+        let made: Result<Box, Fault> = try { raise(c, from)? }
         match made {
             .Ok(x) => out.push(x.clone())
             .Err(f) => {
@@ -378,9 +404,10 @@ priv fn show_did(d: Did_, texts: bool) -> str {
     j.end()
 }
 
-/// The way a command runs: in the folder $1, or in $2 if that one is gone. This shell waits for it, so that there is somebody whose errors the
-/// last words below can go to.
-priv const AROUND: str = "cd \"$$1\" 2> /dev/null || cd \"$$2\" 2> /dev/null || cd /; if command -v bash > /dev/null; then bash -c \"$$3\"; else sh -c \"$$3\"; fi; exit $$?"
+/// The way a command runs: in the folder $1. If that one is gone, it runs in $2, but only when nobody asked for $1: then there is no $2, and a
+/// command never runs anywhere else than where somebody wanted it. This shell waits for it, so that there is somebody whose errors the last
+/// words below can go to.
+priv const AROUND: str = "if ! cd \"$$1\" 2> /dev/null; then if [ -z \"$$2\" ]; then echo \"There is no folder $$1 to run this in.\" >&2; exit 1; fi; cd \"$$2\" 2> /dev/null || cd /; fi; if command -v bash > /dev/null; then bash -c \"$$3\"; else sh -c \"$$3\"; fi; exit $$?"
 
 /// Linux takes no longer text than this as part of a command.
 priv const LONG: u64 = 100_000
@@ -403,7 +430,7 @@ priv fn run_one(b: Box, t: Todo, tell: (bool, str) -> bool from { tell }) -> Did
     }
     let now = if b.cwd.len() > 0 { b.cwd.clone() } else { own_folder(b) }
     let at = if t.cwd.len() == 0 { now.clone() } else if t.cwd.starts_with("/") { t.cwd.clone() } else { std.path.normalize("$now/${t.cwd}") }
-    let c = ask(talk, 'x', std.bytes.of_str(std.json.encode(hut.wire.Exec { argv: ["sh", "-c", AROUND, "hut", at, own_folder(b), script], env: t.env.clone(), cwd: "/", user: t.user.clone(), input: t.has_input }))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
+    let c = ask(talk, 'x', std.bytes.of_str(std.json.encode(hut.wire.Exec { argv: ["sh", "-c", AROUND, "hut", at, if t.cwd.len() > 0 { "" } else { own_folder(b) }, script], env: t.env.clone(), cwd: "/", user: t.user.clone(), input: t.has_input }))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
     defer c.close()
     if t.has_input {
         if t.input.len() > 0 { let _ = c.say('i', std.bytes.of_str(t.input)) }
@@ -582,7 +609,12 @@ priv fn hut_files(mut l: Line, a: Ask, b0: Box) -> Option<Reply> needs { World }
         if a.q("mode") is .Some(t) { mode = from_octal(t) ?? fail bad("mode is a number like 755.") }
         let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "write", path, mode }))) catch { Silent { why } => fail fault(502, "hut_silent", why) }
         defer c.close()
-        let _ = l.pour(a, std.u64.MAX, { piece => c.say('i', piece) })?
+        let sent = try l.pour(a, std.u64.MAX, { piece => c.say('i', piece) })
+        if sent is .Err(e) {
+            // It stopped listening, and has said why. Or the one who sends has gone.
+            if e.status == 500 && c.next(2_000) is .Some(f) && f.kind == 'n' { fail about_wrong(std.text.from_utf8_lossy(f.body)) }
+            fail Fault { status: e.status, code: e.code.clone(), why: e.why.clone() }
+        }
         let _ = c.say('j', [])
         let f = c.next(600_000) ?? fail fault(502, "hut_silent", "The hut didn't answer.")
         if f.kind != 'd' { fail about_wrong(std.text.from_utf8_lossy(f.body)) }

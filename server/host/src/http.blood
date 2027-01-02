@@ -59,6 +59,8 @@ pub struct Line {
     pub unread: bool
     /// An answer that was given piece by piece came to its end, so the connection can be used again.
     pub whole: bool = false
+    /// How much of the body somebody took already.
+    pub taken: u64 = 0
 }
 
 pub fn Line.open(move fd: std.os.Fd) -> Option<Line> needs { std.sys.Net, std.sys.Poll } {
@@ -109,6 +111,7 @@ pub fn Line.hear(mut l: Line, wait_ms: u64) -> Option<Ask> needs { std.sys.Net, 
     l.input.consume(end + 4)
     l.unread = a.size > 0 || a.chunked
     l.whole = false
+    l.taken = 0
     if a.head("expect") == "100-continue" { std.sys.Net.send(l.fd, "HTTP/1.1 100 Continue\r\n\r\n") ?? return .None }
     .Some(a)
 }
@@ -171,12 +174,15 @@ pub fn Line.pour(mut l: Line, a: Ask, most: u64, into: ([u8]) -> bool from { int
     let total: u64 = 0
     if !a.chunked {
         if a.size > most { fail fault(413, "invalid_request", "The body is larger than ${most} bytes.") }
+        // Somebody may have stopped in the middle of it, and this is for the rest.
+        total = l.taken
         while total < a.size {
             if l.input.len() == 0 && !l.more(60_000) { fail bad("The body ended early.") }
             let n = std.num.min(l.input.len(), a.size - total)
             if !into(l.input.view_range(0, n)) { fail fault(500, "internal_error", "The body couldn't be kept.") }
             l.input.consume(n)
             total += n
+            l.taken = total
         }
         l.unread = false
         return total

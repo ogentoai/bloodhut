@@ -26,7 +26,7 @@ async function saved() {
 
 const env = (name) => globalThis.process?.env?.[name] || undefined;
 const quoted = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
-const isBytes = (x) => x instanceof Uint8Array || x instanceof ArrayBuffer;
+const isBytes = (x) => x instanceof Uint8Array || x instanceof ArrayBuffer || x instanceof Blob;
 /** A name that nobody else has. */
 const word = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, "0")).join("");
 /** What is left out stays out of the request. */
@@ -61,13 +61,13 @@ export class Bloodhut {
     const { url, key } = await this.where();
     const h = { ...headers };
     if (key) h.authorization = `Bearer ${key}`;
-    if (body !== undefined && typeof body !== "string" && !isBytes(body) && !(globalThis.ReadableStream && body instanceof ReadableStream)) {
+    if (body !== undefined && typeof body !== "string" && !isBytes(body)) {
       body = JSON.stringify(body);
       h["content-type"] = "application/json";
     }
     let r;
     try {
-      r = await this.#where.fetch(url + path, { method, headers: h, body, signal, ...(globalThis.ReadableStream && body instanceof ReadableStream ? { duplex: "half" } : {}) });
+      r = await this.#where.fetch(url + path, { method, headers: h, body, signal });
     } catch (e) {
       if (signal?.aborted) throw signal.reason ?? e;
       throw new BloodhutError(`There is no Bloodhut at ${url}${url === HERE ? ". Start one on your Mac with ./run.sh, or say where your server is: bloodhut login" : ""} (${e.cause?.code ?? e.cause?.message ?? e.message})`, { code: "unreachable" });
@@ -79,21 +79,19 @@ export class Bloodhut {
   /** The same, for an answer in JSON. */
   async json(method, path, o) {
     const r = await this.ask(method, path, o);
-    return r.status === 204 ? undefined : r.json();
+    return r.status === 204 ? undefined : arriving(r.json(), o?.signal);
   }
 
   async create(o = {}) {
-    const { sleepAfter, deleteAfter, timeout, signal, files = {}, ...rest } = o;
-    // What isn't text goes in afterwards.
+    const { sleepAfter, deleteAfter, cmd, timeout, signal, files = {}, ...rest } = o;
     const text = {}, bytes = [];
     for (const [path, data] of Object.entries(files)) if (isBytes(data)) bytes.push([path, data]); else text[path] = data;
-    const late = bytes.length > 0 && rest.cmd !== undefined;
-    const body = only({ ...rest, cmd: late ? undefined : rest.cmd, files: Object.keys(text).length ? text : undefined, sleep_after: sleepAfter, delete_after: deleteAfter, timeout_ms: late ? undefined : timeout });
+    const body = only({ ...rest, files: Object.keys(text).length ? text : undefined, sleep_after: sleepAfter, delete_after: deleteAfter });
     const hut = new Hut(this, await this.json("POST", "/huts", { body, signal }));
-    if (hut.first) hut.first = said(hut.first);
     try {
+      // What isn't text goes in afterwards, and then comes the command. It can take long, and only by itself it says that it still goes on.
       for (const [path, data] of bytes) await hut.write(path, data);
-      if (late) hut.first = await hut.run(rest.cmd, { timeout });
+      if (cmd !== undefined) hut.first = await hut.run(cmd, { timeout, signal });
     } catch (e) {
       await hut.delete().catch(() => {});
       throw e;
@@ -120,7 +118,7 @@ export class Bloodhut {
     if (image === undefined && tar === undefined) throw new BloodhutError("Say which image, or which folder with a Dockerfile.");
     const r = await this.ask("PUT", `/templates/${encodeURIComponent(name)}${description ? `?description=${encodeURIComponent(description)}` : ""}`, image !== undefined ? { body: { image }, signal } : { body: tar, headers: { "content-type": "application/gzip" }, signal });
     let last;
-    for await (const m of lines(r)) if (m.log !== undefined) onLog?.(m.log); else last = m;
+    for await (const m of lines(r, signal)) if (m.log !== undefined) await onLog?.(m.log); else last = m;
     return ended(last);
   }
 
@@ -142,24 +140,38 @@ function ended(last) {
   return last;
 }
 
-/** What comes in, line by line, each of them JSON. Empty ones are only signs of life. */
-async function* lines(r) {
-  const letters = new TextDecoder();
-  let rest = "";
+/** Waits for more of an answer. If the connection breaks it says so, and if the caller had enough it throws what they wanted. */
+async function arriving(more, signal) {
+  try {
+    return await more;
+  } catch (e) {
+    if (signal?.aborted) throw signal.reason ?? e;
+    throw new BloodhutError(`The connection broke before the end (${e.cause?.code ?? e.message}).`, { code: "cut_off" });
+  }
+}
+
+/** An answer as it comes. */
+async function* pieces(r, signal) {
   const reader = r.body.getReader();
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      rest += done ? letters.decode() : letters.decode(value, { stream: true });
-      const all = rest.split("\n");
-      rest = done ? "" : all.pop();
-      for (const l of all) if (l.trim()) yield JSON.parse(l);
-      if (done) return;
-    }
+    for (let p; !(p = await arriving(reader.read(), signal)).done;) yield p.value;
   } finally {
     // Whoever stops listening also hangs up.
     await reader.cancel().catch(() => {});
   }
+}
+
+/** The same line by line, each of them JSON. Empty ones are only signs of life. */
+async function* lines(r, signal) {
+  const letters = new TextDecoder();
+  let rest = "";
+  for await (const p of pieces(r, signal)) {
+    const all = (rest + letters.decode(p, { stream: true })).split("\n");
+    rest = all.pop();
+    for (const l of all) if (l.trim()) yield JSON.parse(l);
+  }
+  // A line that has no end broke off.
+  if (rest.trim()) throw new BloodhutError("The connection broke in the middle of a line.", { code: "cut_off" });
 }
 
 const said = (m) => ({ code: m.code, out: m.out ?? "", err: m.err ?? "", cwd: m.cwd, ms: m.us / 1000, timedOut: m.timed_out ?? false, cut: m.cut ?? false, ...(m.ran === "simulated" ? { simulated: true } : {}) });
@@ -168,22 +180,41 @@ const said = (m) => ({ code: m.code, out: m.out ?? "", err: m.err ?? "", cwd: m.
 async function packed(folder) {
   const [{ access }, { join }] = await Promise.all([import("node:fs/promises"), import("node:path")]);
   await access(join(folder, "Dockerfile")).catch(() => { throw new BloodhutError(`There is no Dockerfile in ${folder}.`); });
-  return tar(["-czf", "-", "--exclude", "./.git", "-C", folder, "."]);
+  return inTar(folder, [".git"], (data) => data);
+}
+
+/** Packs what is in a folder, and gives that to somebody. Everything in between is in a file, so it may be larger than the memory. */
+async function inTar(folder, without, f) {
+  const [{ mkdtemp, readdir, rm }, { tmpdir }, { join }] = await Promise.all([import("node:fs/promises"), import("node:os"), import("node:path")]);
+  const dir = await mkdtemp(join(tmpdir(), "bloodhut-"));
+  try {
+    // One by one, and not as a dot: the folder there keeps its own rights.
+    const names = (await readdir(folder)).filter((n) => !without.includes(n));
+    await tar(["-czf", join(dir, "a"), "-C", folder, "--null", "-T", "-"], [names.map((n) => `./${n}\0`).join("")]);
+    return await f(await contents(join(dir, "a")));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** What is in a file. Node can't hold the largest ones in memory, so those stay where they are. */
+async function contents(path) {
+  const fs = await import("node:fs");
+  return (await fs.promises.stat(path)).size < 1 << 30 ? new Uint8Array(await fs.promises.readFile(path)) : fs.openAsBlob(path);
 }
 
 /** Runs the tar of this computer. By itself it never writes outside of the folder that it is given. */
 async function tar(args, input) {
-  const { spawn } = await import("node:child_process");
-  return new Promise((yes, no) => {
-    // On a Mac it would otherwise add files of its own.
-    const t = spawn("tar", args, { env: { ...process.env, COPYFILE_DISABLE: "1" } }), out = [], err = [];
-    t.stdout.on("data", (d) => out.push(d));
-    t.stderr.on("data", (d) => err.push(d));
-    t.stdin.on("error", () => {});
-    t.on("error", no);
-    t.on("close", (code) => code === 0 ? yes(new Uint8Array(Buffer.concat(out))) : no(new BloodhutError(`This can't be packed or unpacked: ${Buffer.concat(err)}`)));
-    t.stdin.end(input);
-  });
+  const [{ spawn }, { pipeline }] = await Promise.all([import("node:child_process"), import("node:stream/promises")]);
+  // On a Mac it would otherwise add files of its own.
+  const t = spawn("tar", args, { stdio: ["pipe", "ignore", "pipe"], env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  let err = "", broke;
+  t.stderr.on("data", (d) => (err += d));
+  const ended = new Promise((yes, no) => { t.on("error", no); t.on("close", yes); });
+  // If tar stops listening it says why itself.
+  const [code] = await Promise.all([ended, pipeline(input, t.stdin).catch((e) => { if (e instanceof BloodhutError) broke = e; })]);
+  if (broke) throw broke;
+  if (code !== 0) throw new BloodhutError(`This can't be packed or unpacked: ${err}`);
 }
 
 export class Hut {
@@ -205,7 +236,7 @@ export class Hut {
   #file(path, more = "") { return this.#at(`/files?path=${encodeURIComponent(path)}${more}`); }
 
   /** Runs a command, as `bash -c` does. The next one begins in the folder where this one ended. */
-  async run(cmd, { cwd, env, stdin, user, timeout, onOut, onErr, check = false, signal } = {}) {
+  async run(cmd, { cwd, env, stdin, user, timeout, onOut, onErr, keep = true, check = false, signal } = {}) {
     let file;
     if (isBytes(stdin)) {
       file = `/tmp/.hut-in-${word()}`;
@@ -215,21 +246,17 @@ export class Hut {
       cmd = `{ ${cmd}\n} < ${file}`;
     }
     const body = only({ cmd, cwd, env, stdin, user, timeout_ms: timeout, stream: true });
-    const r = await this.#home.ask("POST", this.#at("/run"), { body, signal });
     let out = "", err = "", last;
     try {
-      for await (const m of lines(r)) {
-        if (m.code !== undefined && m.error === undefined) last = m;
-        else if (m.error !== undefined) ended(m);
-        // A Mac says everything at once, at the end.
-        if (m.out) { out += m.out; onOut?.(m.out); }
-        if (m.err) { err += m.err; onErr?.(m.err); }
+      for await (const m of lines(await this.#home.ask("POST", this.#at("/run"), { body, signal }), signal)) {
+        if (m.error !== undefined) ended(m);
+        if (m.code !== undefined) last = m;
+        // A Mac says everything at once, at the end. Whoever listens may take their time, and then the command waits.
+        if (m.out) { if (keep) out += m.out; await onOut?.(m.out); }
+        if (m.err) { if (keep) err += m.err; await onErr?.(m.err); }
       }
-    } catch (e) {
-      if (signal?.aborted) throw signal.reason ?? e;
-      throw e instanceof BloodhutError ? e : new BloodhutError(`The connection broke before the command ended (${e.cause?.code ?? e.message}).`, { code: "cut_off" });
     } finally {
-      if (file) this.remove(file).catch(() => {});
+      if (file) await this.remove(file).catch(() => {});
     }
     const result = said({ ...ended(last), out, err });
     this.cwd = result.cwd;
@@ -241,13 +268,13 @@ export class Hut {
   async start(cmd, { cwd, env, user } = {}) {
     const log = `/tmp/hut-${word()}.log`;
     // In a group of its own, so that it can be ended with everything that it started.
-    const r = await this.run(`setsid bash -c ${quoted(cmd)} > ${log} 2>&1 < /dev/null & echo $!`, { cwd, env, user, check: true });
-    return new Background(this, Number(r.out.trim()), log);
+    const r = await this.run(`setsid "$(command -v bash || echo sh)" -c ${quoted(cmd)} > ${log} 2>&1 < /dev/null & echo $!`, { cwd, env, user, check: true });
+    return new Background(this, Number(r.out.trim()), log, user);
   }
 
-  async read(path) { return (await this.#get(path, false)).text(); }
+  async read(path) { return arriving((await this.#get(path, false)).text()); }
 
-  async readBytes(path) { return new Uint8Array(await (await this.#get(path, false)).arrayBuffer()); }
+  async readBytes(path) { return new Uint8Array(await arriving((await this.#get(path, false)).arrayBuffer())); }
 
   /** Writes a file, and the folders above it. */
   async write(path, data, { mode } = {}) {
@@ -256,7 +283,7 @@ export class Hut {
 
   /** What is in a folder. */
   async files(path = ".") {
-    return (await (await this.#get(path, true)).json()).files;
+    return (await arriving((await this.#get(path, true)).json())).files;
   }
 
   /** The same address gives a file as it is, and says of a folder what is in it. */
@@ -275,25 +302,39 @@ export class Hut {
 
   /** Brings a file of this computer into the hut, or a folder with everything in it, under that name. */
   async upload(here, there) {
-    const { readFile, stat } = await import("node:fs/promises");
+    const { stat } = await import("node:fs/promises");
     const s = await stat(here);
-    if (!s.isDirectory()) return this.write(there, new Uint8Array(await readFile(here)), { mode: s.mode & 0o777 });
+    if (!s.isDirectory()) return this.write(there, await contents(here), { mode: s.mode & 0o777 });
     const file = `/tmp/.hut-${word()}.tar.gz`, to = quoted(this.#whole(there));
-    await this.write(file, await tar(["-czf", "-", "-C", here, "."]));
-    await this.run(`mkdir -p ${to} && tar -xzf ${file} -C ${to}; c=$?; rm -f ${file}; exit $c`, { cwd: "/", check: true });
+    await inTar(here, [], (data) => this.write(file, data));
+    // The files belong to who works in the hut, whatever number their owner has here.
+    await this.run(`mkdir -p ${to} && tar -xzof ${file} -C ${to}; c=$?; rm -f ${file}; exit $c`, { cwd: "/", check: true });
   }
 
   /** Brings a file of the hut to this computer, or a folder with everything in it, under that name. */
   async download(there, here) {
-    const { mkdir, writeFile } = await import("node:fs/promises");
+    const [{ createWriteStream, promises: fs }, { pipeline }] = await Promise.all([import("node:fs"), import("node:stream/promises")]);
     const path = this.#whole(there);
-    const data = await this.readBytes(path).catch((e) => { if (e.code !== "is_a_folder") throw e; });
-    if (data) return writeFile(here, data);
+    const r = await this.#get(path, false).catch((e) => { if (e.code !== "is_a_folder") throw e; });
+    if (r) {
+      // Half a file must not look like a whole one. Something like /dev/stdout stays what it is.
+      const plain = await fs.stat(here).then((s) => s.isFile(), () => true), part = plain ? `${here}.part-${word()}` : here;
+      try {
+        await pipeline(pieces(r), createWriteStream(part));
+        if (!plain) return;
+        const mode = parseInt((await this.run(`stat -Lc %a ${quoted(path)} 2> /dev/null`, { cwd: "/" })).out, 8);
+        if (mode) await fs.chmod(part, mode & 0o777);
+        return await fs.rename(part, here);
+      } catch (e) {
+        if (plain) await fs.rm(part, { force: true });
+        throw e;
+      }
+    }
     const file = `/tmp/.hut-${word()}.tar.gz`;
-    await this.run(`tar -czf ${file} -C ${quoted(path)} .`, { cwd: "/", check: true });
     try {
-      await mkdir(here, { recursive: true });
-      await tar(["-xzf", "-", "-C", here], await this.readBytes(file));
+      await this.run(`tar -czf ${file} -C ${quoted(path)} .`, { cwd: "/", check: true });
+      await fs.mkdir(here, { recursive: true });
+      await tar(["-xzof", "-", "-C", here], pieces(await this.#get(file, false)));
     } finally {
       await this.remove(file).catch(() => {});
     }
@@ -327,7 +368,7 @@ export class Hut {
   async save(name, { description, memory } = {}) { return this.#home.json("POST", this.#at("/save"), { body: only({ name, description, memory }) }); }
 
   /** What the program of its template says. */
-  async logs(count) { return (await this.#home.ask("GET", this.#at(`/logs${count ? `?lines=${count}` : ""}`))).text(); }
+  async logs(count) { return arriving((await this.#home.ask("GET", this.#at(`/logs${count ? `?lines=${count}` : ""}`))).text()); }
 
   async delete() { await this.#home.json("DELETE", this.#at()); }
 
@@ -338,8 +379,11 @@ export class Hut {
 /** Something that runs by itself in a hut. */
 class Background {
   #hut;
-  constructor(hut, pid, log) {
+  #as;
+  constructor(hut, pid, log, user) {
     this.#hut = hut;
+    // Only who started it may end it.
+    this.#as = { cwd: "/", user };
     this.pid = pid;
     this.log = log;
   }
@@ -347,9 +391,9 @@ class Background {
   /** What it said until now. */
   async output() { return this.#hut.read(this.log); }
 
-  async running() { return (await this.#hut.run(`kill -0 ${this.pid} 2> /dev/null`, { cwd: "/" })).code === 0; }
+  async running() { return (await this.#hut.run(`kill -0 ${this.pid} 2> /dev/null`, this.#as)).code === 0; }
 
-  async stop() { await this.#hut.run(`kill -- -${this.pid} 2> /dev/null || kill ${this.pid} 2> /dev/null; true`, { cwd: "/" }); }
+  async stop() { await this.#hut.run(`kill -- -${this.pid} 2> /dev/null || kill ${this.pid} 2> /dev/null; true`, this.#as); }
 }
 
 export default Bloodhut;

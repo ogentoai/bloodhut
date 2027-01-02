@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // bloodhut: huts for agents, from your terminal. Works with the Bloodhut on your Mac and with a server of your own.
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmod, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
@@ -37,7 +38,11 @@ HUT is a name or an id. Options of run and new:
 And of run and exec: --cwd FOLDER, --timeout SECONDS, --user NAME, and -i to pass on what comes in.
 --json gives every answer in JSON.`;
 
-const die = (text, code = 1) => { process.stderr.write(`${text}\n`); process.exit(code); };
+/** Something that ends this program, with a sentence for whoever started it. */
+class Over extends Error {
+  constructor(text, code) { super(text); this.code = code; }
+}
+const die = (text, code = 1) => { throw new Over(text, code); };
 const SETTINGS = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "bloodhut");
 const home = new Bloodhut();
 
@@ -93,28 +98,49 @@ function table(heads, rows) {
 
 const ago = (s) => { const n = Math.max(0, Date.now() / 1000 - s); return n < 90 ? `${Math.round(n)} s` : n < 5400 ? `${Math.round(n / 60)} min` : n < 129600 ? `${Math.round(n / 3600)} h` : `${Math.round(n / 86400)} days`; };
 
-async function stdin() {
-  const all = [];
-  for await (const d of process.stdin) all.push(d);
+/** Everything that comes in. */
+async function stdin(signal) {
+  const all = [], enough = () => process.stdin.destroy();
+  signal.addEventListener("abort", enough);
+  try {
+    for await (const d of process.stdin) all.push(d);
+  } catch (e) {
+    signal.throwIfAborted();
+    throw e;
+  }
+  signal.throwIfAborted();
+  signal.removeEventListener("abort", enough);
   return new Uint8Array(Buffer.concat(all));
 }
 
+/** What is to be stopped if somebody has had enough of it. */
+let going;
+
+/** Whoever presses Ctrl-C ends the command in the hut, and not only this program. The second time it ends at once. */
+function stopper() {
+  going = new AbortController();
+  for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]]) process.once(signal, () => going.abort(new Interrupted(code)));
+  return going;
+}
+
+/** Writes as fast as somebody reads it, so that it never piles up here. */
+const passing = (to, signal) => async (text) => { if (!to.write(text) && !to.destroyed) await once(to, "drain", { signal }); };
+
 /** Runs something and shows what it says. Gives how it ended. */
-async function go(hut, words, o) {
-  const stop = new AbortController();
-  // Whoever presses Ctrl-C ends the command, and not only this program.
-  process.once("SIGINT", () => stop.abort(new Interrupted()));
+async function go(hut, words, o, stop = stopper()) {
   const json = o["--json"];
   const r = await hut.run(script(words), {
-    cwd: o["--cwd"], user: o["--user"], timeout: o["--timeout"] === undefined ? undefined : Math.round(o["--timeout"] * 1000), env: o.env, stdin: o["-i"] ? await stdin() : undefined, signal: stop.signal,
-    onOut: json ? undefined : (t) => process.stdout.write(t), onErr: json ? undefined : (t) => process.stderr.write(t),
-  });
+    cwd: o["--cwd"], user: o["--user"], timeout: o["--timeout"] === undefined ? undefined : Math.round(o["--timeout"] * 1000), env: o.env, stdin: o["-i"] ? await stdin(stop.signal) : undefined, signal: stop.signal,
+    keep: Boolean(json), onOut: json ? undefined : passing(process.stdout, stop.signal), onErr: json ? undefined : passing(process.stderr, stop.signal),
+  }).catch((e) => { stop.signal.throwIfAborted(); throw e; });
   if (json) show(r);
   else if (r.timedOut) process.stderr.write("This took too long, so it was stopped.\n");
   return r.code;
 }
 
-class Interrupted extends Error {}
+class Interrupted extends Error {
+  constructor(code) { super("Interrupted"); this.code = code; }
+}
 
 const verbs = {
   async login(args) {
@@ -147,8 +173,15 @@ const verbs = {
   async run(args) {
     const [o, words] = read(args, { ...ALL, ...MAKE, ...RUN }, 1);
     if (!words.length) die("Say what to run: bloodhut run COMMAND", 2);
+    // Somebody may have had enough before there is a hut. Then it still has to go.
+    const stop = stopper();
     const hut = await home.create(wish(o));
-    try { return await go(hut, words, o); } finally { await hut.delete().catch(() => {}); }
+    try {
+      stop.signal.throwIfAborted();
+      return await go(hut, words, o, stop);
+    } finally {
+      await hut.delete().catch((e) => process.stderr.write(`The hut ${hut.id} is still there: ${e.message}\n`));
+    }
   },
 
   async exec(args) {
@@ -337,23 +370,27 @@ async function full(hut, path) {
   return path.startsWith("/") ? path : posix.normalize(`${hut.cwd}/${path}`);
 }
 
-const [verb, ...args] = process.argv.slice(2);
-if (verb === undefined || verb === "--help" || verb === "-h" || verb === "help" || (args.includes("--help") && verb !== "run" && verb !== "exec")) {
-  process.stdout.write(`${HELP}\n`);
-  process.exit(verb === undefined ? 2 : 0);
+async function main([verb, ...args]) {
+  if (verb === undefined || verb === "--help" || verb === "-h" || verb === "help" || (args.includes("--help") && verb !== "run" && verb !== "exec" && verb !== "shell")) {
+    process.stdout.write(`${HELP}\n`);
+    return verb === undefined ? 2 : 0;
+  }
+  if (verb === "--version" || verb === "version") return void process.stdout.write(`bloodhut ${JSON.parse(await readFile(new URL("./package.json", import.meta.url), "utf8")).version}\n`);
+  if (!Object.hasOwn(verbs, verb)) die(`There is no "bloodhut ${verb}". bloodhut --help has everything.`, 2);
+  return verbs[verb](args);
 }
-if (verb === "--version" || verb === "version") {
-  const { version } = JSON.parse(await readFile(new URL("./package.json", import.meta.url), "utf8"));
-  process.stdout.write(`bloodhut ${version}\n`);
-  process.exit(0);
-}
-if (!Object.hasOwn(verbs, verb)) die(`There is no "bloodhut ${verb}". bloodhut --help has everything.`, 2);
-// Whoever reads the beginning of a long answer, and then goes, doesn't want to hear about it.
-process.stdout.on("error", (e) => process.exit(e.code === "EPIPE" ? 0 : 1));
+
+// Somebody who read enough of a long answer and left, as in "bloodhut exec HUT COMMAND | head". Other programs end with 141 then.
+process.stdout.on("error", (e) => {
+  const code = e.code === "EPIPE" ? 141 : 1;
+  if (going) going.abort(new Interrupted(code)); else process.exit(code);
+});
 try {
-  const code = await verbs[verb](args);
+  const code = await main(process.argv.slice(2));
+  // What is still on its way out gets there, because nothing ends this program before that.
   process.exitCode = typeof code === "number" ? code : 0;
 } catch (e) {
-  if (e instanceof Interrupted) process.exit(130);
-  die(e instanceof BloodhutError ? e.message : e.stack ?? String(e));
+  if (e instanceof Interrupted) process.exit(e.code);
+  process.stderr.write(`${e instanceof Over || e instanceof BloodhutError ? e.message : e.stack ?? e}\n`);
+  process.exitCode = e instanceof Over ? e.code : 1;
 }

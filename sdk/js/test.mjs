@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,7 +37,11 @@ test("commands: how they end, where the next one begins, and what they get", asy
   is((await h.run("pwd")).out, "/tmp\n");
   r = await h.run("pwd; echo $X; cat; cd /", { cwd: "/usr", env: { X: "it's \"1\" $HOME" }, stdin: "typed\n" }); is(r.out, "/usr\nit's \"1\" $HOME\ntyped\n"); is((await h.run("pwd; echo \"[$X]\"")).out, "/tmp\n[]\n");
   is((await h.run("wc -c", { stdin: new Uint8Array([0, 1, 2, 255]) })).out.trim(), "4");
-  r = await h.run("cat nope", { cwd: "/nowhere" }); is(r.code, 1); is((await h.run("pwd")).out, "/tmp\n");
+  // A command never runs anywhere else than where somebody wanted it, and only a folder that somebody named is forgotten again.
+  r = await h.run("echo ran; cd /", { cwd: "/no where" }); is([r.code, r.out], [1, ""]); assert(r.err.includes("There is no folder /no where"), r.err); is((await h.run("pwd")).out, "/tmp\n");
+  await h.run("cd /usr", { env: { A: "1" } }); is((await h.run("pwd; cat; cd /tmp", { stdin: "typed\n" })).out, "/usr\ntyped\n"); is((await h.run("pwd")).out, "/tmp\n");
+  // What goes wrong in a function of the caller is theirs.
+  await assert.rejects(h.run("echo x", { onOut: () => { throw new RangeError("mine"); } }), RangeError); is((await h.run("echo x; echo y >&2", { keep: false, onOut: () => wait(20) })).out, "");
   is((await h.run("nope-nope")).code, 127); is((await h.run("if")).code, 2);
   r = await h.run("cat <<E\na $((1+2))\nE\nfalse"); is([r.code, r.out], [1, "a 3\n"]);
   const e = await no(h.run("echo bad >&2; exit 4", { check: true }), "command_failed"); is(e.result.code, 4); assert(e.message.includes("bad"));
@@ -74,7 +78,9 @@ test("files: in, out, lists, and what isn't there", async () => {
   const dir = await mkdtemp(join(tmpdir(), "hut-")); await h.run("cd /usr");
   try {
     await mkdir(join(dir, "f/sub"), { recursive: true }); await writeFile(join(dir, "f/sub/b.sh"), "#!/bin/sh\necho two\n", { mode: 0o755 }); await h.upload(join(dir, "f"), "g h"); await h.upload(join(dir, "f/sub/b.sh"), "/tmp/x/y");
-    is((await h.run("/work/g\\ h/sub/b.sh; /tmp/x/y")).out, "two\ntwo\n"); await h.download("g h", join(dir, "back")); is(await readFile(join(dir, "back/sub/b.sh"), "utf8"), "#!/bin/sh\necho two\n"); await h.download("g h/sub/b.sh", join(dir, "one")); is((await stat(join(dir, "one"))).size, 19);
+    is((await h.run("/work/g\\ h/sub/b.sh; /tmp/x/y")).out, "two\ntwo\n");
+    // They belong to who works there, and a folder that was there keeps its rights.
+    await chmod(join(dir, "f"), 0o700); await h.upload(join(dir, "f"), "/tmp"); is((await h.run("stat -c '%u %a' /tmp /tmp/sub/b.sh")).out, "0 1777\n0 755\n"); await mkdir(join(dir, "none")); await h.upload(join(dir, "none"), "none"); is(await h.files("none"), []); await h.run("ln -s /usr/bin/env '/work/g h/link'", { check: true }); await h.download("g h", join(dir, "back")); is(await readFile(join(dir, "back/sub/b.sh"), "utf8"), "#!/bin/sh\necho two\n"); is(await readlink(join(dir, "back/link")), "/usr/bin/env"); await h.download("g h/sub/b.sh", join(dir, "one")); is([(await stat(join(dir, "one"))).size, (await stat(join(dir, "one"))).mode & 0o777], [19, 0o755]); await no(h.download("nope", join(dir, "nope")), "no_such_file"); is((await readdir(dir)).sort(), ["back", "f", "none", "one"]);
     // Somebody in the hut who wants to write elsewhere on this computer.
     await h.run(`mkdir -p /tmp/evil && cd /tmp/evil && ln -s ${dir} out && mkdir t && ln -s ${dir} t/out`); await h.start("true"); await h.run("python3 - <<'E'\nimport tarfile, io\nt = tarfile.open('/tmp/evil/a.tar.gz', 'w:gz')\nfor n in ('../up', '/tmp/bloodhut-was-here', 'ok'):\n  m = tarfile.TarInfo(n); m.size = 1; t.addfile(m, io.BytesIO(b'x'))\nt.close()\nE\ncat > /usr/local/bin/tar <<'E'\n#!/bin/sh\nfor a; do case $a in *.tar.gz) cp /tmp/evil/a.tar.gz $a;; esac; done\nE\nchmod +x /usr/local/bin/tar");
     await h.download("/tmp/evil/t", join(dir, "safe")).catch(() => {}); for (const p of [join(dir, "up"), "/tmp/bloodhut-was-here"]) is(await stat(p).then(() => "there", () => "not there"), "not there", p);
@@ -106,14 +112,14 @@ test("what isn't there, and what makes no sense", async () => {
 });
 
 test("what only a server can do says so", async () => {
-  const h = await hut(); for (const f of [() => home.create({ template: "x" }), () => home.create({ name: "x" }), () => home.create({ internet: ["a.com"] }), () => home.templates(), () => h.open(80), () => h.save("x"), () => h.update({ name: "x" }), () => h.logs(), () => h.restart()]) await no(f(), "only_on_a_server");
+  const h = await hut(); await no(h.run("id", { user: "nobody" }), "only_on_a_server"); await no(h.write("big", new Uint8Array(201 << 20)), "too_large"); for (const f of [() => home.create({ template: "x" }), () => home.create({ name: "x" }), () => home.create({ internet: ["a.com"] }), () => home.templates(), () => h.open(80), () => h.save("x"), () => h.update({ name: "x" }), () => h.logs(), () => h.restart()]) await no(f(), "only_on_a_server");
   const shut = await hut({ internet: false }); is((await shut.run("curl -s -m 3 https://example.com > /dev/null || echo closed")).out, "closed\n");
 }, "mac");
 
 test("names, sizes, and everything that can be changed later", async () => {
   const name = `t-${Math.random().toString(36).slice(2)}`; const h = await hut({ name, cpu: 1, memory: 1, disk: 12, env: { A: "1", B: "2" }, sleepAfter: 60, deleteAfter: 3600 });
   is([h.name, h.cpu, h.memory, h.disk, h.sleepAfter, h.deleteAfter, h.internet, h.user], [name, 1, 1, 12, 60, 3600, true, "root"]); is((await h.run("nproc; df -BG --output=size / | tail -1")).out.split(/\s+/).slice(0, 1), ["1"]);
-  const e = await no(home.create({ name }), "name_taken"); is(e.status, 409); is((await h.fork({ name: `${name}-2` }).then(keep)).name, `${name}-2`);
+  const e = await no(home.create({ name }), "name_taken"); is(e.status, 409); const many = await Promise.allSettled([1, 2, 3, 4, 5].map(() => hut({ name: `${name}-1` }))); is(many.filter((x) => x.status === "fulfilled").length, 1); assert(many.every((x) => x.status === "fulfilled" || x.reason.code === "name_taken")); is((await h.fork({ name: `${name}-2` }).then(keep)).name, `${name}-2`);
   await h.update({ name: "", env: { A: null, C: "3" }, internet: ["example.com"], sleepAfter: 0, deleteAfter: 0 }); is([h.name, h.sleepAfter, h.internet], [null, 0, ["example.com"]]);
   is((await h.run("echo \"[$A$B$C]\"; for s in example.com www.wikipedia.org; do curl -s -m 4 -o /dev/null -w '%{http_code} ' https://$s; done")).out, "[23]\n200 000 ");
   await h.update({ internet: false }); is((await h.run("curl -s -m 2 https://example.com > /dev/null || echo closed")).out, "closed\n");
@@ -122,10 +128,10 @@ test("names, sizes, and everything that can be changed later", async () => {
 }, "server");
 
 test("ports on the internet", async () => {
-  const h = await hut({ ports: [8000], files: { "index.html": "hello" } }); is(h.ports.length, 1); await h.start("python3 -m http.server 8000"); await wait(400);
+  const h = await hut({ ports: [8000], files: { "index.html": "hello" } }); is(h.ports.length, 1); await h.start("python3 -m http.server 8000");
   const url = await h.open(8000); is(url, h.ports[0].url); const host = new URL(url).host; const { url: at } = await home.where();
   const ask = async () => { const { request } = await import("node:http"); return new Promise((yes, no) => request(at, { headers: { host } }, async (r) => { let t = ""; for await (const d of r) t += d; yes([r.statusCode, t]); }).on("error", no).end()); };
-  if (at.startsWith("http:")) { is(await ask(), [200, "hello"]); await h.sleep(); is(await ask(), [200, "hello"], "a visitor wakes it"); }
+  if (at.startsWith("http:")) { for (let i = 0; i < 60 && (await ask())[0] === 502; i++) await wait(100); is(await ask(), [200, "hello"]); await h.sleep(); is(await ask(), [200, "hello"], "a visitor wakes it"); }
   await h.close(8000); is((await h.refresh()).ports, []); if (at.startsWith("http:")) is((await ask())[0], 404);
 }, "server");
 
@@ -136,6 +142,8 @@ test("templates from an image, a folder and a hut", async () => {
     const t = await home.addTemplate(name, { folder: dir, description: "for a test", onLog: (x) => log.push(x) }); is([t.name, t.yours, t.version, t.description], [name, true, 1, "for a test"]); assert(log.join("").includes("adduser"), "the log of the build");
     // This image has no bash, and somebody without rights works in it.
     const h = await hut({ template: name, cmd: "pwd; id -un; ls; python hi.py; cd /tmp" }); is(h.first.out, "/app\nme\nhi.py\nhi\n"); is(h.cwd, "/tmp"); is(h.user, "me"); is((await h.run("pwd")).out, "/tmp\n"); await h.write("mine", "x"); is((await h.run("cat /app/mine; echo no >&2")).err, "no\n");
+    for (const user of [undefined, "root"]) { const p = await h.start("sleep 500", { user }); is(await p.running(), true, `${user}`); await p.stop(); await wait(150); is(await p.running(), false, `${user}`); }
+    const e403 = await h.write("/root/x", new Uint8Array(5 << 20)).then(() => null, (x) => x); is(e403.code, "file_failed", String(e403)); await no(h.write("/root/y", "small"), "file_failed");
     for (let i = 0; i < 30 && !(await h.logs()).includes("I am here"); i++) await wait(100); assert((await h.logs()).includes("I am here"));
     await h.run("touch /app/saved"); const s = await h.save(`${name}-s`); is(s.name, `${name}-s`); const g = await hut({ template: `${name}-s`, cmd: "ls /app; pwd" }); is(g.first.out, "hi.py\nmine\nsaved\n/app\n");
     const m = await h.save(`${name}-m`, { memory: true, description: "with memory" }); is([m.memory, m.description], [true, "with memory"]); await hut({ template: `${name}-m`, cmd: "true" });
@@ -145,6 +153,18 @@ test("templates from an image, a folder and a hut", async () => {
     await writeFile(join(dir, "Dockerfile"), "FROM alpine\nRUN echo before && false\n"); const bad = []; const e = await home.addTemplate(name, { folder: dir, onLog: (x) => bad.push(x) }).then(() => null, (x) => x); assert(e instanceof BloodhutError && bad.join("").includes("before"), String(e));
   } finally { await rm(dir, { recursive: true }); }
 }, "server");
+
+test("a connection that breaks", async () => {
+  // A Bloodhut that hangs up in the middle of everything.
+  const { createServer } = await import("node:http"); const s = createServer((q, r) => {
+    q.resume(); if (q.url === "/huts") return r.end(JSON.stringify({ id: "x", lives: "linux", cwd: "/work", folder: "/work" }));
+    r.writeHead(200, { "content-type": q.url.includes("/files") ? "application/octet-stream" : "application/x-ndjson", "content-length": 1000 }); r.write(q.url.includes("/run") ? '{"out":"half"}\n{"ou' : '{"log":"half"}\n'); setTimeout(() => r.destroy(), 50);
+  }); await new Promise((yes) => s.listen(0, "127.0.0.1", yes));
+  try {
+    const b = new Bloodhut({ url: `http://127.0.0.1:${s.address().port}`, key: "" }); const h = await b.create(); const got = [];
+    await no(h.run("x", { onOut: (t) => got.push(t) }), "cut_off"); is(got, ["half"]); await no(h.read("x"), "cut_off"); await no(h.readBytes("x"), "cut_off"); await no(b.addTemplate("x", { image: "x" }), "cut_off"); await no(h.download("x", join(tmpdir(), "bloodhut-half")), "cut_off"); await assert.rejects(stat(join(tmpdir(), "bloodhut-half")));
+  } finally { s.close(); }
+});
 
 test("keys: none, a wrong one, and somebody else's hut", async () => {
   const { url } = await home.where(); await no(new Bloodhut({ url, key: "" }).list(), "no_key"); await no(new Bloodhut({ url, key: `hut_${"0".repeat(48)}` }).list(), "wrong_key");
@@ -199,6 +219,12 @@ test("cli: names, SSH, ports and templates", async () => {
     let got; await cli(["forward", name, "8000", String(port)], { until: { says: "leads to", then: async (p) => { got ??= await Promise.all([1, 2, 3].map(() => fetch(`http://localhost:${port}/`).then((x) => x.text(), String))); p.kill(); } } }); is(got, ["hello", "hello", "hello"]);
     const u = (await cli(["open", name, "8000"])).out.trim(); assert(/^https?:\/\//.test(u), u); is((await cli(["close", name, "8000"])).code, 0); is((await cli(["open", name, "http"])).code, 2);
     is((await cli(["save", name, `${name}-t`])).code, 0); assert((await cli(["templates"])).out.includes(`${name}-t`)); await says(["run", "--template", `${name}-t`, "cat /work/index.html"], "hello"); is((await cli(["template", "delete", `${name}-t`])).code, 0);
+    // Somebody who has had enough, before there is a hut and after. None stays behind.
+    const gone = async (n) => is((await home.list()).filter((x) => x.name === n).length, 0, n);
+    { const n = `${name}-pipe`; const p = spawn("sh", ["-c", `"$0" "$1" run --name ${n} yes | head -n 1`, process.execPath, CLI], { stdio: ["ignore", "pipe", "ignore"] }); let out = ""; for await (const d of p.stdout) out += d; is(out, "y\n"); await wait(700); await gone(n); }
+    { const n = `${name}-in`; const p = spawn(process.execPath, [CLI, "run", "-i", "--name", n, "cat"], { stdio: ["pipe", "ignore", "ignore"] }); await wait(1200); p.kill("SIGINT"); is(await new Promise((yes) => p.on("close", yes)), 130); await gone(n); }
+    { const n = `${name}-hup`; const p = spawn(process.execPath, [CLI, "run", "--name", n, "sleep 30"], { stdio: "ignore" }); await wait(1200); p.kill("SIGHUP"); is(await new Promise((yes) => p.on("close", yes)), 129); await gone(n); }
+    for (const ms of [200, 350, 1500]) { const n = `${name}-${ms}`; const p = spawn(process.execPath, [CLI, "run", "--name", n, "sleep 30"], { stdio: "ignore" }); await wait(ms); p.kill("SIGINT"); const code = await new Promise((yes) => p.on("close", (c, s) => yes(c ?? s))); assert([130, "SIGINT"].includes(code), `${code}`); is((await home.list()).filter((x) => x.name === n).length, 0, `${ms} ms`); }
     const copies = (await cli(["fork", name, "2"])).out.trim().split("\n"); is(copies.length, 2); is((await cli(["delete", ...copies, name])).code, 0); await no(home.get(copies[1]), "no_such_hut");
   } finally { await rm(dir, { recursive: true }); }
 }, "server");

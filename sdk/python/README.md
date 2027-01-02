@@ -28,7 +28,7 @@ server = hut.start("python3 -m http.server 3000")                     # goes on 
 print(server.output()); server.stop()
 ```
 
-A command begins in the folder where the last one ended, like in a terminal. Everything else is new each time.
+A command begins in the folder where the last one ended, like in a terminal. Everything else is new each time. What it says is text, and with `keep=False` it only goes to `on_out`, for what would be too much to keep.
 
 **Files**
 

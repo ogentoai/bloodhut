@@ -6,6 +6,7 @@ A small API for huts, the same on a Mac and on [a server](../server/README.md). 
 |---|---|---|
 | Where | `http://localhost:7474` | `https://boxes.example.com`, the name that you gave it |
 | Key | none. Only this computer can ask | `Authorization: Bearer hut_…`, from `bloodhut-server key new NAME` |
+| One request | up to 200 MB | up to 64 MB of JSON. Files that you send or get have no limit but the disk |
 
 ```sh
 curl localhost:7474/huts -d '{"cmd": "echo hello > a.txt; ls"}'
@@ -64,11 +65,11 @@ The answer is the hut: `id`, `lives` (`linux`, `asleep`, and on a Mac also `simu
 {"code": 0, "out": "a.txt\n", "err": "", "cwd": "/work", "ran": "linux", "us": 4200, "timed_out": false, "cut": false}
 ```
 
-`us` is how long it took, in millionths of a second. A command that takes longer than `timeout_ms` ends with `124`.
+`us` is how long it took, in millionths of a second. A command that takes longer than `timeout_ms` ends with `124`. If `cwd` isn't there, nothing runs, and the code is `1`. What a command says is text. For anything else, let it write a file and get that.
 
 ### Lines
 
-With `"stream": true` the answer is a line of JSON for each thing it says: `{"out": "…"}` or `{"err": "…"}`. The last line has the `code`. Empty lines are only signs of life. Hang up, and the command ends. On a Mac everything comes in the last line.
+With `"stream": true` the answer is a line of JSON for each thing it says: `{"out": "…"}` or `{"err": "…"}`. The last line has the `code`. Empty lines are only signs of life, so this is also for commands that take long. Hang up, and the command ends. On a Mac everything comes in the last line, and a command goes on when you hang up.
 
 A template is made the same way: `{"log": "…"}` for what happens, and a last line with the template, or with `error`.
 

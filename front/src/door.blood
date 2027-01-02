@@ -40,6 +40,8 @@ priv struct Command {
     env: Map<str, str> = Map.new<str, str>()
     @std.Json(omit_empty)
     stdin: Option<str> = .None
+    /// Here everybody is root.
+    user: str = ""
     /// The answer begins at once, so that nobody in between thinks that this takes too long. What the command says comes at its end.
     stream: bool = false
 }
@@ -189,7 +191,16 @@ priv fn hear(fd: std.os.Fd, mut ear: std.sys.Poller, mut input: std.bytes.Bytes)
             _ => {}
         }
     }
-    if size > MOST_BODY { return .None }
+    if size > MOST_BODY {
+        let text = "{\"error\":\"On a Mac one request can have 200 MB at most.\",\"code\":\"too_large\"}\n"
+        std.sys.Net.send(fd, "HTTP/1.1 413 No\r\nContent-Type: application/json\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text") ?? return .None
+        // Whoever still sends would otherwise lose the answer.
+        for _ in 0..20_000u64 {
+            input.clear()
+            if !listen(fd, mut ear, mut input, 1 << 20) { break }
+        }
+        return .None
+    }
     let from = end + 4
     while input.len() < from + size { if !listen(fd, mut ear, mut input, from + size - input.len()) { return .None } }
     a.body = input.view_range(from, from + size).to_vec()
@@ -257,6 +268,7 @@ priv fn route(r: Asked) -> Answer needs { Yard, Shells, Where, std.sys.Random, s
     match r.parts[2] {
         "run" if post => {
             let c = std.json.decode_bytes<Command>(r.body)?
+            if c.user.len() > 0 && c.user != "root" { return elsewhere("Only on a server a command can be somebody else's") }
             for k in c.env.keys_view() { if !is_name(k) { return wrong(400, "\"$k\" can't be the name of a variable.") } }
             let file = ""
             if c.stdin is .Some(text) {
@@ -318,13 +330,15 @@ priv fn is_name(k: str) -> bool {
 
 priv fn quoted(s: str) -> str { "'${s.replace("'", "'\\''")}'" }
 
-/// A command with its own folder, variables and input. It gets a shell of its own, so that nothing of this stays behind.
+/// A command with its own folder, variables and input. With a folder of its own it also gets a shell of its own, so that the next one doesn't
+/// begin there. Variables are gone with the command as it is.
 priv fn dressed(c: Command, file: str) -> str {
     if c.cwd.len() == 0 && c.env.len() == 0 && file.len() == 0 { return c.cmd.clone() }
-    let s = "("
-    if c.cwd.len() > 0 { s.push("cd ${quoted(c.cwd)} || exit 1; ") }
+    let alone = c.cwd.len() > 0
+    let s = if alone { "(" } else { "{ " }
+    if alone { s.push("cd ${quoted(c.cwd)} 2> /dev/null || { echo ${quoted("There is no folder ${c.cwd} to run this in.")} >&2; exit 1; }; ") }
     for k in c.env.keys_view() { s.push("export $k=${quoted(c.env.lookup(k) ?? "")}; ") }
-    s.push("${c.cmd}\n)")
+    s.push("${c.cmd}\n${if alone { ")" } else { "}" }}")
     if file.len() > 0 { s.push(" < $file") }
     s
 }

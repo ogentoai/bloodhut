@@ -1,3 +1,5 @@
+/// <reference lib="esnext.disposable" />
+
 /** Where Bloodhut is. Without these: BLOODHUT_URL and BLOODHUT_KEY, then what `bloodhut login` wrote down, then http://localhost:7474. */
 export interface Where {
   url?: string;
@@ -7,7 +9,7 @@ export interface Where {
 }
 
 /** Text or bytes. */
-export type Data = string | Uint8Array | ArrayBuffer;
+export type Data = string | Uint8Array | ArrayBuffer | Blob;
 
 /** What a hut may reach: everything, nothing, or only these sites and addresses. */
 export type Internet = boolean | string[];
@@ -48,12 +50,14 @@ export interface RunOptions {
   user?: string;
   /** In milliseconds. After that the command ends with 124. */
   timeout?: number;
-  /** What it says, as it says it. */
-  onOut?: (text: string) => void;
-  onErr?: (text: string) => void;
+  /** What it says, as it says it. If you give back a promise, the command waits for it. */
+  onOut?: (text: string) => unknown;
+  onErr?: (text: string) => unknown;
+  /** False if what it says should only go to onOut and onErr, and not into the result: for what would be too much. */
+  keep?: boolean;
   /** Throws if it ends with anything but 0. */
   check?: boolean;
-  /** Ends the command. */
+  /** Stops waiting, and ends the command. On a Mac the command goes on in the hut. */
   signal?: AbortSignal;
 }
 
@@ -108,7 +112,7 @@ export declare class Bloodhut {
   list(): Promise<Hut[]>;
   /** What huts can begin from. Only on a server, like the next two. */
   templates(): Promise<Template[]>;
-  addTemplate(name: string, from: ({ image: string } | { folder: string } | { tar: Uint8Array }) & { description?: string; onLog?: (text: string) => void; signal?: AbortSignal }): Promise<Template>;
+  addTemplate(name: string, from: ({ image: string } | { folder: string } | { tar: Uint8Array }) & { description?: string; onLog?: (text: string) => unknown; signal?: AbortSignal }): Promise<Template>;
   deleteTemplate(name: string): Promise<void>;
   where(): Promise<{ url: string; key?: string }>;
   /** One request of your own. Throws a BloodhutError if the answer is no. */

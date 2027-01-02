@@ -55,7 +55,7 @@ const server = await hut.start("python3 -m http.server 3000");                  
 console.log(await server.output()); await server.stop();
 ```
 
-A command begins in the folder where the last one ended, like in a terminal. Everything else is new each time.
+A command begins in the folder where the last one ended, like in a terminal. Everything else is new each time. What it says is text, and with `keep: false` it only goes to `onOut`, for what would be too much to keep. An `AbortSignal` ends a command (on a Mac it goes on in the hut).
 
 **Files**
 

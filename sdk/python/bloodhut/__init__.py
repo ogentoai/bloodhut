@@ -8,19 +8,19 @@
 from __future__ import annotations
 
 import http.client
-import io
 import json
 import os
 import pathlib
 import select
 import shlex
+import shutil
 import ssl
 import tarfile
+import tempfile
 import threading
-import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+from typing import IO, Any, Callable, Dict, Generator, Iterator, List, Optional, Union
 from urllib.parse import quote, urlsplit
 
 __version__ = "0.3.0"
@@ -80,7 +80,7 @@ class Template:
     memory: bool = False
 
 
-def _some(kind: type, m: dict) -> Any:
+def _some(kind: Any, m: dict) -> Any:
     """Only what we know of it. A newer server may say more."""
     return kind(**{k: v for k, v in m.items() if k in kind.__dataclass_fields__})
 
@@ -101,16 +101,27 @@ class _Answer:
     def __init__(self, home: Bloodhut, c: http.client.HTTPConnection, r: http.client.HTTPResponse):
         self._home, self._c, self.r, self.status, self.kind = home, c, r, r.status, r.headers.get("content-type", "")
 
-    def read(self) -> bytes:
+    def pieces(self) -> Iterator[bytes]:
         try:
-            data = self.r.read()
+            while True:
+                data = self.r.read(1 << 20)
+                if not data:
+                    # Python says nothing if there was less than what was promised.
+                    if self.r.length:
+                        raise http.client.IncompleteRead(b"", self.r.length)
+                    self._home._give_back(self._c, self.r)
+                    return
+                yield data
         except (OSError, http.client.HTTPException) as e:
-            self.close()
             raise BloodhutError(f"The connection broke before the end ({e or type(e).__name__}).", code="cut_off") from e
-        self._home._give_back(self._c, self.r)
-        return data
+        finally:
+            if not self.r.isclosed():
+                self.close()
 
-    def lines(self) -> Iterator[dict]:
+    def read(self) -> bytes:
+        return b"".join(self.pieces())
+
+    def lines(self) -> Generator[dict, None, None]:
         """What comes in, line by line, each of them JSON. Empty ones are only signs of life."""
         try:
             for line in self.r:
@@ -160,7 +171,7 @@ class Bloodhut:
                     return http.client.HTTPSConnection(self._at.netloc, context=_tls())
                 return http.client.HTTPConnection(self._at.netloc)
             # One that says something without being asked was closed by the other side.
-            if c.sock is not None and not select.select([c.sock], [], [], 0)[0]:
+            if c.sock is not None and not _says(c.sock):
                 return c
             c.close()
 
@@ -175,17 +186,24 @@ class Bloodhut:
         c.close()
 
     def ask(self, method: str, path: str, body: Any = None, headers: Optional[Dict[str, str]] = None) -> _Answer:
-        """One request, as the API has it. Raises what Bloodhut said if the answer is no."""
+        """One request, as the API has it. Raises what Bloodhut said if the answer is no. `body` is JSON, bytes, or an open file."""
         h = dict(headers or {})
         if self.key:
             h["authorization"] = f"Bearer {self.key}"
-        if body is not None and not isinstance(body, (bytes, bytearray, memoryview)):
+        if hasattr(body, "read"):
+            h["content-length"] = str(os.fstat(body.fileno()).st_size - body.tell())
+        elif body is not None and not isinstance(body, (bytes, bytearray, memoryview)):
             body = json.dumps(body).encode()
             h["content-type"] = "application/json"
         c = self._take()
         again = method == "GET" and c.sock is not None
         try:
-            c.request(method, self._at.path + path, body=body if body is not None or method == "GET" else b"", headers=h)
+            try:
+                c.request(method, self._at.path + path, body=body if body is not None or method == "GET" else b"", headers=h)
+            except (BrokenPipeError, ConnectionResetError):
+                # It may have said why before it stopped listening.
+                if body is None:
+                    raise
             r = c.getresponse()
         except (OSError, http.client.HTTPException) as e:
             c.close()
@@ -200,10 +218,14 @@ class Bloodhut:
         a = _Answer(self, c, r)
         if r.status < 300:
             return a
-        text = a.read().decode("utf8", "replace")
         try:
-            e = json.loads(text)
-            raise BloodhutError(e["error"], status=r.status, code=e.get("code", ""))
+            text = a.read().decode("utf8", "replace")
+        except BloodhutError:
+            # It hung up right after that.
+            text = ""
+        try:
+            no = json.loads(text)
+            raise BloodhutError(no["error"], status=r.status, code=no.get("code", ""))
         except (ValueError, KeyError, TypeError):
             raise BloodhutError(f"Bloodhut answered with {r.status}{': ' + text[:300] if text else ''}", status=r.status) from None
 
@@ -236,19 +258,15 @@ class Bloodhut:
         """
         files = files or {}
         text = {k: v for k, v in files.items() if isinstance(v, str)}
-        other = {k: bytes(v) for k, v in files.items() if not isinstance(v, str)}
-        # What isn't text goes in afterwards, and the command comes after that.
-        late = bool(other) and cmd is not None
-        want = {
-            "template": template, "name": name, "cpu": cpu, "memory": memory, "disk": disk, "env": env, "files": text or None, "internet": internet, "ports": ports,
-            "sleep_after": sleep_after, "delete_after": delete_after, "cmd": None if late else cmd, "timeout_ms": None if late or timeout is None else int(timeout * 1000),
-        }
+        want = {"template": template, "name": name, "cpu": cpu, "memory": memory, "disk": disk, "env": env, "files": text or None, "internet": internet, "ports": ports, "sleep_after": sleep_after, "delete_after": delete_after}
         hut = Hut(self, self.json("POST", "/huts", {k: v for k, v in want.items() if v is not None}))
         try:
-            for path, data in other.items():
-                hut.write(path, data)
-            if late:
-                hut.first = hut.run(cmd or "", timeout=timeout)
+            # What isn't text goes in afterwards, and then comes the command. It can take long, and only by itself it says that it still goes on.
+            for path, data in files.items():
+                if not isinstance(data, str):
+                    hut.write(path, data)
+            if cmd is not None:
+                hut.first = hut.run(cmd, timeout=timeout)
         except BaseException:
             hut._go_quietly()
             raise
@@ -269,7 +287,13 @@ class Bloodhut:
         if (image is None) == (folder is None):
             raise ValueError("Say which image, or which folder with a Dockerfile.")
         path = f"/templates/{quote(name, safe='')}" + (f"?description={quote(description)}" if description else "")
-        a = self.ask("PUT", path, {"image": image}) if image is not None else self.ask("PUT", path, _packed(folder), {"content-type": "application/gzip"})
+        if image is not None:
+            a = self.ask("PUT", path, {"image": image})
+        else:
+            if not os.path.isfile(os.path.join(os.fspath(folder or "."), "Dockerfile")):
+                raise BloodhutError(f"There is no Dockerfile in {folder}.")
+            with _packed(folder, (".git",)) as f:
+                a = self.ask("PUT", path, f, {"content-type": "application/gzip"})
         last = None
         for m in a.lines():
             if "log" in m:
@@ -302,35 +326,75 @@ def _ended(last: Optional[dict]) -> dict:
     return last
 
 
-def _packed(folder: Any) -> bytes:
-    """A folder as a tar file, without the history of git."""
-    if not os.path.isfile(os.path.join(folder, "Dockerfile")):
-        raise BloodhutError(f"There is no Dockerfile in {folder}.")
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:gz") as t:
-        t.add(folder, arcname=".", filter=lambda m: None if m.name in (".git", "./.git") else m)
-    return out.getvalue()
+def _says(sock: Any) -> bool:
+    """Is there something to read, or nobody there any more?"""
+    if hasattr(select, "poll"):
+        # select itself only knows the first thousand or so of what a program has open.
+        p = select.poll()
+        p.register(sock, select.POLLIN)
+        return bool(p.poll(0))
+    return bool(select.select([sock], [], [], 0)[0])
 
 
-def _unpack(data: bytes, here: Union[str, os.PathLike]) -> None:
-    """Unpacks what a hut gave. Nothing in there may end up anywhere else than in this folder."""
+def _packed(folder: Any, without: Any = ()) -> IO[bytes]:
+    """What is in a folder, as an open tar file. The files belong to nobody in particular, and the folder there keeps its own rights."""
+    def nobody(m: tarfile.TarInfo) -> tarfile.TarInfo:
+        m.uid = m.gid = 0
+        m.uname = m.gname = ""
+        return m
+
+    f = tempfile.TemporaryFile()
+    try:
+        with tarfile.open(fileobj=f, mode="w:gz") as t:
+            for n in sorted(os.listdir(folder)):
+                if n not in without:
+                    t.add(os.path.join(folder, n), arcname=n, filter=nobody)
+        f.seek(0)
+        return f
+    except BaseException:
+        f.close()
+        raise
+
+
+def _unpack(f: IO[bytes], here: Union[str, os.PathLike]) -> None:
+    """Unpacks what a hut gave. Links come last, so nothing is ever written through one, and everything ends up in this folder."""
     os.makedirs(here, exist_ok=True)
     root = os.path.realpath(here)
-
-    def inside(*path: str) -> bool:
-        return os.path.commonpath([root, os.path.realpath(os.path.join(root, *path))]) == root
-
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
-        if hasattr(tarfile, "data_filter"):
-            t.extractall(here, filter="data")
-            return
-        # Older versions of Python look at nothing. One after the other, because one can be a link that the next one goes through.
+    links, folders = [], []
+    with tarfile.open(fileobj=f, mode="r:gz") as t:
         for m in t:
-            ok = inside(m.name) and (m.isfile() or m.isdir() or m.issym() and inside(os.path.dirname(m.name), m.linkname) or m.islnk() and inside(m.linkname))
-            if not ok:
-                raise BloodhutError(f"{m.name} in this folder leads out of it, so it stays where it is.", code="leads_out")
-            m.mode &= 0o755
-            t.extract(m, root, set_attrs=not m.issym())
+            name = os.path.normpath(m.name)
+            to = os.path.join(root, name)
+            # Somebody may also have links in this folder from before.
+            if os.path.isabs(name) or name.split(os.sep)[0] == ".." or os.path.realpath(os.path.dirname(to)) != os.path.dirname(to) and name != ".":
+                raise BloodhutError(f"{m.name} in this folder leads out of it. Nothing after it was unpacked.", code="leads_out")
+            if m.isdir():
+                if os.path.islink(to):
+                    os.unlink(to)
+                os.makedirs(to, exist_ok=True)
+                folders.append((to, m))
+            elif m.issym():
+                links.append((to, m.linkname))
+            elif m.isfile() or m.islnk():
+                os.makedirs(os.path.dirname(to), exist_ok=True)
+                if os.path.lexists(to):
+                    os.unlink(to)
+                data = t.extractfile(m)
+                if data is None:
+                    continue
+                with data, open(to, "wb") as out:
+                    shutil.copyfileobj(data, out, 1 << 20)
+                os.chmod(to, m.mode & 0o777)
+                os.utime(to, (m.mtime, m.mtime))
+    for to, goal in links:
+        if os.path.isdir(to) and not os.path.islink(to):
+            continue
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        if os.path.lexists(to):
+            os.unlink(to)
+        os.symlink(goal, to)
+    for to, m in reversed(folders):
+        os.chmod(to, m.mode & 0o777 | 0o700)
 
 
 @dataclass
@@ -340,17 +404,19 @@ class Background:
     hut: Hut = field(repr=False)
     pid: int
     log: str
+    #: Only who started it may end it.
+    user: Optional[str] = None
 
     def output(self) -> str:
         """What it said until now."""
         return self.hut.read(self.log)
 
     def running(self) -> bool:
-        return self.hut.run(f"kill -0 {self.pid} 2> /dev/null", cwd="/").code == 0
+        return self.hut.run(f"kill -0 {self.pid} 2> /dev/null", cwd="/", user=self.user).code == 0
 
     def stop(self) -> None:
         """Ends it, with everything that it started."""
-        self.hut.run(f"kill -- -{self.pid} 2> /dev/null || kill {self.pid} 2> /dev/null; true", cwd="/")
+        self.hut.run(f"kill -- -{self.pid} 2> /dev/null || kill {self.pid} 2> /dev/null; true", cwd="/", user=self.user)
 
 
 class Hut:
@@ -410,13 +476,15 @@ class Hut:
         user: Optional[str] = None,
         timeout: Optional[float] = None,
         check: bool = False,
+        keep: bool = True,
         on_out: Optional[Callable[[str], Any]] = None,
         on_err: Optional[Callable[[str], Any]] = None,
     ) -> Result:
         """Runs a command, as `bash -c` does. The next one begins in the folder where this one ended.
 
         cwd: where only this one begins. timeout: in seconds, and then it ends with 124. check: raise an error if it ends with anything but 0.
-        on_out and on_err get what it says as it says it. Whoever raises something in there ends the command.
+        on_out and on_err get what it says as it says it. Whoever raises something in there ends the command (on a Mac it goes on in the hut).
+        With keep=False what it says only goes there, and not into the result: for what would be too much.
         """
         file = None
         if stdin is not None and not isinstance(stdin, str):
@@ -439,7 +507,8 @@ class Hut:
                     # A Mac says everything at once, at the end.
                     for key, all_, tell in (("out", out, on_out), ("err", err, on_err)):
                         if m.get(key):
-                            all_.append(m[key])
+                            if keep:
+                                all_.append(m[key])
                             if tell:
                                 tell(m[key])
             finally:
@@ -462,30 +531,31 @@ class Hut:
         """Starts something that goes on by itself, like a web server."""
         log = f"/tmp/hut-{uuid.uuid4().hex[:8]}.log"
         # In a group of its own, so that it can be ended with everything that it started.
-        r = self.run(f"setsid bash -c {shlex.quote(cmd)} > {log} 2>&1 < /dev/null & echo $!", cwd=cwd, env=env, user=user, check=True)
-        return Background(self, int(r.out), log)
+        r = self.run(f'setsid "$(command -v bash || echo sh)" -c {shlex.quote(cmd)} > {log} 2>&1 < /dev/null & echo $!', cwd=cwd, env=env, user=user, check=True)
+        return Background(self, int(r.out), log, user)
 
     def read(self, path: Union[str, os.PathLike]) -> str:
         return self.read_bytes(path).decode("utf8", "replace")
 
     def read_bytes(self, path: Union[str, os.PathLike]) -> bytes:
-        return self._get(path, False)
+        return self._get(path, False).read()
 
     def files(self, path: Union[str, os.PathLike] = ".") -> List[FileInfo]:
         """What is in a folder."""
-        return [_some(FileInfo, f) for f in json.loads(self._get(path, True))["files"]]
+        return [_some(FileInfo, f) for f in json.loads(self._get(path, True).read())["files"]]
 
-    def _get(self, path: Union[str, os.PathLike], folder: bool) -> bytes:
+    def _get(self, path: Union[str, os.PathLike], folder: bool) -> _Answer:
         # The same address gives a file as it is, and says of a folder what is in it.
         a = self._home.ask("GET", self._file(path))
         if a.kind.startswith("application/json") is not folder:
             a.close()
             raise BloodhutError(f"{path} is a file, and not a folder." if folder else f"{path} is a folder.", status=400, code="not_a_folder" if folder else "is_a_folder")
-        return a.read()
+        return a
 
-    def write(self, path: Union[str, os.PathLike], data: Data, *, mode: Optional[int] = None) -> None:
-        """Writes a file, and the folders above it."""
-        self._home.json("PUT", self._file(path) + ("" if mode is None else f"&mode={mode:o}"), data.encode() if isinstance(data, str) else bytes(data))
+    def write(self, path: Union[str, os.PathLike], data: Union[Data, IO[bytes]], *, mode: Optional[int] = None) -> None:
+        """Writes a file, and the folders above it. `data` is text, bytes, or a file that was opened with "rb"."""
+        raw = data.encode() if isinstance(data, str) else data if hasattr(data, "read") else bytes(data)  # type: ignore[arg-type]
+        self._home.json("PUT", self._file(path) + ("" if mode is None else f"&mode={mode:o}"), raw)
 
     def _whole(self, path: Union[str, os.PathLike]) -> str:
         """For a command, which may begin in any folder."""
@@ -496,32 +566,54 @@ class Hut:
         """Brings a file of this computer into the hut, or a folder with everything in it, under that name."""
         p = pathlib.Path(here)
         if not p.is_dir():
-            self.write(there, p.read_bytes(), mode=p.stat().st_mode & 0o777)
+            with open(p, "rb") as f:
+                self.write(there, f, mode=p.stat().st_mode & 0o777)
             return
-        out = io.BytesIO()
-        with tarfile.open(fileobj=out, mode="w:gz") as t:
-            t.add(p, arcname=".")
         file = f"/tmp/.hut-{uuid.uuid4().hex[:12]}.tar.gz"
-        self.write(file, out.getvalue())
+        with _packed(p) as f:
+            self.write(file, f)
         to = self._whole(there)
-        self.run(f"mkdir -p {to} && tar -xzf {file} -C {to}; c=$?; rm -f {file}; exit $c", cwd="/", check=True)
+        # The files belong to who works in the hut, whatever number their owner has here.
+        self.run(f"mkdir -p {to} && tar -xzof {file} -C {to}; c=$?; rm -f {file}; exit $c", cwd="/", check=True)
 
     def download(self, there: Union[str, os.PathLike], here: Union[str, os.PathLike]) -> None:
         """Brings a file of the hut to this computer, or a folder with everything in it, under that name."""
         try:
-            data = self.read_bytes(there)
+            a = self._get(there, False)
         except BloodhutError as e:
             if e.code != "is_a_folder":
                 raise
         else:
-            pathlib.Path(here).write_bytes(data)
+            # Half a file must not look like a whole one. Something like /dev/stdout stays what it is.
+            plain = not os.path.exists(here) or os.path.isfile(here)
+            part = f"{os.fspath(here)}.part-{uuid.uuid4().hex[:8]}" if plain else here
+            try:
+                with open(part, "wb") as f:
+                    for data in a.pieces():
+                        f.write(data)
+                if plain:
+                    mode = self.run(f"stat -Lc %a {self._whole(there)} 2> /dev/null", cwd="/").out.strip()
+                    if mode:
+                        os.chmod(part, int(mode, 8) & 0o777)
+                    os.replace(part, here)
+            except BaseException:
+                if plain and os.path.exists(part):
+                    os.unlink(part)
+                raise
             return
         file = f"/tmp/.hut-{uuid.uuid4().hex[:12]}.tar.gz"
-        self.run(f"tar -czf {file} -C {self._whole(there)} .", cwd="/", check=True)
         try:
-            _unpack(self.read_bytes(file), here)
+            self.run(f"tar -czf {file} -C {self._whole(there)} .", cwd="/", check=True)
+            with tempfile.TemporaryFile() as f:
+                for data in self._get(file, False).pieces():
+                    f.write(data)
+                f.seek(0)
+                _unpack(f, here)
         finally:
-            self.remove(file)
+            try:
+                self.remove(file)
+            except BloodhutError:
+                pass
 
     def remove(self, path: Union[str, os.PathLike]) -> None:
         """Takes a file away, or a folder with everything in it."""
