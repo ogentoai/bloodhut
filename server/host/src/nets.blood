@@ -46,7 +46,10 @@ pub layer Nets.Here: Nets needs { Book, std.sys.Process } {
         let found = std.sync.Shared.with_mutex(book, { mut b => if b.ready.is_empty() { Option<u64>.None } else { Option.Some(b.ready.pop() ?? 0) } })
         if found is .Some(s) { return s }
         let s = number(book)?
-        build(Book.set().net, s)?
+        build(Book.set().net, s) catch { Silent { why } => {
+            std.sync.Shared.with_mutex(book, { mut b => b.rubbish.push(s) })
+            fail silent(why)
+        } }
         s
     }
     fn give(slot: u64) { std.sync.Shared.with_mutex(book, { mut b => b.rubbish.push(slot) }) }
@@ -66,7 +69,10 @@ pub layer Nets.Here: Nets needs { Book, std.sys.Process } {
 
 priv fn ahead(book: Shared<Mutex<Lanes>>, net: str) needs { std.sys.Process } fails { Silent } {
     let s = number(book)?
-    build(net, s)?
+    build(net, s) catch { Silent { why } => {
+        std.sync.Shared.with_mutex(book, { mut b => b.rubbish.push(s) })
+        fail silent(why)
+    } }
     std.sync.Shared.with_mutex(book, { mut b => b.ready.insert(0, s) ?? () })
 }
 

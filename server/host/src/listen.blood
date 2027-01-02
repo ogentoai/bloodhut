@@ -104,14 +104,15 @@ priv fn Ear.hear(mut e: Ear, f: hut.wire.Frame) needs { World } {
             let now = now_ms()
             if now < e.heard + 100 { return }
             e.heard = now
-            if v.kind == "memory" { Book.put("killed", e.id, "${now_s()}") } else if v.restarts > 0 || v.kind == "ended" { let _ = amend(e.id, { mut b => b.restarts = std.num.max(b.restarts, v.restarts) }) }
+            if v.kind == "memory" { Book.put("killed", e.id, "${now_s()}") } else if v.restarts > 0 || v.kind == "ended" { let _ = amend(e.id, { mut b => b.restarts = std.num.max(b.restarts, std.num.min(v.restarts, VAST)) }) }
         }
         'm' => {
             let m = std.json.decode_bytes<hut.wire.Figures>(f.body) ?? return
             let now = now_s()
             if now < e.marked + 55 { return }
             e.marked = now
-            let x = Mark { at: now, cpu_ms: m.cpu_ms, memory: m.memory, disk: m.disk, system: m.system }
+            // Whoever rules the machine can make it say anything.
+            let x = Mark { at: now, cpu_ms: std.num.min(m.cpu_ms, VAST), memory: std.num.min(m.memory, VAST), disk: std.num.min(m.disk, VAST), system: std.num.min(m.system, VAST) }
             Now.measure(e.id, x)
             append("${log_at(e.id)}.marks", std.bytes.of_str("${x.at} ${x.cpu_ms} ${x.memory} ${x.disk} ${x.system}\n"))
         }
@@ -134,7 +135,7 @@ pub fn remember_marks() needs { World } {
         let lines = text.split("\n")
         let kept = ""
         for l in lines {
-            let w = [std.num.parse_u64(x) ?? 0 for x in l.split(" ")]
+            let w = [amount(x) ?? 0 for x in l.split(" ")]
             if w.len() != 5 || w[0] < old { continue }
             Now.measure(b.id, Mark { at: w[0], cpu_ms: w[1], memory: w[2], disk: w[3], system: w[4] })
             kept.push("$l\n")

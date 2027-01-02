@@ -26,6 +26,7 @@ priv const HELP: str = "bloodhut-server: a home for sandboxes on a server of you
   bloodhut-server status                       what is going on
   bloodhut-server rest                         let everybody sleep, because this whole server starts again
   bloodhut-server back                         let them wake up again. They also do when the server begins
+  bloodhut-server finish                       begin nothing new and end what is going on, because a newer server takes over
 "
 
 pub fn main() -> u8 {
@@ -81,8 +82,9 @@ pub fn main() -> u8 {
             make_ready(set)?
             let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(if set.public { 0 } else { 2_130_706_433 }), set.port)
             let l = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) ?? fail silent("Port ${set.port} is taken already.")
-            defer std.sys.Net.close_quiet(move l)
-            provide { Book.Kept(set.clone()) } { provide { Now.Here, Nets.Here, Post.Here, Work.Here, Names.Here, Pumps.Here, Lobby.Here } { serve(l) } }
+            std.sys.Net.set_nonblocking(l, true) ?? ()
+            let gate_ = std.os.into_raw(move l)
+            provide { Book.Kept(set.clone()) } { provide { Now.Here, Nets.Here, Post.Here, Work.Here, Names.Here, Pumps.Here, Lobby.Here } { serve(gate_) } }
             0
         } catch {
             Silent { why } => {
@@ -97,7 +99,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn serve(l: std.os.Fd) needs { World, Names, Pumps, Lobby, std.tasks.Tasks } {
+priv fn serve(gate_: i32) needs { World, Names, Pumps, Lobby, std.tasks.Tasks } {
     if Book.get("marks", "admin") is .None { Book.put("marks", "admin", hex_of(24)) }
     settle_in()
     know_builder() catch { Silent { why } => note(why) }
@@ -108,7 +110,7 @@ priv fn serve(l: std.os.Fd) needs { World, Names, Pumps, Lobby, std.tasks.Tasks 
     scope {
         let all = std.Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..HANDS + OTHERS { all.push_linear(fork { hand(i, door) }) }
-        receive(l, door)
+        receive(gate_, door)
         std.Vec.drain_with(move all) { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.release(move door)
@@ -144,7 +146,7 @@ priv fn make_ready(set: Setting) needs { Os, std.sys.Fs, std.sys.Process, std.sy
     if !(std.sys.Fs.exists("/dev/kvm") ?? false) { fail silent("This server has no /dev/kvm. It needs to be a real machine, or a virtual one that lets others run in it (nested virtualization).") }
     for f in ["kernel", "agent", "tools", "firecracker", "jailer", "ssh-keygen"] { if !(std.sys.Fs.exists("${set.kit}/$f") ?? false) { fail silent("${set.kit}/$f is missing. Run the installer again.") } }
     // Only the gates, which are other users, have to get to something in here: their own folder in egress.
-    let _ = shell("set -e; mkdir -p ${sh(set.data)}; cd ${sh(set.data)}; for d in state jail disks logs templates backups seeds blanks builds cache kit usage first ran crons; do mkdir -p $$d; chmod 700 $$d; done; mkdir -p egress; chmod 711 . egress")?
+    let _ = shell("set -e; mkdir -p ${sh(set.data)}; cd ${sh(set.data)}; for d in state jail disks logs templates backups seeds blanks builds cache kit usage first ran crons lost; do mkdir -p $$d; chmod 700 $$d; done; mkdir -p egress; chmod 711 . egress")?
     std.sys.Fs.write("${set.data}/.try", [1]) ?? fail silent("${set.data} can't be written to.")
     clone_file("${set.data}/.try", "${set.data}/.try2") catch { Silent { .. } => fail silent("${set.data} has to be on XFS or Btrfs, because copies of disks share what is the same there.") }
     for f in [".try", ".try2"] { std.sys.Fs.remove("${set.data}/$f") ?? () }
@@ -153,8 +155,8 @@ priv fn make_ready(set: Setting) needs { Os, std.sys.Fs, std.sys.Process, std.sy
     ground(set.net)?
     // What seeds depend on. Another kernel or another processor, and they are made again.
     let mark = shell("cd ${sh(set.kit)} && (sha256sum kernel agent tools firecracker; grep -m1 'model name' /proc/cpuinfo) | sha256sum | cut -c1-12")?.trim()
-    let _ = shell("set -e; to=${sh(set.data)}/kit/$mark; mkdir -p $$to; cd ${sh(set.kit)}; for f in kernel agent tools firecracker jailer; do [ -f $$to/$$f ] || { cp $$f $$to/$$f.new && mv $$to/$$f.new $$to/$$f; }; done")?
+    let _ = shell("set -e; to=${sh(set.data)}/kit/$mark; mkdir -p $$to; cd ${sh(set.kit)}; for f in kernel agent tools firecracker jailer; do [ -f $$to/$$f ] || { cp $$f $$to/$$f.new && sync $$to/$$f.new && mv $$to/$$f.new $$to/$$f; }; done")?
     let dir = "${set.data}/state/marks"
     std.sys.Fs.make_dir_all(dir) ?? ()
-    std.sys.Fs.write("$dir/kit.json", std.bytes.of_str(mark)) ?? fail silent("$dir can't be written to.")
+    std.sys.Fs.write_durable("$dir/kit.json", std.bytes.of_str(mark), .Stable) ?? fail silent("$dir can't be written to.")
 }

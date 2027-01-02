@@ -40,9 +40,19 @@ pub fn Home.hear(mut h: Home, more: [u8]) needs { Sys } {
     h.tell('l', more)
 }
 
+/// Lets the disks go on after they held still.
+pub fn Home.move_again(mut h: Home) needs { Sys } {
+    if h.still == 0 { return }
+    h.still = 0
+    hold(false, if h.go is .Some(g) { g.mount.clone() } else { "" })
+}
+
+/// Who doesn't listen for a few seconds is let go: everybody else waits meanwhile. They can come back, and ask from where they were.
 pub fn Home.tell(mut h: Home, kind: u8, body: [u8]) needs { Sys } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    hut.wire.push(mut out, kind, body)
     let gone: Vec<i32> = []
-    for w in h.watchers { if !say(w, kind, body) { gone.push(w) } }
+    for w in h.watchers { if !send_within(w, out.view_of(), 5_000) { gone.push(w) } }
     for w in gone {
         h.watchers.retain({ x => x != w })
         let _ = Sys.close(w)

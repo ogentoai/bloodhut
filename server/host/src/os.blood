@@ -65,6 +65,21 @@ pub fn take_out(from: str, to: str) needs { Os, std.sys.Fs } fails { Silent } {
     fail silent("$from isn't a file.")
 }
 
+/// Writes a file into such a folder, as a new one that belongs to this user. Nobody else can read it.
+pub fn put_in(path: str, text: str, id: u64) -> bool needs { Os, std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+    // Always a new file: O_WRONLY, O_CREAT and O_EXCL.
+    let raw: i32 = provide { std.mem.Arena } {
+        let p = std.ffi.CStr.from_str(path) catch { _e => return false }
+        Os.open(p, 0o301 | NO_LINK | CLOSE_LATER, 0o600)
+    }
+    if raw < 0 { return false }
+    let fd = std.os.from_raw(raw)
+    let ok = (try std.sys.Fs.write_all(fd, std.bytes.of_str(text))).is_ok() && Os.fchown(raw, id.to_u32(), id.to_u32()) == 0
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
 /// Connects to a socket that has a name in the file system.
 pub fn dial(path: str) -> Option<std.os.Fd> needs { Os, std.sys.Fs, std.sys.Net } {
     // AF_UNIX, and SOCK_STREAM with SOCK_CLOEXEC

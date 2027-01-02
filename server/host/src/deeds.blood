@@ -87,10 +87,28 @@ pub fn must(id: str, home: str) -> Box needs { Book } fails { Fault } {
 }
 
 pub fn hold(id: str, what: str) needs { Now } fails { Fault } {
-    if !Now.hold(id, what) { fail later("Another operation on this instance is still running (${Now.busy(id)}). Retry in a few seconds.") }
+    if Now.hold(id, what) { return }
+    if Now.ends() { fail fault(503, "server_restarting", "This server is about to start again. Retry in a moment.") }
+    fail later("Another operation on this instance is still running (${Now.busy(id)}). Retry in a few seconds.")
 }
 
-priv fn failed(id: str, f: Fault, operation: str, status: str) needs { Book, std.sys.Clock, Post } {
+/// Holds a sandbox, and gives it as it is then.
+pub fn hold_as(id: str, what: str, fine_: Vec<str>) -> Box needs { Book, Now } fails { Fault } {
+    hold(id, what)?
+    now_held(id, fine_) catch { Fault { status, code, why, detail } => {
+        Now.free(id)
+        fail Fault { status, code, why, detail }
+    } }
+}
+
+/// The sandbox as it is now that we hold it. Somebody may have changed it between the first look and this one, and nobody can from here on.
+pub fn now_held(id: str, fine_: Vec<str>) -> Box needs { Book } fails { Fault } {
+    let b = box(id) ?? fail fault(404, "not_found", "Instance not found.")
+    if !fine_.contains(b.status) { fail later("The instance is ${b.status} now. Retry in a few seconds.") }
+    b
+}
+
+pub fn failed(id: str, f: Fault, operation: str, status: str) needs { Book, std.sys.Clock, Post } {
     let now = now_s()
     let _ = turn(id, status, { mut b => b.reason = .Some(Reason { code: f.code.clone(), message: f.why.clone(), detail: f.detail.clone(), operation: operation.clone(), at: now }) })
 }
@@ -155,6 +173,7 @@ pub fn back_again() -> u64 needs { World } {
     let n: u64 = 0
     for b in boxes() { if b.rests && b.status == "sleeping" {
         n += 1
+        meter(b, now_s())
         let _ = turn(b.id, "waking", { mut x => x.rests = false })
         Work.add("mend ${b.id}")
     } }
@@ -162,22 +181,21 @@ pub fn back_again() -> u64 needs { World } {
 }
 
 /// Takes the room for a sandbox that is about to run, and says so in its status, in one go.
-priv fn claim(id: str, status: str, memory: u64, already: u64) needs { World } fails { Fault } {
+priv fn claim(id: str, status: str, memory: u64, already: u64) needs { World } fails { Fault } { claim_as(id, status, memory, already, { mut _x => {} })? }
+
+/// The same, and changes something only if there is room.
+pub fn claim_as(id: str, status: str, memory: u64, already: u64, change: (mut Box) -> () from { change }) needs { World } fails { Fault } {
     queue_for_room()?
     defer Now.free(ROOM)
     room_for(memory, already)?
     let _ = turn(id, status, { mut x =>
         x.reason = .None
         x.rests = false
+        change(mut x)
     })
 }
 
-priv fn claim_more(id: str, memory: u64, already: u64) needs { World } fails { Fault } {
-    queue_for_room()?
-    defer Now.free(ROOM)
-    room_for(memory, already)?
-    let _ = amend(id, { mut x => x.memory = memory })
-}
+
 
 /// Makes a new sandbox. `from` is a folder with disks to copy, and maybe a memory. Without it the image of the sandbox is used.
 pub fn create(move b: Box, from: str) -> Box needs { World } fails { Fault } {
@@ -224,21 +242,26 @@ pub fn complete(id: str, from: str) -> Box needs { World } fails { Fault } {
             for f in ["memory", "state"] { clone_file("$from/$f", "$at/$f")? }
             for f in ["memory", "state"] { let _ = shell("chmod 444 ${sh("$at/$f")}")? }
         }
+        // It has everything now, and can also begin without us.
+        std.sys.Fs.write("$at/whole", []) ?? fail silent("There is no room for its disks.")
     } catch { Silent { why } => {
         erase(id)
         fail fault(502, "provisioning_failed", "The disks of this instance can't be made: $why")
     } }
-    if b.dozes {
-        rouse(id)?
-        // It thinks that it is the one it was copied from.
-        if box(id) is .Some(x) && x.pid > 0 { let _ = try answer_to_json(talk_of(Book.home(), x.jail), 'u', hut.wire.Change { name: id.clone() }, 20_000) }
-    } else {
-        rise(id) catch { Fault { status, code, why, detail } => {
-            let f = Fault { status, code, why, detail }
-            failed(id, f, "create", "failed")
-            fail f
-        } }
-    }
+    begin_new(id)?
+}
+
+/// Has a new sandbox got everything that it needs to begin?
+pub fn is_whole_box(id: str) -> bool needs { Book, std.sys.Fs } { std.sys.Fs.exists("${disks_of(id)}/whole") ?? false }
+
+/// The first machine of a sandbox that has its disks.
+pub fn begin_new(id: str) -> Box needs { World } fails { Fault } {
+    let .Some(b) = box(id) else { fail fault(404, "not_found", "Instance not found.") }
+    try { if b.dozes { rouse(id)? } else { rise(id)? } } catch { Fault { status, code, why, detail } => {
+        let f = Fault { status, code, why, detail }
+        failed(id, f, "create", "failed")
+        fail f
+    } }
     dress(id)
     Now.touch(id)
     let .Some(now) = turn(id, "running", { mut _x => {} }) else { fail fault(404, "not_found", "Instance not found.") }
@@ -276,24 +299,38 @@ priv fn erase(id: str) needs { World } {
     drop_machine(id)
     std.sys.Fs.remove_tree(disks_of(id)) ?? ()
     std.sys.Fs.remove_tree("${Book.home()}/backups/$id") ?? ()
-    for f in ["log", "log.1", "marks"] { std.sys.Fs.remove("${Book.home()}/logs/$id.$f") ?? () }
-    for w in ["backups", "crons"] { for k in Book.ids(w) { if k.starts_with("$id/") { Book.drop(w, k) } } }
-    Book.drop("happened", id)
+    std.sys.Fs.remove_tree("${Book.home()}/ran/$id") ?? ()
+    std.sys.Fs.remove("${Book.home()}/first/$id") ?? ()
+    for f in ["log", "log.1", "marks", "at"] { std.sys.Fs.remove("${Book.home()}/logs/$id.$f") ?? () }
+    for w in ["backups", "crons", "ran", "stops"] { for k in Book.ids(w) { if k.starts_with("$id/") { Book.drop(w, k) } } }
+    for w in ["happened", "killed"] { if Book.get(w, id) is .Some(_) { Book.drop(w, id) } }
     Book.drop(BOXES, id)
     Now.forget(id)
 }
 
 pub fn delete(id: str) needs { World } fails { Fault } {
-    // Whatever is going on with it doesn't matter any more, but two at the same time would stumble over each other.
-    let waited: u64 = 0
+    // Whatever is going on with it doesn't matter any more, but two at the same time would stumble over each other. So it gets a moment to
+    // end, and after that it loses its machine, and ends because of that.
+    let began = now_ms()
+    let ended_ = false
     while !Now.hold(id, "delete") {
-        waited += 1
-        if waited > 1200 { fail later("Another operation on this instance is still running (${Now.busy(id)}). Retry in a few seconds.") }
-        std.sys.Clock.sleep(std.time.millis(50))
+        let now = now_ms()
+        if Now.ends() || now > began + 60_000 { fail later("Another operation on this instance is still running (${Now.busy(id)}). Retry in a few seconds.") }
+        if now > began + 5_000 && !ended_ && box(id) is .Some(b) && lives(b.jail, b.pid) {
+            ended_ = true
+            std.sys.Process.kill(b.pid, 9) ?? ()
+        }
+        std.sys.Clock.sleep(std.time.millis(if now > began + 1_000 { 50 } else { 5 }))
     }
     defer Now.free(id)
-    let .Some(b) = turn(id, "deleting", { mut _b => {} }) else { fail fault(404, "not_found", "Instance not found.") }
-    meter(b, now_s())
+    wipe(id)?
+}
+
+/// Takes a sandbox away. Whoever calls this holds it.
+pub fn wipe(id: str) needs { World } fails { Fault } {
+    let was = box(id) ?? fail fault(404, "not_found", "Instance not found.")
+    let b = turn(id, "deleting", { mut _b => {} }) ?? was.clone()
+    meter(was, now_s())
     erase(id)
     Post.changed(Box { status: "deleted", ..b.clone() }, "deleting")
 }
@@ -312,6 +349,7 @@ pub fn start(id: str) needs { World } fails { Fault } {
     }
     hold(id, "start")?
     defer Now.free(id)
+    b = now_held(id, ["stopped", "failed"])?
     claim(id, "starting", b.memory, 0)?
     meter(b, now_s())
     lift(id, b.status)?
@@ -340,18 +378,21 @@ pub fn stop(id: str) needs { World } fails { Fault } {
     }
     hold(id, "stop")?
     defer Now.free(id)
+    b = now_held(id, ["running", "sleeping", "failed", "stopped"])?
+    if b.status == "stopped" { return }
     let _ = turn(id, "stopping", { mut x => x.reason = .None })
     meter(b, now_s())
+    finish_stop(id)
+}
+
+/// The rest of it, also for the next start of this server when this one ended in the middle.
+pub fn finish_stop(id: str) needs { World } {
     settle_down(id)
-    forget(id)
+    forget_memory(id)
     let _ = turn(id, "stopped", { mut x => x.slept = 0 })
 }
 
-/// The memory of a sandbox isn't wanted any more.
-priv fn forget(id: str) needs { World } {
-    for f in ["memory", "state"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () }
-    let _ = amend(id, { mut x => x.dozes = false })
-}
+
 
 pub fn sleep(id: str) needs { World } fails { Fault } {
     let b = box(id) ?? fail fault(404, "not_found", "Instance not found.")
@@ -359,12 +400,19 @@ pub fn sleep(id: str) needs { World } fails { Fault } {
     if b.status != "running" { fail bad("Only running instances can be put to sleep.") }
     hold(id, "sleep")?
     defer Now.free(id)
+    b = now_held(id, ["running", "sleeping"])?
+    if b.status == "sleeping" { return }
     let now = now_s()
     let _ = turn(id, "sleeping", { mut x =>
         x.slept = now
         x.reason = .None
     })
     meter(b, now)
+    fall_asleep(id)?
+}
+
+/// The rest of it, also for the next start of this server when this one ended in the middle.
+pub fn fall_asleep(id: str) needs { World } fails { Fault } {
     doze(id) catch { Silent { why } => {
         let _ = turn(id, "running", { mut x => x.slept = 0 })
         fail fault(502, "provisioning_failed", "The instance couldn't be put to sleep, and runs on: $why")
@@ -381,9 +429,11 @@ pub fn wake(id: str, asked: bool) needs { World } fails { Fault } {
             "waking" | "provisioning" | "starting" | "restarting" | "updating" => {}
             "sleeping" => {
                 if !asked && !b.auto_wake { fail fault(409, "auto_wake_disabled", "The instance is asleep and doesn't wake on requests.") }
+                if Now.ends() { fail fault(503, "server_restarting", "This server is about to start again. Retry in a moment.") }
                 if Now.hold(id, "wake") {
                     defer Now.free(id)
-                    if box(id) is .Some(x) && x.status != "sleeping" { continue }
+                    b = box(id) ?? continue
+                    if b.status != "sleeping" { continue }
                     claim(id, "waking", b.memory, 0)?
                     meter(b, now_s())
                     rouse(id) catch { Fault { status, code, why, detail } => {
@@ -413,6 +463,7 @@ pub fn restart(id: str) needs { World } fails { Fault } {
     }
     hold(id, "restart")?
     defer Now.free(id)
+    b = now_held(id, ["running", "sleeping"])?
     if b.status == "sleeping" { claim(id, "restarting", b.memory, 0)? }
     again(b, "restarting", "restart", { mut _x => {} })?
 }
@@ -423,7 +474,7 @@ priv fn again(b: Box, status: str, operation: str, change: (mut Box) -> () from 
     let _ = turn(id, status, { mut x => x.reason = .None })
     meter(b, now_s())
     settle_down(id)
-    forget(id)
+    forget_memory(id)
     let _ = amend(id, { mut x =>
         x.slept = 0
         change(mut x)
@@ -445,8 +496,7 @@ pub fn resize(id: str, cpu: u64, memory: u64, disk: u64) needs { World } fails {
     if cpu == b.cpu && memory == b.memory && disk == b.disk { fail bad("The instance already has this size.") }
     hold(id, "resize")?
     defer Now.free(id)
-    if memory > b.memory { claim_more(id, memory, b.memory)? }
-    meter(b, now_s())
+    b = now_held(id, ["running"])?
     if disk > b.disk {
         // The disk grows while everything runs on.
         let f = "${disks_of(id)}/${if b.mount.len() > 0 { "data" } else { "system" }}"
@@ -455,9 +505,12 @@ pub fn resize(id: str, cpu: u64, memory: u64, disk: u64) needs { World } fails {
             look_again(Book.home(), b.jail)?
             let _ = answer_to(talk_of(Book.home(), b.jail), 'r', std.bytes.of_str("${disk << 30}"), 120_000)?
         } catch { Silent { why } => fail fault(502, "provisioning_failed", "The disk didn't grow: $why") }
-        let _ = amend(id, { mut x => x.disk = disk })
+        meter(b, now_s())
+        b = amend(id, { mut x => x.disk = disk }) ?? b.clone()
     }
     if cpu != b.cpu || memory != b.memory {
+        // The room for more is taken at once, and so is the size that goes with it.
+        if memory > b.memory { claim_as(id, "updating", memory, b.memory, { mut x => x.memory = memory })? }
         again(b, "updating", "resize", { mut x =>
             x.cpu = cpu
             x.memory = memory
@@ -473,6 +526,7 @@ pub fn update(id: str, want: str) needs { World } fails { Fault } {
     if r.snapshot.len() > 0 { fail bad("A snapshot is a whole disk, so an instance can't be updated onto it. Create a new instance from it.") }
     hold(id, "update")?
     defer Now.free(id)
+    b = now_held(id, ["running", "sleeping", "stopped", "failed"])?
     let image = Image { argv: if t.entrypoint.len() > 0 { t.entrypoint.clone() } else { r.image.argv.clone() }, port: if t.port > 0 { t.port } else { r.image.port }, ..r.image.clone() }
     let n = if t.home == "system" { 0 } else { r.n }
     if b.status == "stopped" {
@@ -485,19 +539,21 @@ pub fn update(id: str, want: str) needs { World } fails { Fault } {
         })
         return
     }
-    let _ = turn(id, "updating", { mut x => x.reason = .None })
+    if b.status != "running" { claim(id, "updating", b.memory, 0)? } else { let _ = turn(id, "updating", { mut x => x.reason = .None }) }
     meter(b, now_s())
     settle_down(id)
-    forget(id)
-    new_system(b, image)?
-    let _ = amend(id, { mut x =>
-        x.template = want.clone()
-        x.revision = n
-        x.image = image.clone()
-        x.fresh = true
-        x.slept = 0
-    })
-    rise(id) catch { Fault { status, code, why, detail } => {
+    forget_memory(id)
+    try {
+        new_system(b, image)?
+        let _ = amend(id, { mut x =>
+            x.template = want.clone()
+            x.revision = n
+            x.image = image.clone()
+            x.fresh = true
+            x.slept = 0
+        })
+        rise(id)?
+    } catch { Fault { status, code, why, detail } => {
         let f = Fault { status, code, why, detail }
         failed(id, f, "update", "failed")
         fail f
@@ -512,17 +568,20 @@ priv fn new_system(b: Box, image: Image) needs { World } fails { Fault } {
     std.sys.Fs.rename("$at/system.new", "$at/system") ?? fail fault(502, "provisioning_failed", "The new system can't be put in place.")
 }
 
-/// How much a sandbox used until now: written down whenever its size or its state changes.
+/// How much a sandbox used until now: written down whenever its size or its state changes. `b` is how it was in that time.
 pub fn meter(b: Box, now: u64) needs { World } {
-    let from = std.num.max(b.since, b.created)
-    if now <= from { return }
-    let awake_ = b.status == "running" || b.status == "restarting" || b.status == "updating"
+    let from: u64 = 0
+    let _ = amend(b.id, { mut x =>
+        from = std.num.max(x.metered, x.created)
+        x.metered = std.num.max(now, x.metered)
+    })
+    if from == 0 || now <= from { return }
     let j = js()
     j.s("home", b.home)
     j.s("id", b.id)
     j.n("from", from)
     j.n("to", now)
-    j.b("awake", awake_)
+    j.b("awake", b.status == "running" || b.status == "restarting" || b.status == "updating")
     j.n("cpu", b.cpu)
     j.n("memory", b.memory)
     j.n("disk", b.disk)

@@ -83,7 +83,7 @@ pub fn let_in_by_ssh(id: str, move fd: std.os.Fd) needs { World, Pumps } {
         hang_up(raw)
         return
     }
-    let p = pipe(id, std.os.into_raw(move inner_), .Bytes)
+    let p = pipe(id, std.os.into_raw(move inner_), .Bytes, false)
     p.visitor = raw
     p.down.push_bytes(first)
     p.stay()

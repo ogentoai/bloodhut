@@ -258,7 +258,7 @@ pub fn builds(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Faul
     if b.home != w.home { fail fault(404, "not_found", "Build not found.") }
     if n == 3 && m == "GET" { return reply(200, show_build(b, .None)) }
     if n == 4 && a.parts[3] == "logs" && m == "GET" {
-        let from = std.num.parse_u64(a.q("offset") ?? "0") ?? fail bad("offset must be a non-negative integer.")
+        let from = amount(a.q("offset") ?? "0") ?? fail bad("offset must be a non-negative integer.")
         let all = std.sys.Fs.read("${build_at(b.id)}/log") ?? []
         let to = std.num.min(all.len(), from + 1_000_000)
         let text = if from < to { std.text.from_utf8_lossy(all.view_of()[from..to]) } else { "" }
@@ -353,7 +353,7 @@ pub fn know_builder() needs { World } fails { Silent } {
     let disk = "system/builder-${s.len}-${s.modified.ns / 1_000_000_000}"
     let old = find<Template>(TEMPLATES, "system/$BUILDER")
     if old is .Some(t) && t.newest() is .Some(r) && r.image.disk == disk && (std.sys.Fs.exists("${image_at(disk)}/system") ?? false) { return }
-    let _ = shell("set -e; mkdir -p ${sh(image_at(disk))}; cp --sparse=always --reflink=auto ${sh(at)} ${sh(image_at(disk))}/system")?
+    let _ = shell("set -e; mkdir -p ${sh(image_at(disk))}; cp --sparse=always --reflink=auto ${sh(at)} ${sh(image_at(disk))}/new; sync ${sh(image_at(disk))}/new; mv ${sh(image_at(disk))}/new ${sh(image_at(disk))}/system")?
     let now = now_s()
     let image = Image { disk: disk.clone(), argv: ["dockerd", "-H", "unix:///var/run/docker.sock"], user: "root", folder: "/data" }
     keep(TEMPLATES, "system/$BUILDER", Template { home: "system", name: BUILDER, created: now, updated: now, revisions: [Revision { n: 1, image, created: now }] })
@@ -488,7 +488,7 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
         std.sys.Fs.close_quiet(move z)
         if c.code != 0 { fail silent("The disk couldn't be packed: ${clip(c.err.text(), 300)}") }
         // Somebody else's commands ran in there, so only this one file is taken, and only if it is a real file.
-        let _ = shell("set -e; ulimit -f 100000000; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; mv disk system; rm disk.zst")?
+        let _ = shell("set -e; ulimit -f 100000000; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; sync disk; mv disk system; rm disk.zst")?
         let image = image_from(facts, std.text.from_utf8_lossy(passwd), disk, if b.ref_.len() > 0 { b.ref_.clone() } else { "" })?
         // The next build may use the layers that this one made, and nothing else of it: no files, and above all no passwords. An image
         // from somewhere else has nothing that another build needs.
@@ -617,7 +617,7 @@ priv fn signal_of(s: str) -> i32 {
         "USR2" => 12
         "WINCH" => 28
         "RTMIN+3" => 37
-        _ => (std.num.parse_i64(n) ?? 15).to_i32()
+        _ => std.num.clamp(amount(n) ?? 15, 1, 64).to_i32()
     }
 }
 

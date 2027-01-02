@@ -54,28 +54,32 @@ pub layer Lobby.Here: Lobby {
     }
 }
 
-/// Waits with everybody, for as long as this server lives.
-pub fn receive(l: std.os.Fd, door: std.sync.Channel<i32>) needs { Lobby, Os, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+/// Waits with everybody, for as long as this server lives. When it is about to end, nobody new comes in: who knocks then finds nobody, and a
+/// program in front tries again until the next server is there.
+pub fn receive(listens: i32, door: std.sync.Channel<i32>) needs { Lobby, Now, Os, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let gate_ = listens
     let .Some(ear) = (try std.sys.Poll.open()).ok() else { return }
     let .Some(w) = (try ear.waker(std.sys.Token { raw: 0 })).ok() else { return }
     Lobby.ready(move w)
-    std.sys.Net.set_nonblocking(l, true) ?? ()
-    let _ = try std.sys.Poll.register_fd(mut ear, l.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    let _ = try std.sys.Poll.register(mut ear, gate_, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
     let waits: Map<i32, u64> = Map.new()
     let events: Vec<std.sys.PollEvent> = []
     let swept: u64 = 0
     while true {
-        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(10_000_000_000)) ?? 0
+        let _ = std.sys.Poll.wait(mut ear, mut events, .Some(200_000_000)) ?? 0
         let now = now_ms()
         for raw in Lobby.fresh() { sit(mut ear, mut waits, raw, now) }
         for e in events {
             if e.token.raw == 0 { continue }
             if e.token.raw == 1 {
-                while (try std.sys.Net.accept(l)) is .Ok(fd) {
+                if gate_ < 0 { continue }
+                let there = std.os.from_raw(gate_)
+                while (try std.sys.Net.accept(there)) is .Ok(fd) {
                     std.sys.Net.set_nonblocking(fd, false) ?? ()
                     limit(fd.borrow().raw_fd(), 0, 60)
                     sit(mut ear, mut waits, std.os.into_raw(move fd), now)
                 }
+                let _ = std.os.into_raw(move there)
                 continue
             }
             let raw = (e.token.raw - 2).to_i32()
@@ -83,9 +87,15 @@ pub fn receive(l: std.os.Fd, door: std.sync.Channel<i32>) needs { Lobby, Os, std
             std.sys.Poll.deregister(mut ear, raw) ?? ()
             if door.send(raw) is .Err(_) { hang_up(raw) }
         }
-        if now > swept + 10_000 {
+        let over = Now.ends()
+        if over && gate_ >= 0 {
+            std.sys.Poll.deregister(mut ear, gate_) ?? ()
+            hang_up(gate_)
+            gate_ = -1
+        }
+        if over || now > swept + 10_000 {
             swept = now
-            for raw in waits.keys() { if (waits.lookup(raw) ?? now) + PATIENCE < now {
+            for raw in waits.keys() { if over || (waits.lookup(raw) ?? now) + PATIENCE < now {
                 let _ = waits.remove(raw)
                 std.sys.Poll.deregister(mut ear, raw) ?? ()
                 hang_up(raw)

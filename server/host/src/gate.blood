@@ -421,7 +421,7 @@ pub fn proxy_parts(url: str) -> (str, str, u16, str) {
     }
     let usual: u16 = if scheme == "socks5" { 1080 } else if scheme == "https" { 443 } else { 80 }
     let cut = rest.find(":") ?? rest.len()
-    (scheme, small(rest[..cut]), if cut < rest.len() { (std.num.parse_u64(rest[cut + 1..]) ?? 0).to_u16() } else { usual }, login)
+    (scheme, small(rest[..cut]), if cut < rest.len() { (amount(rest[cut + 1..]) ?? 0).to_u16() } else { usual }, login)
 }
 
 /// What is said to a proxy first.
@@ -611,7 +611,7 @@ priv fn Guard.proxy_says(mut g: Guard, mut w: Wire) -> bool needs { std.sys.Net 
                     let e = std.bytes.find(w.part, 0, p, b"\r\n\r\n")
                     if e == p { return p < HEAD }
                     let line = std.text.from_utf8_lossy(w.part.view_range(0, std.num.min(e, 12)))
-                    if line.len() < 12 || line[9..10] != "2" { return false }
+                    if piece(line, 9, 10) != "2" { return false }
                     e + 4
                 }
                 if p < end { return true }

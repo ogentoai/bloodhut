@@ -21,10 +21,10 @@ pub fn tell(home: str, jail: str, method: str, path: str, body: str) -> str need
         if end < got.len() {
             let head = std.text.from_utf8_lossy(got.view_range(0, end))
             let size: u64 = 0
-            for line in head.split("\r\n") { if small(line).starts_with("content-length:") { size = std.num.parse_u64(line[15..].trim()) ?? 0 } }
+            for line in head.split("\r\n") { if small(line).starts_with("content-length:") { size = amount(line[15..].trim()) ?? 0 } }
             if got.len() >= end + 4 + size {
                 let text = std.text.from_utf8_lossy(got.view_range(end + 4, end + 4 + size))
-                if head[9..10] == "2" { return text }
+                if piece(head, 9, 10) == "2" { return text }
                 let said = (try std.json.Value.parse(text)).ok()
                 let why = if said is .Some(v) && v.get_view("fault_message") is .Some(m) { m.as_str() ?? text.clone() } else { text.clone() }
                 fail silent("$method $path: $why")
@@ -88,16 +88,19 @@ pub fn launch(s: Start) -> u64 needs { Book, Os, std.sys.Fs, std.sys.Process, st
     pid
 }
 
-/// Ends the process of a machine at once, and takes its jail away.
+/// Ends whatever runs for a machine at once, and takes its jail away. Its number may not be known, when this server stopped while the
+/// machine was made.
 pub fn end_process(jail: str, pid: u64) needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if pid > 1 { std.sys.Process.kill(pid, 9) ?? () }
+    let g = "/sys/fs/cgroup/bloodhut/$jail"
+    if lives(jail, pid) { std.sys.Process.kill(pid, 9) ?? () }
+    std.sys.Fs.write("$g/cgroup.kill", ['1']) ?? ()
     for _ in 0..4000u64 {
-        if !lives(jail, pid) { break }
+        if (std.sys.Fs.read_text("$g/cgroup.procs") ?? "").trim().len() == 0 { break }
         std.sys.Clock.sleep(std.time.nanos(500_000))
     }
     std.sys.Fs.remove_tree("${Book.home()}/jail/firecracker/$jail") ?? ()
     for _ in 0..200u64 {
-        if drop_folder("/sys/fs/cgroup/bloodhut/$jail") || !(std.sys.Fs.exists("/sys/fs/cgroup/bloodhut/$jail") ?? false) { break }
+        if drop_folder(g) || !(std.sys.Fs.exists(g) ?? false) { break }
         std.sys.Clock.sleep(std.time.millis(1))
     }
 }
@@ -140,7 +143,7 @@ pub fn stand_still(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } f
 pub fn look_again(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } { for d in ["system", "data"] { let _ = tell(home, jail, "PATCH", "/drives/$d", "{\"drive_id\":\"$d\",\"path_on_host\":\"/$d\"}")? } }
 
 /// Saves the memory of a machine that stands still, in its jail as `new-memory` and `new-state`. If a file of that name is there
-/// already, only what changed is written over it.
-pub fn save(home: str, jail: str) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
-    let _ = tell(home, jail, "PUT", "/snapshot/create", "{\"snapshot_type\":\"Diff\",\"snapshot_path\":\"/new-state\",\"mem_file_path\":\"/new-memory\",\"sync_snapshot_files\":false}")?
+/// already, only what changed since the last time is written over it, unless `whole` asks for all of it.
+pub fn save(home: str, jail: str, whole: bool) needs { Os, std.sys.Fs, std.sys.Net } fails { Silent } {
+    let _ = tell(home, jail, "PUT", "/snapshot/create", "{\"snapshot_type\":\"${if whole { "Full" } else { "Diff" }}\",\"snapshot_path\":\"/new-state\",\"mem_file_path\":\"/new-memory\",\"sync_snapshot_files\":false}")?
 }

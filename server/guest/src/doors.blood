@@ -38,38 +38,48 @@ pub fn door(conn: i32, mut box: hut.wire.Inbox, port: u16) needs { Sys } fails {
     fail trouble("Nothing listens on port $port.")
 }
 
-/// Carries bytes both ways until one side ends and the other got everything.
-priv fn between(a: i32, b: i32, first: Vec<u8>) needs { Sys } {
-    let fds: [i32; 2] = [a, b]
-    // What goes to each side, and how much of it has gone.
-    let bags = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
-    bags[1].push_bytes(first)
-    let open_: [bool; 2] = [true, true]
-    for fd in fds { let _ = Sys.fcntl(fd, 4, NONBLOCK) }
+/// Carries between the server and a program, until the program said its last word and the server heard it, or the server leaves. What
+/// the program says goes in frames, and a last one says that this was all. Closing the connection doesn't say that in time: the server
+/// only hears of it when both ways are closed, and what is still on its way then can get lost.
+priv fn between(server: i32, program: i32, first: Vec<u8>) needs { Sys } {
+    let down = std.bytes.Bytes.new()
+    let up = std.bytes.Bytes.new()
+    up.push_bytes(first)
+    let speaks = true
+    let listens = true
+    for fd in [server, program] { let _ = Sys.fcntl(fd, 4, NONBLOCK) }
     let buf: [u8; 65536] = [0; 65536]
-    while true {
-        for i in 0..2u64 {
-            // This side said its last word, and the other has heard it.
-            if !open_[i] && bags[1 - i].len() == 0 { return }
-        }
-        let want: [u64; 2] = [0, 0]
-        for i in 0..2u64 {
-            let events = (if open_[i] && bags[1 - i].len() < 262_144 { IN } else { 0 }) | (if bags[i].len() > 0 { OUT } else { 0 })
-            want[i] = ask(if events == 0 { -1 } else { fds[i] }, events)
-        }
+    while speaks || down.len() > 0 {
+        let wish = (if speaks && down.len() < 262_144 { IN } else { 0 }) | (if up.len() > 0 { OUT } else { 0 })
+        let want: [u64; 2] = [
+            // Also without a wish we hear it when the server leaves.
+            ask(server, (if listens && up.len() < 262_144 { IN } else { 0 }) | (if down.len() > 0 { OUT } else { 0 }))
+            ask(if wish == 0 { -1 } else { program }, wish)
+        ]
         if Sys.poll(mut want, 2, -1) <= 0 { return }
-        for i in 0..2u64 {
-            let now = want[i] >> 48
-            if now & OUT != 0 {
-                let n = Sys.write(fds[i], bags[i].view_of())
-                if n <= 0 { return }
-                bags[i].consume(n.to_u64())
+        let (s, p) = (want[0] >> 48, want[1] >> 48)
+        if s & IN != 0 {
+            let n = Sys.read(server, mut buf)
+            if n <= 0 { return }
+            if listens { up.push_bytes(buf[..n.to_u64()]) }
+        } else if s & (0x8 | 0x10) != 0 { return }
+        if s & OUT != 0 {
+            let n = Sys.write(server, down.view_of())
+            if n > 0 { down.consume(n.to_u64()) }
+        }
+        if p & OUT != 0 {
+            let n = Sys.write(program, up.view_of())
+            // It doesn't want to hear more, but may still say something.
+            if n > 0 { up.consume(n.to_u64()) } else {
+                listens = false
+                up.clear()
             }
-            if now & IN != 0 {
-                let n = Sys.read(fds[i], mut buf)
-                if n <= 0 { open_[i] = false } else { bags[1 - i].push_bytes(buf[..n.to_u64()]) }
-            } else if now & (0x8 | 0x10) != 0 {
-                if open_[i] { open_[i] = false } else { return }
+        }
+        if speaks && p & (IN | 0x8 | 0x10) != 0 {
+            let n = Sys.read(program, mut buf)
+            if n > 0 { hut.wire.push(mut down, 'o', buf[..n.to_u64()]) } else {
+                speaks = false
+                hut.wire.push(mut down, 'j', b"")
             }
         }
     }

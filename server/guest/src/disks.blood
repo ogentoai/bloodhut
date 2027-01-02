@@ -152,7 +152,7 @@ pub fn let_in(keys: str, own: str, env: Vec<str>) needs { Sys } {
 }
 
 /// A certificate of ours beside those that the image trusts already, in one file, for programs that take the name of a file.
-priv fn trust(ca: str) needs { Sys } {
+pub fn trust(ca: str) needs { Sys } {
     if ca.len() == 0 { return }
     let all = ""
     for p in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/etc/ssl/ca-bundle.pem"] {

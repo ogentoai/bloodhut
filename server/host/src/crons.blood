@@ -264,8 +264,10 @@ pub fn send_cron(box_: str, cron: str, run: str) needs { World } {
         let s = Book.set()
         let _ = shell("mkdir -p ${sh("${Book.home()}/crons")} && chmod 700 ${sh("${Book.home()}/crons")}") ?? ""
         let ok = (try std.sys.Fs.write("$at.body", std.bytes.of_str(j.end()))).is_ok() && (try std.sys.Fs.write("$at.heads", std.bytes.of_str("Host: $box_.${s.domain}\nX-Agent37-Internal: ${Book.get("marks", "admin") ?? ""}\nContent-Type: application/json\n"))).is_ok()
-        // The agent may only just have begun, and then it is asked again for two minutes.
-        if !ok || (try shell("setsid sh -c 'curl -s --retry 40 --retry-delay 3 --retry-max-time 120 --retry-all-errors -f -m 780 -H @\"$$1.heads\" --data-binary @\"$$1.body\" -o \"$$1.new\" http://127.0.0.1:${s.port}/v1/responses; echo $$? > \"$$1.code\"; mv \"$$1.code\" \"$$1.done\"' - ${sh(at)} > /dev/null 2>&1 < /dev/null &")) is .Err(_) { why = "wake_failed" }
+        // The agent may only just have begun, and then it is asked again for two minutes. But once it has heard the message, it may be at
+        // work with it, also if its answer is that something went wrong. So only our own words that nobody was there count.
+        let script = "n=0; while :; do code=$$(curl -s -m 780 -H @\"$$1.heads\" --data-binary @\"$$1.body\" -o \"$$1.new\" -w %{http_code} http://127.0.0.1:${s.port}/v1/responses); r=$$?; n=$$((n+1)); [ $$n -lt 40 ] || break; if [ $$r -ne 7 ]; then case $$code in 502|503) head -c 300 \"$$1.new\" | grep -Eq \"container_unreachable|upstream_unreachable|too_many_requests\" || break ;; *) break ;; esac; fi; sleep 3; done; case $$code in 2??) ;; *) [ $$r -ne 0 ] || r=22 ;; esac; echo $$r > \"$$1.code\"; mv \"$$1.code\" \"$$1.done\""
+        if !ok || (try shell("setsid sh -c ${sh(script)} - ${sh(at)} > /dev/null 2>&1 < /dev/null &")) is .Err(_) { why = "wake_failed" }
     }
     if why.len() > 0 { revise<Cron>("crons", key, { mut x => for i in 0..x.runs.len() { if x.runs[i].id == run { x.runs[i].why = why.clone() } } }) }
 }

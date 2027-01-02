@@ -111,10 +111,10 @@ priv fn begin_there(slot: u64, memory_mb: u64, what: str) needs { World } fails 
     let g = group_of(slot)
     let dir = gate_at(slot)
     // Names are looked up in the world. Whoever this server asks may not be there, seen from that network.
-    std.sys.Fs.write("$dir/resolv.conf", std.bytes.of_str("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")) ?? ()
+    let _ = put_in("$dir/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n", id)
     let names = "sh -c 'mount --bind \"$$1\" \"$$(readlink -f /etc/resolv.conf)\" 2> /dev/null; shift; exec \"$$@\"' -"
-    let _ = shell("set -e; mkdir -p $g; echo ${memory_mb}M > $g/memory.max
-( echo 0 > $g/cgroup.procs; exec setsid ip netns exec hut$slot $names ${sh("$dir/resolv.conf")} setpriv --reuid $id --regid $id --clear-groups --no-new-privs --bounding-set=-all env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=${sh(dir)} XDG_DATA_HOME=${sh(dir)} XDG_CONFIG_HOME=${sh(dir)} GOMEMLIMIT=64MiB $what ) > ${sh(dir)}/log 2>&1 < /dev/null &")?
+    let _ = shell("set -eC; mkdir -p $g; echo ${memory_mb}M >| $g/memory.max; rm -f ${sh(dir)}/log
+( echo 0 >| $g/cgroup.procs; exec setsid ip netns exec hut$slot $names ${sh("$dir/resolv.conf")} setpriv --reuid $id --regid $id --clear-groups --no-new-privs --bounding-set=-all env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=${sh(dir)} XDG_DATA_HOME=${sh(dir)} XDG_CONFIG_HOME=${sh(dir)} GOMEMLIMIT=64MiB $what ) > ${sh(dir)}/log 2>&1 < /dev/null &")?
 }
 
 priv fn room_there(slot: u64) -> str needs { World } fails { Silent } {
@@ -127,11 +127,7 @@ priv fn room_there(slot: u64) -> str needs { World } fails { Silent } {
 /// Puts a file where only the gate reads it.
 priv fn leave(slot: u64, name: str, text: str) needs { World } fails { Silent } {
     let at = "${gate_at(slot)}/$name"
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$at.new"), .Truncate, 0o600) ?? fail silent("There is no room for the gate.")
-    let r = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
-    std.sys.Fs.close_quiet(move fd)
-    if r is .Err(_) { fail silent("There is no room for the gate.") }
-    let _ = own("$at.new", guard_of(slot))
+    if !put_in("$at.new", text, guard_of(slot)) { fail silent("There is no room for the gate.") }
     std.sys.Fs.rename("$at.new", at) ?? fail silent("There is no room for the gate.")
 }
 

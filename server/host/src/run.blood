@@ -57,7 +57,7 @@ pub fn run_long(b: Box, e: hut.wire.Exec, input: [u8], wait_ms: u64, half: u64, 
         }
         match f.kind {
             'p' => {
-                r.pid = std.num.parse_u64(std.text.from_utf8_lossy(f.body)) ?? 0
+                r.pid = amount(std.text.from_utf8_lossy(f.body)) ?? 0
                 if e.apart { return r }
             }
             'o' => {
@@ -86,6 +86,8 @@ pub shareable service Names {
     /// Begins one, or says what there is: .None is that it is ours to run.
     fn begin(key: str, command: str) -> Option<Named>
     fn end(key: str, status: u64, body: str)
+    /// It went wrong before anybody knew how it ended.
+    fn drop(key: str)
     fn look(key: str) -> Option<Named>
 }
 
@@ -116,6 +118,7 @@ pub layer Names.Here: Names needs { std.sys.Clock } {
             n.body = body.clone()
         }) } })
     }
+    fn drop(key: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.remove(key) } }) }
     fn look(key: str) -> Option<Named> { std.sync.Shared.with_mutex(book, { b => b.lookup(key) }) }
 }
 

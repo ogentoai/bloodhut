@@ -14,7 +14,7 @@
 #   --region NAME      what it says when somebody asks where a sandbox is
 #   --email ADDRESS    for Let's Encrypt
 #   --templates "A B"  which templates to begin with ("agent37-base boat-ubuntu"; "" is none)
-#   --no-front         no HTTPS and no certificates: another program of yours stands in front of 127.0.0.1:7474
+#   --no-front         no HTTPS and no certificates: another program of yours stands in front of 127.0.0.1:7474 (--front undoes that)
 #   --kit FILE         the kit, from here or from the web (the newest one)
 # All of it is read before anything happens, so that it can also come through a pipe.
 {
@@ -30,6 +30,7 @@ DOMAIN='' ADDRESS='' DISK='' SIZE='' MEMORY='' REGION='' EMAIL='' ACME='' WITH_F
 while [ $# -gt 0 ]; do
   case $1 in
     --no-front) WITH_FRONT=no; shift; continue ;;
+    --front) WITH_FRONT=yes; shift; continue ;;
     --help|-h) [ -f "$0" ] && sed -n '2,/^#   --kit/p' "$0" | sed 's/^# \{0,1\}//' || echo "See https://github.com/ogentoai/bloodhut/blob/main/server/README.md"; exit 0 ;;
   esac
   [ $# -ge 2 ] || die "$1 needs a value."
@@ -159,6 +160,9 @@ RequiresMountsFor=$DATA
 EnvironmentFile=$CONF/server.conf
 Environment=BLOOD_THREADS=254
 ExecStart=$KIT/bloodhut-server serve \$OPTIONS
+# What is going on gets a moment to end, and nobody new comes in meanwhile. The front waits for the next one.
+ExecStop=-$KIT/bloodhut-server finish --data $DATA
+TimeoutStopSec=90
 Restart=always
 RestartSec=1
 # The machines live on while this is started again.

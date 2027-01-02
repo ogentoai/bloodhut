@@ -132,54 +132,48 @@ priv fn order_of_command(q: Wish) -> Order fails { Fault } {
 
 priv fn exec_of(o: Order) -> hut.wire.Exec { hut.wire.Exec { argv: ["bash", "-lc", o.command.clone()], env: o.env.clone(), cwd: o.cwd.clone(), user: o.user.clone(), input: o.has_input } }
 
-/// The way a command runs when nobody waits for it. It writes what it says, and how it ended, next to each other.
-priv const APART: str = "d=$$HOME/.ascii/processes; mkdir -p \"$$d\"; p=$$$$; trap : TERM INT HUP; if [ -n \"$$2\" ]; then exec < \"$$2\"; rm -f \"$$2\"; else exec < /dev/null; fi; bash -lc \"$$1\" > \"$$d/$$p.log\" 2> \"$$d/$$p.err.log\"; c=$$?; printf %s $$c > \"$$d/$$p.exit.new\"; mv \"$$d/$$p.exit.new\" \"$$d/$$p.exit\""
+/// The way a command runs when nobody waits for it. It writes what it says, and how it ended, next to each other, under a name that no other
+/// command gets. Numbers of processes are used again, and after a start of the machine they begin anew.
+priv const APART: str = "mkdir -p ~/.ascii/processes; f=~/.ascii/processes/$$3; trap : TERM INT HUP; if [ -n \"$$2\" ]; then exec < \"$$2\"; rm -f \"$$2\"; else exec < /dev/null; fi; bash -lc \"$$1\" > \"$$f.log\" 2> \"$$f.err.log\"; c=$$?; printf %s $$c > \"$$f.exit.new\"; mv \"$$f.exit.new\" \"$$f.exit\""
 
-pub fn begin_apart(b: Box, command: str, cwd: str, user: str, env: Vec<str>, input: [u8]) -> u64 needs { World } fails { Fault } {
+pub fn begin_apart(b: Box, name: str, command: str, cwd: str, user: str, env: Vec<str>, input: [u8]) -> u64 needs { World } fails { Fault } {
     let file = ""
     if input.len() > 0 {
         file = "/tmp/.hut-in-${hex_of(6)}"
         put_file(talk_of(Book.home(), b.jail), file, input) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
     }
-    let r = run_in(b, hut.wire.Exec { argv: ["bash", "-c", APART, "hut", command.clone(), file], env: env.clone(), cwd: cwd.clone(), user: user.clone(), apart: true, keep: true }, [], 60_000, { _k, _d => true })?
+    let r = run_in(b, hut.wire.Exec { argv: ["bash", "-c", APART, "hut", command.clone(), file, name.clone()], env: env.clone(), cwd: cwd.clone(), user: user.clone(), apart: true, keep: true }, [], 60_000, { _k, _d => true })?
     r.pid
 }
 
 pub struct Apart { pub running: bool, pub known: bool, pub code: i64, pub ended: u64, pub out: u64, pub err: u64 }
 
-priv fn apart_dir(user: str) -> str { if user == "root" { "/root/.ascii/processes" } else { "/home/$user/.ascii/processes" } }
+pub fn apart_dir(user: str) -> str { if user == "root" { "/root/.ascii/processes" } else { "/home/$user/.ascii/processes" } }
 
-pub fn look_apart(b: Box, pid: u64) -> Apart needs { World } fails { Fault } { look_apart_in(b, pid, apart_dir("user"))? }
-
-priv fn look_apart_in(b: Box, pid: u64, dir: str) -> Apart needs { World } fails { Fault } {
+/// How a command is doing that nobody waits for. The process of that number is only the right one if it carries the name of the command.
+pub fn look_apart(b: Box, pid: u64, name: str, dir: str) -> Apart needs { World } fails { Fault } {
     // It may have begun a moment ago, so that not even its folder is there, and it may end between two looks.
-    let script = "x() { [ -f $pid.exit ] && echo \"x $$(cat $pid.exit) $$(stat -c %Y $pid.exit)\"; }; cd ${sh(dir)} 2> /dev/null || cd /; x || { kill -0 $pid 2> /dev/null && echo r; } || x || echo l; stat -c %s $pid.log $pid.err.log 2> /dev/null"
+    let script = "x() { [ -f $name.exit ] && echo \"x $$(cat $name.exit) $$(stat -c %Y $name.exit)\"; }; r() { tr '\\0' '\\n' 2> /dev/null < /proc/$pid/cmdline | grep -qx $name && echo r; }; cd ${sh(dir)} 2> /dev/null || cd /; x || r || x || echo l; stat -c %s $name.log $name.err.log 2> /dev/null"
     let e = run_in(b, hut.wire.Exec { argv: ["sh", "-c", script], user: "root", cwd: "/" }, [], 20_000, { _k, _d => true })?
     let lines = e.out.text().split("\n")
     let w = lines[0].split(" ")
     Apart {
-        running: w[0] == "r", known: w[0] != "l", code: if w.len() > 1 { std.num.parse_i64(w[1]) ?? -1 } else { -1 }, ended: if w.len() > 2 { (std.num.parse_u64(w[2]) ?? 0) * 1000 } else { 0 }
-        out: if lines.len() > 1 { std.num.parse_u64(lines[1]) ?? 0 } else { 0 }, err: if lines.len() > 2 { std.num.parse_u64(lines[2]) ?? 0 } else { 0 }
+        running: w[0] == "r", known: w[0] != "l", code: if w.len() > 1 { std.num.parse_i64(w[1]) ?? -1 } else { -1 }, ended: if w.len() > 2 { (amount(w[2]) ?? 0) * 1000 } else { 0 }
+        out: if lines.len() > 1 { amount(lines[1]) ?? 0 } else { 0 }, err: if lines.len() > 2 { amount(lines[2]) ?? 0 } else { 0 }
     }
 }
 
 /// A part of a file in a sandbox, or nothing if it isn't there.
-priv fn part_of(b: Box, path: str, from: u64, most: u64) -> Vec<u8> needs { World } {
+pub fn part_of(b: Box, path: str, from: u64, most: u64) -> Vec<u8> needs { World } {
     let c = ask(talk_of(Book.home(), b.jail), 'f', std.bytes.of_str(std.json.encode(hut.wire.File { what: "read", path: path.clone(), user: "root", from, most }))) ?? return []
     let out = std.bytes.Bytes.new()
     while c.next(60_000) is .Some(f) {
-        if f.kind != 'o' { break }
+        // Whoever rules the machine could go on for ever.
+        if f.kind != 'o' || out.len() > most { break }
         out.push_bytes(f.body)
     }
     c.close()
     std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn tail_of(b: Box, pid: u64, err: bool, most: u64) -> str needs { World } {
-    let path = "${apart_dir("user")}/$pid.${if err { "err.log" } else { "log" }}"
-    let s = look_apart(b, pid) ?? return ""
-    let size = if err { s.err } else { s.out }
-    std.text.from_utf8_lossy(part_of(b, path, size.saturating_sub(most), most))
 }
 
 priv fn new_ran(b: Box, o: Order) -> Ran needs { std.sys.Random, std.sys.Clock } { Ran { id: "cmd_${hex_of(12)}", box: b.id.clone(), command: clip(o.command, 65_536), cwd: o.cwd.clone(), mode: o.mode.clone(), started: now_ms() } }
@@ -203,7 +197,7 @@ priv fn command(mut l: Line, a: Ask, b0: Box) -> Option<Reply> needs { World } f
     let b = ready(b0)?
     let r = new_ran(b, o)
     if o.mode == "detached" {
-        let pid = begin_apart(b, o.command, o.cwd, o.user, o.env, std.bytes.of_str(o.input))?
+        let pid = begin_apart(b, r.id, o.command, o.cwd, o.user, o.env, std.bytes.of_str(o.input))?
         let d = Ran { pid, dir: apart_dir(o.user), ..r.clone() }
         // Without a note of it nobody could ask for it later, so this one is always written down.
         keep("ran", ran_key(d), d)
@@ -215,8 +209,8 @@ priv fn command(mut l: Line, a: Ask, b0: Box) -> Option<Reply> needs { World } f
         j.s("command", o.command)
         j.s("cwd", o.cwd)
         j.s("startedAt", iso(d.started))
-        j.s("logPath", "${d.dir}/$pid.log")
-        j.s("errLogPath", "${d.dir}/$pid.err.log")
+        j.s("logPath", "${d.dir}/${d.id}.log")
+        j.s("errLogPath", "${d.dir}/${d.id}.err.log")
         return .Some(reply(200, j.end()))
     }
     if o.mode == "stream" {
@@ -363,13 +357,8 @@ priv fn detached(b: Box, number: str) -> Ran needs { Book } fails { Fault } {
 /// Looks how a detached command is doing, and writes that down.
 priv fn refresh(b: Box, r: Ran) -> Ran needs { World } fails { Fault } {
     if r.finished > 0 || b.status != "running" { return r.clone() }
-    let s = look_apart_in(b, r.pid, r.dir)?
+    let s = look_apart(b, r.pid, r.id, r.dir)?
     let d = Ran { out: s.out, err: s.err, ..r.clone() }
-    // From before the machine began again. Its number may be somebody else's by now.
-    if r.started / 1000 < b.since && s.running {
-        s.running = false
-        s.known = false
-    }
     if !s.running {
         d.status = if !s.known { "lost" } else if s.code > 128 { "killed" } else { "exited" }
         d.code = s.code
@@ -397,13 +386,13 @@ priv fn command_status(a: Ask, b0: Box) -> Reply needs { World } fails { Fault }
     j.s("cwd", r.cwd)
     j.s("startedAt", iso(r.started))
     j.raw("finishedAt", when(r.finished))
-    let most = std.num.clamp(std.num.parse_u64(a.q("tailBytes") ?? "8388608") ?? 8_388_608, 1, 8_388_608)
+    let most = std.num.clamp(amount(a.q("tailBytes") ?? "") ?? 8_388_608, 1, 8_388_608)
     let by_offset = a.q("stdoutOffset") is .Some(_) || a.q("stderrOffset") is .Some(_)
     let more = false
     for s in [("stdout", "log", r.out), ("stderr", "err.log", r.err)] {
-        let from = if by_offset { std.num.parse_u64(a.q("${s.0}Offset") ?? "0") ?? fail no(400, "invalid_offset", "${s.0}Offset must be a number.") } else { s.2.saturating_sub(most) }
+        let from = if by_offset { amount(a.q("${s.0}Offset") ?? "0") ?? fail no(400, "invalid_offset", "${s.0}Offset must be a number.") } else { s.2.saturating_sub(most) }
         if from > s.2 { from = 0 }
-        let data = part_of(b, "${r.dir}/${r.pid}.${s.1}", from, if by_offset { 8_388_608 } else { most })
+        let data = part_of(b, "${r.dir}/${r.id}.${s.1}", from, if by_offset { 8_388_608 } else { most })
         let n = if r.finished > 0 && from + data.len() >= s.2 { data.len() } else { whole_letters(data) }
         j.s(s.0, std.text.from_utf8_lossy(data.view_of()[..n]))
         j.b("${s.0}Truncated", !by_offset && from > 0)
@@ -411,8 +400,8 @@ priv fn command_status(a: Ask, b0: Box) -> Reply needs { World } fails { Fault }
         j.n("${s.0}NextOffset", from + n)
         if from + n < s.2 { more = true }
     }
-    j.s("logPath", "${r.dir}/${r.pid}.log")
-    j.s("errLogPath", "${r.dir}/${r.pid}.err.log")
+    j.s("logPath", "${r.dir}/${r.id}.log")
+    j.s("errLogPath", "${r.dir}/${r.id}.err.log")
     j.b("more", more)
     reply(200, j.end())
 }
@@ -442,7 +431,7 @@ priv fn stop_command(a: Ask, b0: Box) -> Reply needs { World } fails { Fault } {
 priv fn attach(mut l: Line, a: Ask, b0: Box) needs { World } fails { Fault } {
     let b = ready(b0)?
     let r = detached(b, a.parts[5])?
-    let at: [u64; 2] = [std.num.parse_u64(a.q("stdoutOffset") ?? "0") ?? 0, std.num.parse_u64(a.q("stderrOffset") ?? "0") ?? 0]
+    let at: [u64; 2] = [amount(a.q("stdoutOffset") ?? "0") ?? 0, amount(a.q("stderrOffset") ?? "0") ?? 0]
     if !l.begin(a, 200, "application/x-ndjson", []) { return }
     let first = frame("attached")
     first.n("processId", r.pid)
@@ -463,7 +452,7 @@ priv fn attach(mut l: Line, a: Ask, b0: Box) needs { World } fails { Fault } {
         for i in 0..2u64 {
             let size = if i == 0 { now.out } else { now.err }
             if at[i] >= size { continue }
-            let data = part_of(b, "${r.dir}/${r.pid}.${if i == 0 { "log" } else { "err.log" }}", at[i], 262_144)
+            let data = part_of(b, "${r.dir}/${r.id}.${if i == 0 { "log" } else { "err.log" }}", at[i], 262_144)
             let n = if now.finished > 0 && at[i] + data.len() >= size { data.len() } else { whole_letters(data) }
             if n == 0 { continue }
             at[i] += n
@@ -515,7 +504,7 @@ pub fn collect(b: Box) needs { World } {
             d.finished = now_ms()
         }
         keep("ran", id, d)
-        if b.pid > 0 && boat_of(b).monitoring { write_ran(b, d, part_of(b, "${d.dir}/${d.pid}.log", d.out.saturating_sub(2 * LOUD), 2 * LOUD), part_of(b, "${d.dir}/${d.pid}.err.log", d.err.saturating_sub(2 * LOUD), 2 * LOUD)) }
+        if b.pid > 0 && boat_of(b).monitoring { write_ran(b, d, part_of(b, "${d.dir}/${d.id}.log", d.out.saturating_sub(2 * LOUD), 2 * LOUD), part_of(b, "${d.dir}/${d.id}.err.log", d.err.saturating_sub(2 * LOUD), 2 * LOUD)) }
     }
 }
 
@@ -556,8 +545,8 @@ priv fn history(a: Ask, b: Box) -> Reply needs { World } fails { Fault } {
     }
     let err = a.q("stream") == .Some("stderr")
     let size = if err { r.err } else { r.out }
-    let from = std.num.min(std.num.parse_u64(a.q("offset") ?? "0") ?? 0, size)
-    let most = std.num.clamp(std.num.parse_u64(a.q("limit") ?? "1048576") ?? 1_048_576, 1, 1_048_576)
+    let from = std.num.min(amount(a.q("offset") ?? "0") ?? 0, size)
+    let most = std.num.clamp(amount(a.q("limit") ?? "") ?? 1_048_576, 1, 1_048_576)
     let stored = std.sys.Fs.read(ran_file(r, err)) ?? []
     let data: Vec<u8> = if stored.len() > 0 || r.mode != "detached" || b.status != "running" { stored.view_of()[std.num.min(from, stored.len())..std.num.min(from + most, stored.len())].to_vec() } else { part_of(b, "${r.dir}/${r.pid}.${if err { "err.log" } else { "log" }}", from, most) }
     let coded = a.q("encoding") == .Some("base64")
@@ -583,12 +572,12 @@ priv fn processes(b: Box) -> Reply needs { World } fails { Fault } {
             let w: Vec<str> = [x.clone() for x in line.split(" ") if x.len() > 0]
             if w.len() < 7 || w[6].starts_with("[") || w[6] == "ps" { continue }
             let p = js()
-            p.n("pid", std.num.parse_u64(w[0]) ?? 0)
-            p.n("parentPid", std.num.parse_u64(w[1]) ?? 0)
+            p.n("pid", amount(w[0]) ?? 0)
+            p.n("parentPid", amount(w[1]) ?? 0)
             p.s("user", w[2])
             p.raw("cpuPercent", if is_number(std.text.join(w[3].split("."), "")) { w[3].clone() } else { "0" })
-            p.raw("memoryMB", "${(std.num.parse_u64(w[4]) ?? 0) / 1024}")
-            p.s("startedAt", iso(now_ms().saturating_sub((std.num.parse_u64(w[5]) ?? 0) * 1000)))
+            p.raw("memoryMB", "${(amount(w[4]) ?? 0) / 1024}")
+            p.s("startedAt", iso(now_ms().saturating_sub((amount(w[5]) ?? 0) * 1000)))
             p.s("command", clip(std.text.join(w.slice(6, w.len()), " "), 1000))
             p.raw("commandId", "null")
             rows.push(p.end())
@@ -617,7 +606,7 @@ priv fn file_fault(why: str) -> Fault { if why.contains("There is no") || small(
 
 priv fn show_entry(e: hut.wire.Entry, path: str) -> Js {
     let j = js()
-    j.s("name", path[(path.rfind("/") ?? 0) + 1..])
+    j.s("name", piece(path, (path.rfind("/") ?? 0) + 1, path.len()))
     j.s("path", path)
     j.b("isDir", e.kind == "folder")
     j.b("isSymlink", e.kind == "link")
@@ -642,6 +631,7 @@ pub fn from_octal(s: str) -> Option<u64> {
 /// The answer about one file: what it is now.
 priv fn file_info(b: Box, path: str, kind: str) -> Reply needs { World } fails { Fault } {
     let d = about_file(b, hut.wire.File { what: "info", path: path.clone() })?
+    if d.entries.len() == 0 { fail no(404, "file_not_found", "There is no $path.") }
     if d.entries.len() == 0 { fail no(404, "file_not_found", "There is no $path.") }
     let x = show_entry(d.entries[0], path)
     let e = x.end()
@@ -740,7 +730,7 @@ priv fn files(mut l: Line, a: Ask, w: Who, b0: Box) -> Reply needs { World } fai
                 let colon = rest.find(":") ?? continue
                 let x = js()
                 x.s("file", line[..cut])
-                x.n("line", std.num.parse_u64(rest[..colon]) ?? 0)
+                x.n("line", amount(rest[..colon]) ?? 0)
                 let t = rest[colon + 1..].clone()
                 x.s("content", clip(t, 500))
                 rows.push(x.end())
@@ -831,7 +821,10 @@ priv fn read_whole(b: Box, path: str) -> Vec<u8> needs { World } fails { Fault }
     while true {
         let f = c.next(60_000) ?? fail no(504, "sandbox_unresponsive", "The sandbox didn't answer.")
         match f.kind {
-            'o' => out.push_bytes(f.body)
+            'o' => {
+                out.push_bytes(f.body)
+                if out.len() > INLINE + 1 { fail too_large(out.len()) }
+            }
             'd' => {
                 let d = std.json.decode_bytes<hut.wire.Done>(f.body) ?? hut.wire.Done {}
                 if out.len() > INLINE { fail too_large(std.num.max(d.size, out.len())) }
@@ -854,11 +847,13 @@ priv fn replace_in(b: Box, path: str, old: str, new: str) -> u64 needs { World }
         if i >= data.len() { break }
         out.push_bytes(data.view_of()[at..i])
         out.push_str(new)
+        if out.len() > INLINE { fail too_large(out.len()) }
         at = i + from.len()
         count += 1
     }
     if count == 0 { return 0 }
     out.push_bytes(data.view_of()[at..])
+    if out.len() > INLINE { fail too_large(out.len()) }
     put_file(talk_of(Book.home(), b.jail), path, out) catch { Silent { why } => fail file_fault(why) }
     count
 }
@@ -896,9 +891,9 @@ priv fn changes(b: Box) -> Reply needs { World } fails { Fault } {
         }
         if p.len() < 4 || count >= 5000 { continue }
         count += 1
-        let x = p[..2].clone()
+        let x = piece(p, 0, 2)
         let j = js()
-        j.s("path", "$dir/${p[3..]}")
+        j.s("path", "$dir/${piece(p, 3, p.len())}")
         if x == "??" { j.s("status", "untracked") } else if x.contains("R") {
             j.s("status", "renamed")
             if i < parts.len() { j.s("from", "$dir/${parts[i]}") }

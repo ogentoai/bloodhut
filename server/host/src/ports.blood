@@ -31,7 +31,7 @@ pub fn goal(label: str) -> Option<Goal> needs { Book } {
     if box(parts[0]) is .Some(b) {
         if parts.len() == 1 { return .Some(Goal { port: if b.image.port > 0 { b.image.port } else { 3737 }, box: b, label: label.clone() }) }
         if is_number(parts[1]) {
-            let n = std.num.parse_u64(parts[1]) ?? 0
+            let n = amount(parts[1]) ?? 0
             if n > 0 && n < 65_536 {
                 if parts.len() == 2 { return .Some(Goal { box: b, port: n, label: label.clone() }) }
                 if parts.len() == 3 && parts[2].len() == 40 { return .Some(Goal { box: b, port: n, label: "${parts[0]}-${parts[1]}", embed: parts[2].clone() }) }
@@ -66,14 +66,14 @@ pub fn hex8(n: u64) -> str {
 
 priv fn from_hex(s: str) -> u64 {
     let n: u64 = 0
-    for ch in std.bytes.of_str(s) { n = n * 16 + (std.enc.hex_nibble(ch) ?? 0).to_u64() }
+    for ch in std.bytes.of_str(piece(s, 0, 8)) { n = n * 16 + (std.enc.hex_nibble(ch) ?? 0).to_u64() }
     n
 }
 
 /// Is this what we signed for this name, and is it still good?
 priv fn holds(label: str, token: str, embed: bool) -> bool needs { Book, std.sys.Random, std.sys.Clock } {
-    let until = if token.len() > 8 { token[..8].clone() } else { return false }
-    let mac = if embed { token[8..].clone() } else { token[9..].clone() }
+    let until = piece(token, 0, 8)
+    let mac = piece(token, if embed { 8 } else { 9 }, token.len())
     let right = signed(sign_secret(), if embed { "embed $label $until" } else { "link $label $until" })
     same(mac, if embed { right[..32].clone() } else { right }) && from_hex(until) > now_s() && Book.get("revoked", "$label.$token") is .None
 }
@@ -114,8 +114,8 @@ pub fn mark_of(b: Box, url: str) -> Option<str> needs { Book, std.sys.Random } {
         t[..std.num.min(t.find("&") ?? t.len(), t.find("#") ?? t.len())].clone()
     }
     if token.len() < 40 { return .None }
-    let right = signed(sign_secret(), if parts.len() == 3 { "embed $name ${token[..8]}" } else { "link $name ${token[..8]}" })
-    let ok = if parts.len() == 3 { same(token[8..], right[..32]) } else { same(token[9..], right) }
+    let right = signed(sign_secret(), if parts.len() == 3 { "embed $name ${piece(token, 0, 8)}" } else { "link $name ${piece(token, 0, 8)}" })
+    let ok = if parts.len() == 3 { same(piece(token, 8, token.len()), right[..32]) } else { same(piece(token, 9, token.len()), right) }
     if ok { .Some("$name.$token") } else { .None }
 }
 
@@ -163,7 +163,7 @@ priv fn door(a: Ask, g: Goal) -> Door needs { Book, std.sys.Random, std.sys.Cloc
     let shown = a.q("a37_token") ?? ""
     if shown.len() > 0 {
         if !holds(g.label, shown, false) { return .Out(flat(401, "invalid_api_key", BAD_KEY)) }
-        let left = from_hex(shown[..8]).saturating_sub(now_s())
+        let left = from_hex(shown).saturating_sub(now_s())
         return .In { add: "Set-Cookie: agent37_signed=$shown; Max-Age=$left; Path=/; ${if Book.set().scheme == "https" { "Secure; " } else { "" }}HttpOnly; SameSite=Lax\r\nX-Agent37-Proxied: $id\r\n", query: query_without(a.query, "a37_token") }
     }
     let kept = cookie(a, "agent37_signed")
@@ -267,7 +267,7 @@ pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs 
             back(move l, a, ok)
         }
         .Ok(x) => {
-            let p = pipe(id, x.0, .Head { add: add.clone() })
+            let p = pipe(id, x.0, .Head { add: add.clone() }, g.port != 22022)
             if g.port == 22022 {
                 // SSH comes in frames of a WebSocket, because that gets through every firewall.
                 let key = a.head("sec-websocket-key")
@@ -276,6 +276,7 @@ pub fn visit(move l: Line, a: Ask, label: str, home: str) -> Option<Line> needs 
                 p.pass = .Frames
                 p.hear_first(x.1)
             } else {
+                p.hear_first(x.1)
                 p.up.push_str(for_program(a, g.port, query, Book.set().scheme, from))
                 p.up.push_bytes(l.input)
             }

@@ -90,6 +90,20 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                 let (n, left) = rest_all(240)
                 reply(200, "{\"ok\":${if left.len() == 0 { "true" } else { "false" }},\"asleep\":$n,\"not\":${quoted(left)}}")
             }
+            "finish" => {
+                // This program is about to be replaced by a newer one. Nothing new begins, and what goes on gets the time to end well.
+                let until = now_ms() + 60_000
+                let left: Vec<str> = []
+                while now_ms() < until {
+                    left = [x.clone() for x in Now.finish() if Now.busy(x).len() > 0 && !Now.busy(x).starts_with("@") && !x.starts_with("build:")]
+                    if left.len() == 0 { break }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                // Who only waits for a short answer gets it.
+                let soon = now_ms() + 2_000
+                while Now.inside("@hands") > 1 && now_ms() < soon { std.sys.Clock.sleep(std.time.millis(10)) }
+                reply(200, "{\"ok\":true,\"left\":${quoted(left)}}")
+            }
             "proof" => {
                 // A word that Let's Encrypt wants to read in DNS, or doesn't any more.
                 let q = wish(l.body(a, 65_536)?)?
@@ -151,6 +165,7 @@ pub fn errand(words: Vec<str>, set: Setting) -> u8 needs { std.sys.Fs, std.sys.P
         "status" => args.push("$at/status")
         "rest" => for x in ["-X", "POST", "$at/rest"] { args.push(x.clone()) }
         "back" => for x in ["-X", "DELETE", "$at/rest"] { args.push(x.clone()) }
+        "finish" => for x in ["-X", "POST", "$at/finish"] { args.push(x.clone()) }
         "proof add" | "proof drop" => {
             // Certbot calls this, and leaves what it has to say in the environment.
             let j = js()

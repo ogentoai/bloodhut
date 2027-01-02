@@ -86,17 +86,25 @@ pub fn now_ms() -> i64 needs { Sys } {
 }
 
 /// Writes all of it, also where that has to wait.
-pub fn send(fd: i32, bytes: [u8]) -> bool needs { Sys } {
+pub fn send(fd: i32, bytes: [u8]) -> bool needs { Sys } { send_within(fd, bytes, 30_000) }
+
+/// The same, but nobody may take longer than this to make room.
+pub fn send_within(fd: i32, bytes: [u8], most_ms: i32) -> bool needs { Sys } {
     let at: u64 = 0
+    let refused: u64 = 0
     while at < bytes.len() {
         let n = Sys.write(fd, bytes[at..])
         if n > 0 {
             at += n.to_u64()
+            refused = 0
             continue
         }
-        // Full for now, or gone.
+        // Full for now, or gone. Linux says of every file that there is room, also when its disk is full. So who refuses again and again
+        // has none.
+        refused += 1
+        if refused > 20 { return false }
         let want: [u64; 1] = [ask(fd, OUT)]
-        if Sys.poll(mut want, 1, 30_000) <= 0 || want[0] >> 48 & OUT == 0 { return false }
+        if Sys.poll(mut want, 1, most_ms) <= 0 || want[0] >> 48 & OUT == 0 { return false }
     }
     true
 }

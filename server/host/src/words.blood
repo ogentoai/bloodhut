@@ -86,12 +86,12 @@ priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 /// As in 2027-01-01T22:33:51.123Z
 pub fn iso(ms: u64) -> str {
-    let t = std.time.utc(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 })
+    let t = std.time.utc(std.time.Timestamp { ns: std.num.min(ms, LAST * 1000).to_i64() * 1_000_000 })
     let m = ms % 1000
     "${std.time.format_date(t.date)}T${two(t.time.hour.to_u64())}:${two(t.time.minute.to_u64())}:${two(t.time.second.to_u64())}.${if m < 10 { "00" } else if m < 100 { "0" } else { "" }}${m}Z"
 }
 
-pub fn day_of(s: u64) -> str { std.time.format_date(std.time.utc(std.time.Timestamp { ns: s.to_i64() * 1_000_000_000 }).date) }
+pub fn day_of(s: u64) -> str { std.time.format_date(std.time.utc(std.time.Timestamp { ns: std.num.min(s, LAST).to_i64() * 1_000_000_000 }).date) }
 
 /// A name that nobody can guess, of small letters and digits. It is also part of an address, so it begins with a letter or digit.
 pub fn word_of(n: u64) -> str needs { std.sys.Random } {
@@ -125,7 +125,27 @@ pub fn is_word(s: str, extra: str) -> bool {
     true
 }
 
+pub fn one_of(s: str, words: Vec<str>) -> bool { words.contains(s) }
+
 pub fn clip(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { s[..s.floor_char_boundary(n)].clone() } }
+
+/// What lies between two places of a text. What is past its end isn't there, and no letter is cut in two: Blood ends the whole program
+/// over that, and much of what we cut was written by somebody else.
+pub fn piece(s: str, from: u64, to: u64) -> str {
+    let a = s.floor_char_boundary(std.num.min(from, s.len()))
+    let b = s.floor_char_boundary(std.num.min(to, s.len()))
+    if a < b { s[a..b].clone() } else { "" }
+}
+
+/// No number that comes from outside gets larger than this, so that we can count on with it: Blood ends the whole program when a number
+/// no longer fits.
+pub const VAST: u64 = 1 << 50
+
+/// A number as somebody else wrote it, in digits and nothing else.
+pub fn amount(s: str) -> Option<u64> { if is_number(s) { .Some(std.num.min(std.num.parse_u64(s) ?? VAST, VAST)) } else { .None } }
+
+/// The last second that we can write as a date, in the year 2255.
+pub const LAST: u64 = 9_000_000_000
 
 /// One line of text for the log of this program.
 pub fn note(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
@@ -140,6 +160,12 @@ test "json by hand" {
     assert j.end() == "{\"a\":\"x\\\"y\",\"b\":null,\"c\":7,\"d\":true,\"e\":[1,2]}"
     assert iso(1_798_842_831_007) == "2027-01-01T22:33:51.007Z"
     assert is_word("ab-1", "-") && !is_word("Ab", "") && !is_word("", "")
+}
+
+test "what others write is cut and counted with care" {
+    assert piece("équipe", 0, 1) == "" && piece("équipe", 0, 2) == "é" && piece("équipe", 1, 3) == "éq" && piece("ab", 1, 9) == "b" && piece("ab", 7, 9) == ""
+    assert amount("12") == .Some(12) && amount("99999999999999999999999") == .Some(VAST) && amount("-1") is .None && amount("") is .None && amount("1_0") is .None
+    assert day_of(std.u64.MAX) == "2255-03-14" && iso(std.u64.MAX).starts_with("2255-") && from_day("9999-12-31") <= LAST && from_day("9999-12-31") > 8_000_000_000 && from_day("0001-01-01") == 0
 }
 
 pub fn is_number(s: str) -> bool {

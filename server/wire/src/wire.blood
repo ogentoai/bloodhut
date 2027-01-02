@@ -5,15 +5,17 @@
 ///   g Go       begin: disks, name, program                        d
 ///   x Exec     run something. i: input, j: no more input,         p number, o and e: output, x Exit
 ///              w Size: another size of the terminal, k: a signal
-///   c Port     from here on this is a connection to that port     d, and then only bytes
-///   s          from here on this is SSH                           d, and then only bytes
+///   c Port     from here on this is a connection to that port     d, then o: what it says, and j: that was all. What goes to it
+///              is only bytes
+///   s          from here on this is SSH                           d, and then only bytes both ways
 ///   w Since    what the program said and what happened            l: output, v Event, m Figures
 ///   t Now      what time it is                                    d
+///   k          write everything down                              d
 ///   z Hold     write everything down and hold still               d
 ///   y          go on                                              d
 ///   q Hold     end the program, and let go of the disks           d
 ///   r          the disks grew                                     d
-///   u Change   another name, other variables or keys              d
+///   u Change   another name, other variables, keys or certificate d
 ///   f File     something with files. i and j: its contents        o: contents, then d Done
 ///
 /// Any question can be answered with n and the reason why not.
@@ -60,6 +62,8 @@ pub struct Go {
 
 @derive(std.Json)
 pub struct Change {
+    /// What time it is, or 0.
+    pub now_us: u64 = 0
     pub name: str = ""
     @std.Json(omit_empty)
     pub env: Option<Vec<str>> = .None
@@ -67,6 +71,10 @@ pub struct Change {
     pub ssh: Option<str> = .None
     @std.Json(omit_empty)
     pub dns: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    pub ca: Option<str> = .None
+    @std.Json(omit_empty)
+    pub ssh_key: Option<str> = .None
 }
 
 @derive(std.Json)

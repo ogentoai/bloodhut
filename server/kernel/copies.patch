@@ -1,0 +1,77 @@
+A machine that is copied with its memory keeps its connections with the server. Only the copy lets go of them.
+
+Firecracker tells a machine that all its connections are gone whenever its memory is saved. For the copy that is so, but the one that
+was copied goes on a moment later, and would drop every command and every visitor for nothing. The number of the generation
+(VMGENID) tells them apart.
+
+--- a/drivers/virt/vmgenid.c
++++ b/drivers/virt/vmgenid.c
+@@ -23,6 +23,29 @@
+ 	u8 this_id[VMGENID_SIZE];
+ };
+ 
++/*
++ * For virtio_vsock: does this machine go on somewhere else, from a copy of its
++ * memory, since this was asked last? The monitor writes the new number before
++ * it lets the copy run, so the answer is right from the first moment.
++ */
++static u8 *moved_next;
++static u8 moved_seen[VMGENID_SIZE];
++
++bool vmgenid_moved(void);
++bool vmgenid_moved(void)
++{
++	u8 now[VMGENID_SIZE];
++
++	if (!moved_next)
++		return true;
++	memcpy(now, moved_next, sizeof(now));
++	if (!memcmp(moved_seen, now, sizeof(now)))
++		return false;
++	memcpy(moved_seen, now, sizeof(now));
++	return true;
++}
++EXPORT_SYMBOL_GPL(vmgenid_moved);
++
+ static void vmgenid_notify(struct device *device)
+ {
+ 	struct vmgenid_state *state = device->driver_data;
+@@ -39,6 +62,8 @@
+ {
+ 	state->next_id = virt_addr;
+ 	memcpy(state->this_id, state->next_id, sizeof(state->this_id));
++	memcpy(moved_seen, state->next_id, sizeof(moved_seen));
++	moved_next = state->next_id;
+ 	add_device_randomness(state->this_id, sizeof(state->this_id));
+ }
+ 
+--- a/net/vmw_vsock/virtio_transport.c
++++ b/net/vmw_vsock/virtio_transport.c
+@@ -430,6 +430,12 @@
+ 	vsock->guest_cid = le64_to_cpu(guest_cid);
+ }
+ 
++#if IS_ENABLED(CONFIG_VMGENID)
++bool vmgenid_moved(void);
++#else
++static bool vmgenid_moved(void) { return true; }
++#endif
++
+ /* event_lock must be held */
+ static void virtio_vsock_event_handle(struct virtio_vsock *vsock,
+ 				      struct virtio_vsock_event *event)
+@@ -437,8 +443,12 @@
+ 	switch (le32_to_cpu(event->id)) {
+ 	case VIRTIO_VSOCK_EVENT_TRANSPORT_RESET:
+ 		virtio_vsock_update_guest_cid(vsock);
+-		vsock_for_each_connected_socket(&virtio_transport.transport,
+-						virtio_vsock_reset_sock);
++		/* Firecracker also says this to the machine that was copied, and
++		 * that one goes on with everything it was talking about.
++		 */
++		if (vmgenid_moved())
++			vsock_for_each_connected_socket(&virtio_transport.transport,
++							virtio_vsock_reset_sock);
+ 		break;
+ 	}
+ }

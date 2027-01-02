@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the Linux that runs in a hut, from kernel.org's long-term 6.18. Needs Debian or Ubuntu with: make gcc flex bison bc
-# libelf-dev libssl-dev xz-utils kmod. About five minutes on eight cores. Gives vmlinux and modules.tar in the folder $1.
+# libelf-dev libssl-dev xz-utils kmod patch. About five minutes on eight cores. Gives vmlinux and modules.tar in the folder $1.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd); out=${1:-$here/out}; work=${WORK:-$out/work}
 VERSION=6.18.71
@@ -12,6 +12,8 @@ if [ ! -d "linux-$VERSION" ]; then
   tar xJf "linux-$VERSION.tar.xz"
 fi
 cd "linux-$VERSION"
+# Our own change, once.
+[ -e "$work/patched-$VERSION" ] || { patch -p1 < "$here/copies.patch"; touch "$work/patched-$VERSION"; }
 curl -fsSL -o "$work/base.config" "$BASE"
 ./scripts/kconfig/merge_config.sh -m "$work/base.config" "$here/hut.config" > "$work/merge.log" 2>&1
 make -s olddefconfig

@@ -41,8 +41,11 @@ pub struct Box {
     pub jail: str = ""
     pub slot: u64 = 0
     pub pid: u64 = 0
-    /// How many machines it has had.
+    /// How many machines it has had, and the last of them that began from its disks. Since that one its programs are the same.
     pub runs: u64 = 0
+    pub booted: u64 = 0
+    /// Until when its use has been written down.
+    pub metered: u64 = 0
     /// Its system comes straight from the image.
     pub fresh: bool = true
     /// Its memory is saved.
@@ -163,10 +166,13 @@ pub const BOXES: str = "boxes"
 
 /// What a sandbox is doing right now. Nothing of this has to survive a restart of the server.
 pub shareable service Now {
-    /// Says what is being done with a sandbox. False if something else is going on.
+    /// Says what is being done with a sandbox. False if something else is going on, or if this program is about to end.
     fn hold(id: str, what: str) -> bool
     fn free(id: str)
     fn busy(id: str) -> str
+    /// This program is about to end: nothing new begins from now on. Gives what is still going on.
+    fn finish() -> Vec<str>
+    fn ends() -> bool
     /// Bytes moved, or a command ran.
     fn touch(id: str)
     /// When that was last, in milliseconds.
@@ -195,6 +201,7 @@ pub shareable service Now {
 pub struct Mark { pub at: u64, pub cpu_ms: u64, pub memory: u64, pub disk: u64, pub system: u64 }
 
 priv struct Desk {
+    ends: bool = false
     holds: Map<str, str> = Map.new()
     touched: Map<str, u64> = Map.new()
     inside: Map<str, u64> = Map.new()
@@ -215,12 +222,19 @@ pub layer Now.Here: Now needs { std.sys.Clock } {
 
     fn hold(id: str, what: str) -> bool {
         std.sync.Shared.with_mutex(book, { mut b =>
-            if b.holds.contains(id) { false } else {
+            if b.ends || b.holds.contains(id) { false } else {
                 b.holds.insert(id.clone(), what.clone())
                 true
             }
         })
     }
+    fn finish() -> Vec<str> {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            b.ends = true
+            b.holds.keys()
+        })
+    }
+    fn ends() -> bool { std.sync.Shared.with_mutex(book, { b => b.ends }) }
     fn free(id: str) { std.sync.Shared.with_mutex(book, { mut b => { let _ = b.holds.remove(id) } }) }
     fn busy(id: str) -> str { std.sync.Shared.with_mutex(book, { b => b.holds.lookup(id) ?? "" }) }
     fn touch(id: str) {
@@ -296,7 +310,8 @@ priv fn clocked(b: Boat, up: bool, was: bool) -> Boat needs { std.sys.Clock } {
     if up {
         x.wakes.push(Wake { from: now })
         if x.wakes.len() > 500 { x.wakes = x.wakes.slice(100, x.wakes.len()) }
-        x.until = if x.ttl > 0 { now + x.ttl * 1000 } else { 0 }
+        // Its time goes on when it only began again. A stop sets it back.
+        if x.until == 0 && x.ttl > 0 { x.until = now + x.ttl * 1000 }
     } else if was && x.wakes.len() > 0 {
         let i = x.wakes.len() - 1
         x.wakes[i].to = now
@@ -348,7 +363,7 @@ pub shareable service Work {
 /// What may take long, because a program in the sandbox has a say in it, or because there is much to copy. It has hands of its own, so
 /// that it never stands in the way of a sandbox that begins.
 priv fn is_slow(job: str) -> bool {
-    for w in ["archive ", "until ", "backup ", "rest ", "cron ", "plant "] { if job.starts_with(w) { return true } }
+    for w in ["archive ", "until ", "backup ", "rest ", "cron ", "plant ", "clock "] { if job.starts_with(w) { return true } }
     false
 }
 
@@ -373,6 +388,6 @@ pub layer Work.Here: Work {
 /// Every sandbox that is awake, and how much memory they have together in GB.
 pub fn awake() -> u64 needs { Book } {
     let n: u64 = 0
-    for b in boxes() { if b.pid > 0 || b.status == "provisioning" || b.status == "starting" || b.status == "waking" { n += b.memory } }
+    for b in boxes() { if b.pid > 0 || one_of(b.status, ["provisioning", "starting", "waking", "restarting", "updating"]) { n += b.memory } }
     n
 }

@@ -334,7 +334,7 @@ pub fn labels_of(v: std.json.Value) -> Map<str, str> fails { Fault } {
     if v.is_null() { return out }
     if !v.is_object() || v.len() > 20 { fail no(400, "invalid_labels", "labels must be an object with at most 20 labels.") }
     for m in members(v) {
-        let first = if m.0.len() > 0 { small(m.0[..1]) } else { "" }
+        let first = small(piece(m.0, 0, 1))
         let t = m.1.as_str() ?? fail no(400, "invalid_labels", "The value of the label \"${clip(m.0, 63)}\" must be a string.")
         if !is_word(first, "") || m.0.len() > 63 || !is_word(small(m.0), "._/-") || t.len() > 256 { fail no(400, "invalid_labels", "\"${clip(m.0, 63)}\" is not a valid label. Keys have at most 63 letters, digits, dots, slashes, hyphens or underscores, and values at most 256 bytes.") }
         out.insert(m.0.clone(), t)
@@ -610,9 +610,9 @@ pub fn raise_boat(id: str, from: str, once: bool) needs { World } fails { Fault 
 /// Starts the script of a sandbox in the background. How it ends is looked up later.
 pub fn begin_setup(id: str) needs { World } {
     let .Some(b) = box(id) else { return }
-    let x = boat_of(b)
+    let .Some(x) = b.boat else { return }
     if x.setup != "pending" { return }
-    let r: Result<u64, Fault> = try { begin_apart(b, x.script, BOAT_HOME, "user", [], [])? }
+    let r: Result<u64, Fault> = try { begin_apart(b, "setup-$id", x.script, BOAT_HOME, "user", [], [])? }
     let _ = amend(id, { mut y => if y.boat is .Some(z) {
         let n = z.clone()
         match r {
@@ -634,23 +634,28 @@ pub fn look_at_setup(id: str) needs { World } {
     let .Some(b) = box(id) else { return }
     let x = boat_of(b)
     if x.setup != "running" || b.status != "running" { return }
-    let .Ok(s) = try look_apart(b, x.setup_pid) else { return }
+    let .Ok(s) = try look_apart(b, x.setup_pid, "setup-$id", apart_dir("user")) else { return }
     if s.running { return }
-    let why = if s.code == 0 { "" } else { "exit code ${s.code}: ${clip(tail_of(b, x.setup_pid, true, 2000), 2000)}" }
+    let why = if s.code == 0 { "" } else if !s.known { "It ended together with the machine." } else { "exit code ${s.code}: ${clip(std.text.from_utf8_lossy(part_of(b, "${apart_dir("user")}/setup-$id.err.log", s.err.saturating_sub(2000), 2000)), 2000)}" }
     let _ = amend(id, { mut y => if y.boat is .Some(z) { y.boat = .Some(Boat { setup: if s.code == 0 { "done" } else { "failed" }, setup_error: why.clone(), ..z.clone() }) } })
 }
 
 /// Stops a sandbox: first its own last command, then everything, and then it is saved as it is.
 pub fn archive(id: str) needs { World } fails { Fault } {
     defer Now.free(id)
+    put_away(id)?
+}
+
+/// The same, for who holds it and frees it.
+pub fn put_away(id: str) needs { World } fails { Fault } {
     let .Some(b) = box(id) else { return }
     let x = boat_of(b)
     let forced = if x.stop is .Some(s) { s.forced } else { false }
     if b.pid > 0 && !forced { let _ = try run_in(b, hut.wire.Exec { argv: ["sh", "-c", "[ -x ~/.boat/pre-stop ] && exec timeout 60 ~/.boat/pre-stop"], user: "user", cwd: BOAT_HOME }, [], 65_000, { _k, _d => true }) }
     collect(b)
-    meter(b, now_s())
+    meter(Box { status: "running", ..b.clone() }, now_s())
     settle_down(id)
-    forget(id)
+    forget_memory(id)
     if !x.snapshots { for f in ["system", "data"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () } }
     let now = now_ms()
     let _ = turn(id, "stopped", { mut y => if y.boat is .Some(z) {
@@ -663,11 +668,14 @@ pub fn archive(id: str) needs { World } fails { Fault } {
 
 /// Its time is over.
 pub fn time_is_up(id: str) needs { World } fails { Fault } {
+    if !Now.hold(id, "stop") { return }
+    defer Now.free(id)
+    // Somebody may have given it more time a moment ago.
     let .Some(b) = box(id) else { return }
     let x = boat_of(b)
-    if b.status != "running" || x.until == 0 || x.until > now_ms() || !Now.hold(id, "stop") { return }
+    if b.status != "running" || x.until == 0 || x.until > now_ms() { return }
     let _ = turn(id, "stopping", { mut _y => {} })
-    archive(id)?
+    put_away(id)?
 }
 
 priv fn acted(kind: str, b: Box, more: str) -> str needs { Book, std.sys.Clock } {
@@ -689,7 +697,7 @@ priv fn stop_boat(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
     if b.status == "stopping" { return reply(202, acted("sandbox.stopping", b, "stop")) }
     if b.status != "running" && b.status != "failed" { fail no(409, "sandbox_starting", "The sandbox is still starting.") }
     let force = q.flag("force", "force must be a boolean.")? ?? false
-    hold(b.id, "stop")?
+    let _ = hold_as(b.id, "stop", ["running", "failed"])?
     let s = Stop { id: "stop_${hex_of(8)}", status: "pending", asked: now_ms(), forced: force }
     let now = turn(b.id, "stopping", { mut y => if y.boat is .Some(z) { y.boat = .Some(Boat { stop: .Some(s.clone()), ..z.clone() }) } }) ?? b.clone()
     keep("stops", "${b.id}/${s.id}", s)
@@ -697,42 +705,46 @@ priv fn stop_boat(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
     reply(202, acted("sandbox.stopping", now, "stop"))
 }
 
-priv fn resume_boat(b: Box, q: Wish, w: Who) -> Reply needs { World } fails { Fault } {
+priv fn resume_boat(b0: Box, q: Wish, w: Who) -> Reply needs { World } fails { Fault } {
     let changes = q.has("type") || q.has("environment") || q.has("noEnv") || q.has("env")
-    if b.status == "running" || b.status == "provisioning" || b.status == "starting" {
+    if b0.status == "running" || b0.status == "provisioning" || b0.status == "starting" {
         if changes { fail no(409, "sandbox_running_stop_first", "Stop the sandbox first, and then resume it with the change.") }
-        return reply(202, acted("sandbox.resuming", b, ""))
+        return reply(202, acted("sandbox.resuming", b0, ""))
     }
-    if b.status == "stopping" { fail Fault { detail: "{\"retryable\":true,\"retryAfter\":2}", ..no(409, "sandbox_stopping", "The sandbox is still stopping.") } }
-    let x = boat_of(b)
-    if x.erased { fail no(409, "snapshots_disabled", "This sandbox was made without snapshots, so its disk went when it stopped.") }
-    let y = x.clone()
-    y.ttl = ttl_of(q.v.get_view("ttlSeconds"), x.ttl)?
-    let size = (b.cpu, b.memory, b.disk)
-    if q.text("type", "type must be a string.")? is .Some(t) {
-        let s = size_of_boat(t) ?? fail no(400, "invalid_request", "type must be small, default, large or xlarge.")
-        y.type_ = t
-        size = (std.num.min(s.0, strength().cpus), s.1, std.num.max(s.2, b.disk))
-    }
-    let env: Option<Map<str, str>> = if q.get("env") is .Some(v) { .Some(env_of(v)?) } else { .None }
-    if q.flag("noEnv", "noEnv must be a boolean.")? ?? false { y.no_env = true }
-    if q.text("environment", "environment must be a string.")? is .Some(n) { if environment_for(w.home, .Some(n))? is .Some(e) {
-        y.environment = e.id.clone()
-        y.version = if e.newest() is .Some(v) { v.n } else { 0 }
-    } }
-    hold(b.id, "resume")?
-    let _ = amend(b.id, { mut z =>
-        z.boat = .Some(y.clone())
-        z.cpu = size.0
-        z.memory = size.1
-        z.disk = size.2
-        if env is .Some(e) { z.env = e.clone() }
-    })
-    claim(b.id, "starting", size.1, 0) catch { Fault { status, code, why, detail } => {
+    if b0.status == "stopping" { fail Fault { detail: "{\"retryable\":true,\"retryAfter\":2}", ..no(409, "sandbox_stopping", "The sandbox is still stopping.") } }
+    let b = hold_as(b0.id, "resume", ["stopped", "failed"])?
+    // It is held until its machine runs, unless this goes wrong.
+    try {
+        let x = boat_of(b)
+        if x.erased { fail no(409, "snapshots_disabled", "This sandbox was made without snapshots, so its disk went when it stopped.") }
+        let y = x.clone()
+        y.ttl = ttl_of(q.v.get_view("ttlSeconds"), x.ttl)?
+        y.until = 0
+        let size = (b.cpu, b.memory, b.disk)
+        if q.text("type", "type must be a string.")? is .Some(t) {
+            let s = size_of_boat(t) ?? fail no(400, "invalid_request", "type must be small, default, large or xlarge.")
+            y.type_ = t
+            size = (std.num.min(s.0, strength().cpus), s.1, std.num.max(s.2, b.disk))
+        }
+        let env: Option<Map<str, str>> = if q.get("env") is .Some(v) { .Some(env_of(v)?) } else { .None }
+        if q.flag("noEnv", "noEnv must be a boolean.")? ?? false { y.no_env = true }
+        if q.text("environment", "environment must be a string.")? is .Some(n) { if environment_for(w.home, .Some(n))? is .Some(e) {
+            y.environment = e.id.clone()
+            y.version = if e.newest() is .Some(v) { v.n } else { 0 }
+        } }
+        if y.stop is .Some(s) && s.ended == 0 { y.stop = .Some(Stop { status: "superseded", ended: now_ms(), ..s.clone() }) }
+        claim_as(b.id, "starting", size.1, 0, { mut z =>
+            z.boat = .Some(y.clone())
+            z.cpu = size.0
+            z.memory = size.1
+            z.disk = size.2
+            if env is .Some(e) { z.env = e.clone() }
+        })?
+        meter(b, now_s())
+    } catch { Fault { status, code, why, detail } => {
         Now.free(b.id)
         fail Fault { status, code, why, detail }
     } }
-    if y.stop is .Some(s) && s.ended == 0 { let _ = amend(b.id, { mut z => z.boat = .Some(Boat { stop: .Some(Stop { status: "superseded", ended: now_ms(), ..s.clone() }), ..y.clone() }) }) }
     Work.add("lift ${b.id}")
     reply(202, acted("sandbox.resuming", box(b.id) ?? b, ""))
 }
@@ -767,9 +779,10 @@ priv fn fork_boat(b: Box, q: Wish, w: Who, a: Ask) -> Reply needs { World } fail
         y.policy_ms = now
     }
     c.boat = .Some(y)
-    hold(b.id, "fork")?
     let to = "${Book.home()}/disks/.copy-${c.id}"
-    let r = try copy_disks(b, to)
+    let now_ = hold_as(b.id, "fork", ["running", "stopped"])?
+    c.disk = std.num.max(c.disk, now_.disk)
+    let r = try copy_disks(now_, to)
     Now.free(b.id)
     if r is .Err(e) { fail no(409, "fork_failed", "The disk couldn't be copied: ${e.why}") }
     announce(c.clone()) catch { Fault { status, code, why, detail } => {
@@ -783,6 +796,7 @@ priv fn fork_boat(b: Box, q: Wish, w: Who, a: Ask) -> Reply needs { World } fail
 
 priv fn change_boat(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
     let x = boat_of(b)
+    let timed = false
     let name = q.text("name", "name must be a string.")?
     if name is .Some(n) && n.trim().len() == 0 { fail no(400, "invalid_name", "name can't be empty.") }
     if q.keys().len() == 0 { fail no(400, "no_changes", "Send at least one of name, labels, ttlSeconds and subdomain.") }
@@ -794,21 +808,34 @@ priv fn change_boat(b: Box, q: Wish) -> Reply needs { World } fails { Fault } {
         if !later_only || x.until > 0 && (until == 0 || until > x.until) {
             x.ttl = ttl
             x.until = until
+            timed = true
         }
     }
-    let ports = b.ports.clone()
+    let renamed = false
     if q.text("subdomain", "subdomain must be a string.")? is .Some(s) && s != x.subdomain {
         let parts = s.split("-")
         if s.len() < 3 || s.len() > 40 || !is_word(s, "-") || s.starts_with("-") || s.ends_with("-") || s.contains("--") || s.ends_with("-desktop") || parts.len() > 1 && is_number(parts[parts.len() - 1]) { fail no(400, "invalid_subdomain", "A subdomain has 3 to 40 small letters, digits and single hyphens, and doesn't end in -desktop or a number.") }
         if slug_taken(s, b.id) || box(s) is .Some(_) || s == "api" || s == "sandbox" || s == "boat" || s == "ssh" || s == "www" { fail no(409, "subdomain_taken", "Another sandbox uses this name.") }
         x.subdomain = s.clone()
-        for i in 0..ports.len() { ports[i].host = "$s-${ports[i].port}" }
+        renamed = true
     }
     x.updated_ms = now_ms()
+    // Only what was asked for. Something else may have changed meanwhile.
     let now = amend(b.id, { mut y =>
         if name is .Some(n) { y.name = clip(n, 120) }
-        if y.boat is .Some(z) { y.boat = .Some(Boat { labels: x.labels.clone(), ttl: x.ttl, until: x.until, subdomain: x.subdomain.clone(), updated_ms: x.updated_ms, ..z.clone() }) }
-        y.ports = ports.clone()
+        if y.boat is .Some(z) {
+            let o = z.clone()
+            if q.v.get_view("labels") is .Some(_) { o.labels = x.labels.clone() }
+            if timed {
+                o.ttl = x.ttl
+                // One that doesn't run has no end yet. That comes with its next start.
+                o.until = if y.status == "running" { x.until } else { 0 }
+            }
+            if renamed { o.subdomain = x.subdomain.clone() }
+            o.updated_ms = x.updated_ms
+            y.boat = .Some(o)
+        }
+        if renamed { for i in 0..y.ports.len() { y.ports[i].host = "${x.subdomain}-${y.ports[i].port}" } }
     }) ?? b.clone()
     let j = fine("sandbox.updated")
     j.raw("sandbox", show_boat(now, ""))
@@ -929,12 +956,12 @@ priv fn order_of(b: Box, by: str) -> str {
 
 pub fn page_limit(a: Ask, usual: u64, most: u64) -> u64 fails { Fault } {
     let .Some(t) = a.q("limit") else { return usual }
-    let n = std.num.parse_u64(t) ?? 0
+    let n = amount(t) ?? 0
     if n == 0 || n > most { fail no(400, "invalid_query", "limit must be between 1 and $most.") }
     n
 }
 
-pub fn page_start(a: Ask) -> u64 { let c = a.q("cursor") ?? "" ; if c.starts_with("c") { std.num.parse_u64(c[1..]) ?? 0 } else { 0 } }
+pub fn page_start(a: Ask) -> u64 { let c = a.q("cursor") ?? "" ; if c.starts_with("c") { amount(c[1..]) ?? 0 } else { 0 } }
 
 pub fn page_info(to: u64, all: u64, limit: u64) -> str {
     let j = js()

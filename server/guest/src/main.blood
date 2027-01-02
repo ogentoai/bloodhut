@@ -44,11 +44,8 @@ priv fn watch_over() needs { Sys, std.sys.Fs } {
     while true {
         let now = now_ms()
         if h.again > 0 && now >= h.again && !h.ending { h.begin() }
-        if h.still > 0 && now >= h.still {
-            // Whoever asked to hold still is gone.
-            h.still = 0
-            hold(false, mount_of(h))
-        }
+        // Whoever asked to hold still is gone.
+        if h.still > 0 && now >= h.still { h.move_again() }
         if h.ending && !h.ended && h.until > 0 && now >= h.until && h.first > 0 {
             let _ = Sys.kill(h.first, KILL)
             h.until = now + 2000
@@ -177,6 +174,8 @@ priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
                 let _ = say(conn, 'd', b"")
             }
             'u' => {
+                // Some of this is written to the disks. That would wait until they move again, and nobody could tell them to.
+                if h.still > 0 { fail trouble("The disks hold still for a moment. Try again.") }
                 change(mut h, std.json.decode_bytes<hut.wire.Change>(f.body)?)
                 let _ = say(conn, 'd', b"")
             }
@@ -193,6 +192,7 @@ priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
                     at_ = to
                 }
                 if ok {
+                    let _ = Sys.fcntl(conn, 4, NONBLOCK)
                     h.watchers.push(conn)
                     stays = true
                     let _ = say(conn, 'm', std.bytes.of_str(std.json.encode(figures(mut h))))
@@ -206,11 +206,11 @@ priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
                 let _ = say(conn, 'd', b"")
             }
             'y' => {
-                h.still = 0
-                hold(false, mount_of(h))
+                h.move_again()
                 let _ = say(conn, 'd', b"")
             }
             'q' => {
+                h.move_again()
                 let seconds_ = (std.json.decode_bytes<hut.wire.Hold>(f.body)?).seconds
                 h.ending = true
                 h.again = 0
@@ -224,6 +224,13 @@ priv fn receive(conn: i32, mut h: Home) needs { Sys, std.sys.Fs } {
                 } else { h.ended = true }
                 h.asked = conn
                 stays = true
+            }
+            // There may be a lot to write, and everybody else has to be helped meanwhile.
+            'k' => if Sys.fork() == 0 {
+                Sys.sync()
+                let _ = say(conn, 'd', b"")
+                part(conn)
+                Sys.exit(0)
             }
             'r' => if Sys.fork() == 0 {
                 let ok = grow_to(mount_of(h), std.num.parse_u64(std.text.from_utf8_lossy(f.body)) ?? 0)
@@ -286,10 +293,11 @@ priv fn set_clock(now_us: u64) needs { Sys } {
 }
 
 priv fn change(mut h: Home, c_: hut.wire.Change) needs { Sys } {
+    if c_.now_us > 0 { set_clock(c_.now_us) }
     let .Some(g) = h.go.clone() else { return }
     if c_.env is .Some(e) { g.env = e.clone() }
     if c_.ssh is .Some(k) { g.ssh = k.clone() }
-    if c_.name.len() > 0 {
+    if c_.name.len() > 0 && c_.name != g.name {
         g.name = c_.name.clone()
         name_it(g.name)
     }
@@ -297,7 +305,11 @@ priv fn change(mut h: Home, c_: hut.wire.Change) needs { Sys } {
         g.dns = d.clone()
         resolve(d, false)
     }
-    let_in(g.ssh, "", environment(g, Person {}, []))
+    if c_.ca is .Some(x) && x != g.ca {
+        g.ca = x.clone()
+        trust(x)
+    }
+    let_in(g.ssh, c_.ssh_key ?? "", environment(g, Person {}, []))
     h.go = .Some(g)
 }
 

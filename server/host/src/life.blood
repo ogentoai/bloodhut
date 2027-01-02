@@ -31,7 +31,7 @@ pub fn room_for(memory: u64, already: u64) needs { Book, std.sys.Fs } fails { Fa
 /// Looks how full the disk of this server is.
 pub fn look_at_space() needs { World } {
     let w = (shell("df -BG --output=avail,size ${sh(Book.home())} | tail -n 1 | tr -d G") ?? "").trim().split(" ")
-    let n: Vec<u64> = [std.num.parse_u64(x) ?? 0 for x in w if x.len() > 0]
+    let n: Vec<u64> = [amount(x) ?? 0 for x in w if x.len() > 0]
     if n.len() == 2 { Now.note_space(n[0], n[1]) }
 }
 
@@ -51,7 +51,7 @@ pub fn blank(gb: u64, to: str) needs { Book, Os, std.sys.Fs, std.sys.Process, st
     if !(std.sys.Fs.exists(at) ?? false) {
         let new = "$at.${hex_of(4)}"
         // The mark tells the agent that nobody owns it yet.
-        let _ = shell("set -e; mkdir -p ${sh(dir)} ${sh("$new.d")}; touch ${sh("$new.d")}/.hut-new; truncate -s ${gb}G ${sh(new)}; mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 -d ${sh("$new.d")} ${sh(new)}; mv ${sh(new)} ${sh(at)}; rm -rf ${sh("$new.d")}")?
+        let _ = shell("set -e; mkdir -p ${sh(dir)} ${sh("$new.d")}; touch ${sh("$new.d")}/.hut-new; truncate -s ${gb}G ${sh(new)}; mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 -d ${sh("$new.d")} ${sh(new)}; sync ${sh(new)}; mv ${sh(new)} ${sh(at)}; rm -rf ${sh("$new.d")}")?
     }
     clone_file(at, to)?
 }
@@ -109,19 +109,33 @@ priv fn last_words(jail: str) -> str needs { Book, Os, std.sys.Fs } {
 /// Gives a sandbox a machine and begins its program. Its disks are where they belong. Whoever calls this holds the sandbox.
 pub fn rise(id: str) needs { World } fails { Fault } {
     let .Some(b) = box(id) else { fail fault(404, "not_found", "Instance not found.") }
-    try { begin_machine(b, .None)? } catch { Silent { why } => {
-        let words = if box(id) is .Some(x) && x.jail.len() > 0 { last_words(x.jail) } else { "" }
-        drop_machine(id)
-        fail Fault { status: 502, code: "provisioning_failed", why: "The machine didn't start: $why", detail: words }
-    } }
+    let seed = seed_at(b.cpu, b.memory)
+    let from = if std.sys.Fs.exists("$seed/state") ?? false { seed.clone() } else { "" }
+    while true {
+        try {
+            begin_machine(b, from, false)?
+            if from.len() == 0 && seed.len() == 0 { note("The saved machine of ${b.cpu} processors and ${b.memory} GB was of no use, and is made again.") }
+            return
+        } catch { Silent { why } => {
+            let words = if box(id) is .Some(x) && x.jail.len() > 0 { last_words(x.jail) } else { "" }
+            drop_machine(id)
+            if from.len() == 0 { fail Fault { status: 502, code: "provisioning_failed", why: "The machine didn't start: $why", detail: words } }
+            // Most begin from a machine that was saved right after its start. If that one is no good, everybody would fail.
+            note("$id: it couldn't begin from the saved machine, so now it boots: $why $words")
+            from = ""
+            std.sys.Fs.remove_tree(seed) ?? ()
+            seed = ""
+        } }
+    }
 }
 
-/// `memory` is a folder with the saved memory of a machine, if it should go on from there.
-priv fn begin_machine(b: Box, memory: Option<str>) needs { World } fails { Silent } {
+/// `from` is a folder with the saved memory of a machine: that of this sandbox, or else of one that only just began. Without it the
+/// machine boots.
+priv fn begin_machine(b: Box, from: str, own_: bool) needs { World } fails { Silent } {
     let home = Book.home()
     let at = disks_of(b.id)
     // Whoever slept goes on with what they had, also if there is something newer by now.
-    let mark = if memory is .Some(_) && b.kit.len() > 0 { b.kit.clone() } else { kit_now() }
+    let mark = if own_ && b.kit.len() > 0 { b.kit.clone() } else { kit_now() }
     let kit = kit_at(mark)
     if !(std.sys.Fs.exists("$kit/tools") ?? false) { fail silent("It slept with another version of this server, and that one is gone.") }
     let slot = Nets.take()?
@@ -136,33 +150,59 @@ priv fn begin_machine(b: Box, memory: Option<str>) needs { World } fails { Silen
     connect(b, slot, false)?
     let disks: Vec<(str, str)> = [("$kit/tools", "tools"), ("$at/system", "system"), ("$at/data", "data")]
     let start = Start { kit: kit.clone(), jail: jail.clone(), slot, cpu: b.cpu, memory_mb: b.memory * 1024, files: disks, writes: ["system", "data"] }
-    let seed = seed_at(b.cpu, b.memory)
-    let from = memory ?? (if std.sys.Fs.exists("$seed/state") ?? false { seed.clone() } else { "" })
     let pid: u64 = 0
     if from.len() > 0 {
         start.files.push(("$from/memory", "memory"))
         start.files.push(("$from/state", "state"))
         pid = launch(start)?
+        let _ = amend(b.id, { mut x => x.pid = pid })
         load(home, jail)?
-        if memory is .None { look_again(home, jail)? }
+        if own_ {
+            // From the next moment on its disks change, and then this memory doesn't belong to them any more. The machine has the files
+            // under names of its own.
+            let _ = amend(b.id, { mut x => x.dozes = false })
+            drop_memory(b.id)
+        } else { look_again(home, jail)? }
         go_on(home, jail)?
     } else {
         start.files.push(("$kit/kernel", "kernel"))
         start.files.push(("$kit/agent", "agent"))
         pid = boot(start)?
     }
-    let _ = amend(b.id, { mut x => x.pid = pid })
+    let _ = amend(b.id, { mut x =>
+        x.pid = pid
+        if !own_ { x.booted = x.runs }
+    })
     let talk = talk_of(home, jail)
     wait_for_agent(talk, jail, pid)?
-    if memory is .Some(_) {
-        let _ = answer_to_json(talk, 't', hut.wire.Now { now_us: (std.sys.Clock.wall().ns / 1000).to_u64() }, 20_000)?
+    if own_ {
+        // While it slept, somebody may have changed its keys, its name or its variables.
+        greet_again(box(b.id) ?? b)?
     } else {
         let _ = answer_to_json(talk, 'g', go_for(b), 60_000)?
         let _ = amend(b.id, { mut x => x.fresh = false })
     }
 }
 
-priv fn wait_for_agent(talk: str, jail: str, pid: u64) needs { World } fails { Silent } {
+/// Tells a machine that runs what it was told at its start, and what time it is.
+pub fn greet_again(b: Box) needs { World } fails { Silent } {
+    let g = go_for(b)
+    tell_change(b, hut.wire.Change { now_us: g.now_us, name: g.name.clone(), env: .Some(g.env.clone()), ssh: .Some(g.ssh.clone()), ssh_key: .Some(g.ssh_key.clone()), ca: if g.ca.len() > 0 { .Some(g.ca.clone()) } else { .None } })?
+}
+
+/// Tells a machine what changed. While its disks hold still for a copy, it has to wait.
+pub fn tell_change(b: Box, c: hut.wire.Change) needs { World } fails { Silent } {
+    let until = now_ms() + 30_000
+    while true {
+        try {
+            let _ = answer_to_json(talk_of(Book.home(), b.jail), 'u', c, 20_000)?
+            return
+        } catch { Silent { why } => if !why.contains("hold still") || now_ms() > until { fail silent(why) } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+pub fn wait_for_agent(talk: str, jail: str, pid: u64) needs { World } fails { Silent } {
     let until = now_ms() + 30_000
     while true {
         let r = try answer_to(talk, 'h', [], 5_000)
@@ -188,31 +228,53 @@ pub fn drop_machine(id: str) needs { World } {
     })
 }
 
-/// Ends the program of a sandbox in peace, and then its machine.
+/// Ends the program of a sandbox in peace, and then its machine. The program gets ten seconds, and then everything that is still on its way
+/// to the disks gets the time that it needs.
 pub fn settle_down(id: str) needs { World } {
     let .Some(b) = box(id) else { return }
-    if b.pid > 0 { let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'q', hut.wire.Hold { seconds: 10 }, 20_000) }
+    if b.pid > 0 && lives(b.jail, b.pid) { let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'q', hut.wire.Hold { seconds: 10 }, 180_000) }
     drop_machine(id)
 }
 
 /// Saves the memory of a machine that stands still, as `saved` in its jail. Firecracker only writes what changed since it did this the
-/// last time. So that goes over a copy of what was saved then, or of what the machine began with.
+/// last time. So that goes over a copy of what was saved then, or of what the machine began with. If the last time went wrong, nobody
+/// knows what that time has, and everything is written.
 priv fn save_over(b: Box) needs { World } fails { Silent } {
     let root = jail_of(Book.home(), b.jail)
-    for from in ["saved", "memory"] {
+    let mark = "${disks_of(b.id)}/saving"
+    let whole = std.sys.Fs.exists(mark) ?? false
+    std.sys.Fs.write(mark, []) ?? fail silent("There is no room for its memory.")
+    std.sys.Fs.remove("$root/new-memory") ?? ()
+    if !whole { for from in ["saved", "memory"] {
         if !(std.sys.Fs.exists("$root/$from") ?? false) { continue }
         clone_for("$root/$from", "$root/new-memory", user_of(b.slot))?
         break
-    }
-    save(Book.home(), b.jail)?
+    } }
+    save(Book.home(), b.jail, whole)?
     std.sys.Fs.rename("$root/new-memory", "$root/saved") ?? fail silent("The memory can't be kept.")
+    std.sys.Fs.remove(mark) ?? ()
 }
+
+/// Lets a machine run again that stood still. One that can't is ended, and then begins again by itself.
+pub fn let_run(b: Box) needs { World } {
+    for _ in 0..3u64 {
+        if (try go_on(Book.home(), b.jail)) is .Ok(_) { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    note("${b.id}: its machine stood still for a moment, and can't go on.")
+    if lives(b.jail, b.pid) { std.sys.Process.kill(b.pid, 9) ?? () }
+}
+
+/// What a machine still has in its memory for its disks goes there. With a lot of it that takes too long to wait for.
+priv fn bring_to_disk(b: Box) needs { World } { let _ = try answer_to(talk_of(Book.home(), b.jail), 'k', [], 10_000) }
 
 /// Saves the memory of a sandbox and lets go of its machine. Gives what it said if that didn't work, and then it runs on.
 pub fn doze(id: str) needs { World } fails { Silent } {
     let .Some(b) = box(id) else { fail silent("It is gone.") }
     let home = Book.home()
     let root = jail_of(home, b.jail)
+    // If its memory is ever lost, at least its disks have everything.
+    bring_to_disk(b)
     stand_still(home, b.jail)?
     try {
         save_over(b)?
@@ -220,14 +282,16 @@ pub fn doze(id: str) needs { World } fails { Silent } {
         take_out("$root/new-state", "$at/state")?
         take_out("$root/saved", "$at/memory")?
     } catch { Silent { why } => {
-        let _ = try go_on(home, b.jail)
+        drop_memory(id)
+        let_run(b)
         fail silent(why)
     } }
-    drop_machine(id)
+    // Only now it may be used. What comes after this can also be done by the next start of this server.
     let _ = amend(id, { mut x =>
         x.dozes = true
         x.kept = false
     })
+    drop_machine(id)
 }
 
 /// Sees to it that what sleeps is really on the disk, one after the other. Linux does that by itself as well, but doesn't say when.
@@ -252,33 +316,36 @@ pub fn keep_asleep() needs { World } {
     }
 }
 
+priv fn drop_memory(id: str) needs { Book, std.sys.Fs } { for f in ["memory", "state"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () } }
+
+/// The memory of a sandbox isn't wanted any more.
 pub fn forget_memory(id: str) needs { World } {
-    for f in ["memory", "state"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () }
     let _ = amend(id, { mut x => x.dozes = false })
+    drop_memory(id)
 }
 
 /// Wakes a sandbox with its memory. If that is of no use any more, it begins fresh from its disks, and says so.
 pub fn rouse(id: str) needs { World } fails { Fault } {
     let .Some(b) = box(id) else { fail fault(404, "not_found", "Instance not found.") }
     let why = ""
-    if b.dozes {
+    if b.dozes && !(std.sys.Fs.exists("${kit_at(b.kit)}/tools") ?? false) { why = "It slept with another version of this server, and that one is gone." } else if b.dozes {
         try {
-            begin_machine(b, .Some(disks_of(id)))?
-            // The machine has the files under names of its own now.
-            for f in ["memory", "state"] { std.sys.Fs.remove("${disks_of(id)}/$f") ?? () }
-            let _ = amend(id, { mut x =>
-                x.dozes = false
-                x.reason = .None
-            })
+            begin_machine(b, disks_of(id), true)?
+            let _ = amend(id, { mut x => x.reason = .None })
             return
         } catch { Silent { why: w } => {
             why = w
-            note("${id}: its memory can't be used: $w ${last_words((box(id) ?? b).jail)}")
+            let now = box(id) ?? b
+            let words = last_words(now.jail)
             drop_machine(id)
+            // No process got as far as its memory, so there is nothing wrong with that. It sleeps on, and can be asked again.
+            if now.dozes && now.pid == 0 { fail fault(503, "wake_failed", "The instance can't wake right now: $why") }
+            note("$id: its memory can't be used: $why $words")
         } }
     }
     forget_memory(id)
     rise(id)?
+    if why.len() == 0 { return }
     let now = now_s()
     let _ = amend(id, { mut x => x.reason = .Some(Reason { code: "memory_not_restored", message: "The memory from before the sleep could not be restored, so the instance booted fresh. Its files are kept.", detail: why.clone(), operation: "wake", at: now }) })
 }
@@ -289,7 +356,11 @@ pub fn copy_disks(b: Box, to: str) needs { World } fails { Silent } {
     let at = disks_of(b.id)
     std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for a copy.")
     let talk = talk_of(Book.home(), b.jail)
-    if b.pid > 0 { let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 30 }, 40_000)? }
+    if b.pid > 0 {
+        // Most of it is written while everything goes on, so that it only holds still for a moment.
+        bring_to_disk(b)
+        let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 30 }, 40_000)?
+    }
     let r: Result<(), Silent> = try {
         clone_file("$at/system", "$to/system")?
         clone_file("$at/data", "$to/data")?
@@ -298,13 +369,14 @@ pub fn copy_disks(b: Box, to: str) needs { World } fails { Silent } {
     r?
 }
 
-/// Copies a running machine with its memory. It stands still meanwhile.
+/// Copies a running machine with its memory. It stands still meanwhile, and then goes on as if nothing happened.
 pub fn copy_alive(b: Box, to: str) needs { World } fails { Silent } {
     if is_full() { fail silent(DISK_FULL) }
     let home = Book.home()
     let root = jail_of(home, b.jail)
     let at = disks_of(b.id)
     std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for a copy.")
+    bring_to_disk(b)
     stand_still(home, b.jail)?
     let r: Result<(), Silent> = try {
         save_over(b)?
@@ -313,7 +385,7 @@ pub fn copy_alive(b: Box, to: str) needs { World } fails { Silent } {
         clone_file("$root/saved", "$to/memory")?
         take_out("$root/new-state", "$to/state")?
     }
-    let _ = try go_on(home, b.jail)
+    let_run(b)
     r?
 }
 
@@ -337,14 +409,14 @@ pub fn plant(cpu: u64, memory: u64) needs { World } fails { Silent } {
         // What Linux still does by itself after its start is done by then.
         std.sys.Clock.sleep(std.time.millis(700))
         stand_still(home, jail)?
-        save(home, jail)?
+        save(home, jail, false)?
         let root = jail_of(home, jail)
         for f in ["memory", "state"] {
             take_out("$root/new-$f", "$dir/$f")?
             let _ = own("$dir/$f", 0)
         }
         // Every machine reads these, and none may change them.
-        let _ = shell("chmod 444 ${sh(dir)}/memory ${sh(dir)}/state; rm -f ${sh(dir)}/system ${sh(dir)}/data; rm -rf ${sh(to)}; mv ${sh(dir)} ${sh(to)}")?
+        let _ = shell("chmod 444 ${sh(dir)}/memory ${sh(dir)}/state; rm -f ${sh(dir)}/system ${sh(dir)}/data; sync ${sh(dir)}/memory ${sh(dir)}/state; rm -rf ${sh(to)}; mv ${sh(dir)} ${sh(to)}")?
     }
     let words = if r is .Err(_) { last_words(jail) } else { "" }
     end_process(jail, pid)

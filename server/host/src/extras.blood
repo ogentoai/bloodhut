@@ -61,7 +61,7 @@ pub fn read_ssh_key(home: str, line: str, name: str) -> Option<SshKey> needs { s
 /// Every sandbox that is awake learns who may come in now.
 pub fn pass_on_keys(home: str) needs { World } {
     let keys = keys_for(home)
-    for b in boxes() { if b.home == home && b.boat is .None && b.pid > 0 && b.status == "running" { let _ = try answer_to_json(talk_of(Book.home(), b.jail), 'u', hut.wire.Change { ssh: .Some(keys.clone()) }, 10_000) } }
+    for b in boxes() { if b.home == home && b.boat is .None && b.pid > 0 && b.status == "running" { let _ = try tell_change(b, hut.wire.Change { ssh: .Some(keys.clone()) }) } }
 }
 
 @derive(std.Json)
@@ -195,7 +195,7 @@ pub fn domains(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails { Fau
     if n == 3 && a.method == "GET" { return reply(200, show_domain(d)) }
     if n == 3 && a.method == "DELETE" {
         Book.drop("domains", d.name)
-        if d.certified > 0 { Book.put("gone", d.name, "") }
+        if d.certified > 0 { Book.put("gone", d.name, "1") }
         return reply(200, "{\"domain\":\"${d.name}\",\"deleted\":true}")
     }
     if n == 4 && a.parts[3] == "verify" && a.method == "POST" {
@@ -250,11 +250,14 @@ pub fn usage(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
     let now = now_s()
     let to = a.q("to") ?? day_of(now)
     let from = a.q("from") ?? day_of(now.saturating_sub(29 * 86_400))
-    if from.len() != 10 || to.len() != 10 || from > to { fail bad("from and to must be dates like 2027-01-31.") }
+    for d in [from.clone(), to.clone()] { if d.len() != 10 || day_of(from_day(d)) != d { fail bad("from and to must be dates like 2027-01-31.") } }
+    if from > to { fail bad("from must not be after to.") }
+    if from_day(to) - from_day(from) > 366 * 86_400 { fail bad("The range may cover at most a year.") }
     // What is going on right now hasn't been written down yet.
     let lines: Vec<str> = []
     for f in std.sys.Fs.list("${Book.home()}/usage") ?? [] {
-        if f.name[..7] < from[..7] || f.name[..7] > to[..7] { continue }
+        let month = piece(f.name, 0, 7)
+        if month < piece(from, 0, 7) || month > piece(to, 0, 7) { continue }
         for x in (std.sys.Fs.read_text("${Book.home()}/usage/${f.name}") ?? "").split("\n") { if x.len() > 2 { lines.push(x.clone()) } }
     }
     for b in boxes() {
@@ -262,7 +265,7 @@ pub fn usage(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
         let j = js()
         j.s("home", b.home)
         j.s("id", b.id)
-        j.n("from", std.num.max(b.since, b.created))
+        j.n("from", std.num.max(b.metered, b.created))
         j.n("to", now)
         j.b("awake", b.status == "running")
         j.n("cpu", b.cpu)
@@ -303,7 +306,6 @@ pub fn usage(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
         all.add(u)
         rows.push(show_used(u, .Some(day_of(d)), ""))
         d += 86_400
-        if rows.len() > 400 { break }
     }
     let boxes_: Vec<str> = []
     each.for_each({ id, u => boxes_.push(show_used(u, .None, id)) })
@@ -313,7 +315,7 @@ pub fn usage(a: Ask, w: Who) -> Reply needs { World } fails { Fault } {
     reply(200, "{\"from\":\"$from\",\"to\":\"$to\",\"total_micros\":$sum,\"by_integration\":{\"compute\":{\"cost_micros\":$sum,\"cpu_micros\":${price(all.cpu, 1, 2_000_000)},\"memory_micros\":${price(all.memory, 1, 1_750_000)},\"disk_micros\":${price(all.disk, 1, 80_000)},\"awake_minutes\":${all.awake / 60}},\"llm\":{\"cost_micros\":0,\"calls\":0,\"input_tokens\":0,\"output_tokens\":0},\"brave\":{\"cost_micros\":0},\"composio\":{\"cost_micros\":0},\"perflo\":{\"cost_micros\":0}},\"by_model\":[],\"days\":${list(rows)},\"instances\":${list(boxes_)}}")
 }
 
-pub fn from_day(s: str) -> u64 { if (try std.time.parse_date(s)) is .Ok(d) { (std.time.days_from_civil(d) * 86_400).to_u64() } else { 0 } }
+pub fn from_day(s: str) -> u64 { if (try std.time.parse_date(s)) is .Ok(d) { (std.num.clamp(std.time.days_from_civil(d), 0, (LAST / 86_400).to_i64()) * 86_400).to_u64() } else { 0 } }
 
 priv fn show_used(u: Used, day: Option<str>, id: str) -> str {
     let j = js()
@@ -351,7 +353,8 @@ pub fn backups_of(id: str) -> Vec<str> needs { Book } {
 }
 
 /// Copies the disks of a sandbox aside. Seven by ourselves, one for each night, and one that people ask for.
-pub fn back_up(b: Box, by_itself: bool) -> str needs { World } fails { Fault } {
+pub fn back_up(b0: Box, by_itself: bool) -> str needs { World } fails { Fault } {
+    let b = b0.clone()
     let kind = if by_itself { "automatic" } else { "manual" }
     let old: Vec<Backup> = [x.clone() for x in every<Backup>("backups") if x.box == b.id && x.kind == kind]
     old.sort_by({ x, y => x.created.cmp(y.created) })
@@ -360,7 +363,7 @@ pub fn back_up(b: Box, by_itself: bool) -> str needs { World } fails { Fault } {
     if !by_itself && old.len() > 0 && old[old.len() - 1].created + 900 > now {
         fail fault(429, "rate_limited", "One on-demand backup per instance every 15 minutes. Retry in ${old[old.len() - 1].created + 900 - now} seconds.")
     }
-    hold(b.id, "backup")?
+    b = hold_as(b.id, "backup", ["running", "stopped", "sleeping"])?
     defer Now.free(b.id)
     let id = hex_of(10)
     let to = "${Book.home()}/backups/${b.id}/$id"
@@ -379,10 +382,11 @@ pub fn back_up(b: Box, by_itself: bool) -> str needs { World } fails { Fault } {
     show_backup(k)
 }
 
-pub fn restore(b: Box, backup: str) needs { World } fails { Fault } {
+pub fn restore(b0: Box, backup: str) needs { World } fails { Fault } {
+    let b = b0.clone()
     let k = find<Backup>("backups", "${b.id}/$backup") ?? fail fault(404, "not_found", "Backup not found.")
     if b.status != "running" && b.status != "stopped" { fail bad("Only running or stopped instances can be restored. Wake or start it first.") }
-    hold(b.id, "restore")?
+    b = hold_as(b.id, "restore", ["running", "stopped"])?
     defer Now.free(b.id)
     let id = b.id.clone()
     let _ = turn(id, "updating", { mut x => x.reason = .None })

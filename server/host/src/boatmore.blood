@@ -258,7 +258,7 @@ priv fn environments(mut l: Line, a: Ask, w: Who) -> Reply needs { World } fails
             }) ?? continue
             if done.pid > 0 {
                 live += 1
-                let _ = try answer_to_json(talk_of(Book.home(), done.jail), 'u', hut.wire.Change { env: .Some(env_for(done)) }, 10_000)
+                let _ = try tell_change(done, hut.wire.Change { env: .Some(env_for(done)) })
                 let _ = try connect(done, done.slot, true)
                 dress(done.id)
             } else { still_ += 1 }
@@ -380,7 +380,7 @@ priv fn saved_snapshots(mut l: Line, a: Ask, w: Who, word: str) -> Reply needs {
         let x = boat_of(b)
         if !x.snapshots { fail no(409, "snapshots_disabled", "This sandbox was made without snapshots.") }
         if b.status != "running" && b.status != "stopped" { fail no(409, "sandbox_starting", "The sandbox is busy. Try again in a moment.") }
-        hold(b.id, "snapshot") catch { Fault { why, .. } => fail Fault { detail: "{\"retryable\":true,\"retryAfter\":2}", ..no(409, "sandbox_busy", why) } }
+        b = hold_as(b.id, "snapshot", ["running", "stopped"]) catch { Fault { why, .. } => fail Fault { detail: "{\"retryable\":true,\"retryAfter\":2}", ..no(409, "sandbox_busy", why) } }
         defer Now.free(b.id)
         let disk = "${w.home}/snap_${hex_of(10)}"
         let to = image_at(disk)
@@ -475,7 +475,7 @@ pub fn boat_about(mut l: Line, a: Ask, w: Who, b: Box) -> Reply needs { World } 
         }
         "DELETE ports" => if n == 6 {
             may_do(w, "host")?
-            let want = std.num.parse_u64(a.parts[5]) ?? 0
+            let want = amount(a.parts[5]) ?? 0
             let there = false
             for p in b.ports { if p.port == want { there = true } }
             if !there { fail no(404, "port_not_hosted", "Port ${clip(a.parts[5], 10)} is not hosted.") }
@@ -522,7 +522,7 @@ pub fn boat_about(mut l: Line, a: Ask, w: Who, b: Box) -> Reply needs { World } 
                 o.keys.push(k.line.clone())
                 z.boat = .Some(o)
             } }) ?? b.clone()
-            answer_to_json(talk_of(Book.home(), done.jail), 'u', hut.wire.Change { ssh: .Some("${std.text.join(boat_of(done).keys, "\n")}\n") }, 10_000) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
+            tell_change(done, hut.wire.Change { ssh: .Some("${std.text.join(boat_of(done).keys, "\n")}\n") }) catch { Silent { why } => fail no(504, "sandbox_unresponsive", why) }
             let f = "/tmp/hut-${hex_of(8)}"
             let public = (shell("umask 077; cat > $f <<'END'\n${b.ssh_key}\nEND\n${sh("${Book.set().kit}/ssh-keygen")} -y -f $f; rm -f $f") ?? "").trim()
             // The door for it opens within a moment.
@@ -594,8 +594,10 @@ pub fn boat_about(mut l: Line, a: Ask, w: Who, b: Box) -> Reply needs { World } 
 /// A moment as people write it: in ISO 8601, or in seconds since 1970.
 pub fn moment(t: Option<str>, usual: u64) -> u64 fails { Fault } {
     let .Some(s) = t else { return usual }
-    if is_number(s) { return (std.num.parse_u64(s) ?? 0) * 1000 }
-    let r = std.time.parse_rfc3339(s) ?? fail no(400, "invalid_time", "\"${clip(s, 40)}\" is not a time in ISO 8601.")
+    let wrong = no(400, "invalid_time", "\"${clip(s, 40)}\" is not a time in ISO 8601, or in seconds since 1970.")
+    if amount(s) is .Some(n) { if n > LAST { fail wrong } else { return n * 1000 } }
+    let r = std.time.parse_rfc3339(s) ?? fail wrong
+    if r.ns < 0 { fail wrong }
     (r.ns / 1_000_000).to_u64()
 }
 
@@ -1007,8 +1009,8 @@ priv fn keys_of(w: Who) -> Vec<Key> needs { Book } {
 priv fn lasting(t: str) -> u64 fails { Fault } {
     if t == "never" { return 0 }
     let unit: u64 = if t.ends_with("d") { 86_400 } else if t.ends_with("h") { 3600 } else if t.ends_with("m") { 60 } else { 1 }
-    let n = std.num.parse_u64(if unit > 1 { t[..t.len() - 1].clone() } else { t.clone() }) ?? 0
-    if n == 0 || n * unit > 365 * 86_400 { fail no(400, "invalid_ttl", "ttl is written as 30d, 24h or a number of seconds, up to 365d, or never.") }
+    let n = amount(if unit > 1 { t[..t.len() - 1].clone() } else { t.clone() }) ?? 0
+    if n == 0 || n > 365 * 86_400 / unit { fail no(400, "invalid_ttl", "ttl is written as 30d, 24h or a number of seconds, up to 365d, or never.") }
     n * unit
 }
 

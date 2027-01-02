@@ -448,14 +448,19 @@ priv fn instance(mut l: Line, a: Ask, w: Who, id: str) -> Reply needs { World, N
                     if q.says("name") { x.name = copy.name.clone() }
                     if q.says("metadata") { x.metadata = copy.metadata.clone() }
                     if q.says("env") { x.env = copy.env.clone() }
-                    x.auto_sleep = copy.auto_sleep
-                    x.auto_wake = copy.auto_wake
-                    x.idle = copy.idle
-                    x.auto_delete = copy.auto_delete
+                    // Only what was asked for. Something else may have changed meanwhile.
+                    if q.says("auto_sleep") { x.auto_sleep = copy.auto_sleep }
+                    if q.says("auto_wake") { x.auto_wake = copy.auto_wake }
+                    if q.says("idle_timeout_seconds") { x.idle = copy.idle }
+                    if q.says("auto_delete_seconds") { x.auto_delete = copy.auto_delete }
                     if q.says("network") { x.network = copy.network.clone() }
                     if q.says("region") { x.place = "us" }
                 }) ?? fail fault(404, "not_found", "Instance not found.")
-                if q.says("network") && done.pid > 0 { connect(done, done.slot, true) catch { Silent { why } => fail fault(503, "try_again", "The policy is saved and reaches the instance within two minutes: $why") } }
+                if q.says("network") && done.pid > 0 {
+                    connect(done, done.slot, true) catch { Silent { why } => fail fault(503, "try_again", "The policy is saved and reaches the instance within two minutes: $why") }
+                    // Sites with a key show a certificate of ours, and programs in there have to trust it.
+                    if done.network.rules.len() > b.network.rules.len() && done.status == "running" { let _ = try greet_again(done) }
+                }
                 return reply(200, show(box(id) ?? done))
             }
             _ => return Reply { status: 405, kind: "text/plain", body: [] }
@@ -554,7 +559,7 @@ priv fn instance(mut l: Line, a: Ask, w: Who, id: str) -> Reply needs { World, N
         return reply(200, "{\"revoked\":true}")
     }
     if n == 5 && deed == "public-ports" && m == "DELETE" {
-        let want = std.num.parse_u64(a.parts[4]) ?? 0
+        let want = amount(a.parts[4]) ?? 0
         let there = false
         for p in b.ports { if p.port == want && p.token.len() == 0 { there = true } }
         if !there { fail fault(404, "not_found", "No public URL exists for that port.") }
@@ -593,7 +598,8 @@ priv fn exec(b: Box, body: [u8]) -> Reply needs { World, Names } fails { Fault }
     }
     let r = exec_now(b, command, root, apart) catch { Fault { status, code, why: w, detail } => {
         let f = Fault { status, code, why: w, detail }
-        if name.len() > 0 { Names.end(key, 0, "") }
+        // Nobody knows if it ran, so who sends it again wants it to.
+        if name.len() > 0 { Names.drop(key) }
         fail f
     } }
     if name.len() > 0 { Names.end(key, r.status, std.text.from_utf8_lossy(r.body)) }
@@ -626,7 +632,7 @@ priv fn exec_now(b: Box, command: str, root: bool, apart: bool) -> Reply needs {
 priv fn logs(b: Box, a: Ask) -> str needs { World } fails { Fault } {
     let tail: u64 = 500
     if a.q("tail") is .Some(t) {
-        let n = std.num.parse_u64(t) ?? 0
+        let n = amount(t) ?? 0
         if n == 0 { fail bad("tail must be a positive integer (max 2000).") }
         tail = std.num.min(n, 2000)
     }
@@ -674,7 +680,7 @@ pub fn log_of(id: str) -> str needs { Book, std.sys.Fs } {
 priv fn metrics(b: Box, a: Ask) -> str needs { World } fails { Fault } {
     let hours: u64 = 24
     if a.q("hours") is .Some(t) {
-        hours = std.num.parse_u64(t) ?? 0
+        hours = amount(t) ?? 0
         if hours == 0 || hours > 336 { fail bad("hours must be an integer between 1 and 336.") }
     }
     let step = std.num.max(hours * 3600 / 360 / 60, 1) * 60
@@ -701,8 +707,9 @@ priv fn metrics(b: Box, a: Ask) -> str needs { World } fails { Fault } {
 pub fn pad3(n: u64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
 
 /// A copy of a sandbox, with disks of its own.
-priv fn fork_box(b: Box, q: Wish) -> Box needs { World } fails { Fault } {
-    if b.status != "running" && b.status != "stopped" && b.status != "sleeping" { fail bad("Only running, stopped, or sleeping instances can be forked.") }
+priv fn fork_box(b0: Box, q: Wish) -> Box needs { World } fails { Fault } {
+    if b0.status != "running" && b0.status != "stopped" && b0.status != "sleeping" { fail bad("Only running, stopped, or sleeping instances can be forked.") }
+    let b = b0.clone()
     let alive = q.text("mode", "mode must be \"filesystem\" or \"full\".")? ?? "filesystem"
     if alive != "filesystem" && alive != "full" { fail bad("mode must be \"filesystem\" or \"full\".") }
     let c = b.clone()
@@ -723,8 +730,9 @@ priv fn fork_box(b: Box, q: Wish) -> Box needs { World } fails { Fault } {
         c.disk = b.disk
     }
     labels(mut c, Wish { v: without(q.v, ["network", "env"]) })?
-    hold(b.id, "fork")?
+    b = hold_as(b.id, "fork", ["running", "stopped", "sleeping"])?
     defer Now.free(b.id)
+    c.disk = std.num.max(c.disk, b.disk)
     let from = "${Book.home()}/disks/.copy-${c.id}"
     defer std.sys.Fs.remove_tree(from) ?? ()
     c.dozes = alive == "full" && b.status == "running" && c.cpu == b.cpu && c.memory == b.memory && c.disk == b.disk
@@ -755,8 +763,8 @@ priv fn snapshot(b: Box, q: Wish) -> str needs { World } fails { Fault } {
 pub fn template_name(s: str) -> bool { s.len() >= 2 && s.len() <= 63 && is_word(s, "-") && s.byte(0) >= 'a' && s.byte(0) <= 'z' && !s.starts_with("agent37-") }
 
 /// Saves a sandbox as the next version of a template.
-pub fn save_as(b: Box, home: str, name: str, about: Option<str>, alive: bool) -> Template needs { World } fails { Fault } {
-    hold(b.id, "snapshot")?
+pub fn save_as(b0: Box, home: str, name: str, about: Option<str>, alive: bool) -> Template needs { World } fails { Fault } {
+    let b = hold_as(b0.id, "snapshot", ["running", "stopped", "sleeping"])?
     defer Now.free(b.id)
     let mark = "snap_${hex_of(10)}"
     let disk = "$home/$mark"

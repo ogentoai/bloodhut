@@ -28,12 +28,17 @@ pub struct Pipe {
     /// -1 when it has said its last word.
     pub program: i32
     pub pass: Pass
+    /// The agent says what the program says, in frames of its own, and when that was all.
+    pub framed: bool
+    box: hut.wire.Inbox
     /// What waits for the visitor, and what waits for the program.
     pub down: std.bytes.Bytes
     pub up: std.bytes.Bytes
     /// The beginning of something that isn't complete yet.
     part: std.bytes.Bytes
     answered: bool = false
+    /// It waits for an answer, and the sandbox may not fall asleep over that.
+    asks: bool = false
     last: u64 = 0
     told: u64 = 0
     /// It may be silent for as long as it likes.
@@ -41,7 +46,7 @@ pub struct Pipe {
     wants: u64 = 5
 }
 
-pub fn pipe(id: str, program: i32, move pass: Pass) -> Pipe { Pipe { id: id.clone(), visitor: -1, program, pass, down: std.bytes.Bytes.new(), up: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() } }
+pub fn pipe(id: str, program: i32, move pass: Pass, framed: bool) -> Pipe { Pipe { id: id.clone(), visitor: -1, program, pass, framed, box: hut.wire.Inbox.new(), down: std.bytes.Bytes.new(), up: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() } }
 
 pub shareable service Pumps {
     fn give(move p: Pipe)
@@ -141,6 +146,10 @@ pub fn pump() needs { Pumps, Now, std.sys.Poll, std.sys.Net, std.sys.Clock, std.
             let p = fresh.clone()
             n += 1
             p.last = now
+            if p.pass is .Head(_) {
+                p.asks = true
+                Now.enter("asked:${p.id}")
+            }
             for raw in [p.visitor, p.program] {
                 let fd = std.os.from_raw(raw)
                 std.sys.Net.set_nonblocking(fd, true) ?? ()
@@ -179,10 +188,37 @@ pub fn pump() needs { Pumps, Now, std.sys.Poll, std.sys.Net, std.sys.Clock, std.
     }
 }
 
-priv fn Pipe.end(p: Pipe) needs { Now, std.sys.Net } {
+priv fn Pipe.end(mut p: Pipe) needs { Now, std.sys.Net } {
     hang_up(p.visitor)
     hang_up(p.program)
+    p.has_answer()
     Now.leave(p.id)
+}
+
+priv fn Pipe.has_answer(mut p: Pipe) needs { Now } {
+    if !p.asks { return }
+    p.asks = false
+    Now.leave("asked:${p.id}")
+}
+
+/// The program said its last word.
+priv fn Pipe.goes(mut p: Pipe) needs { std.sys.Net } {
+    hang_up(p.program)
+    p.program = -1
+    if !p.answered && p.pass is .Head(_) { let _ = refuse(mut p, 502, "container_unreachable") }
+    if p.pass is .Frames { push_frame(mut p.down, 8, [3, 232]) }
+}
+
+/// What came from the machine. False if it makes no sense.
+priv fn Pipe.take(mut p: Pipe, more: [u8]) -> bool needs { std.sys.Net } {
+    if !p.framed { return p.hear(more) }
+    p.box.add(more)
+    while p.program >= 0 && p.box.next() is .Some(f) { if f.kind == 'o' { if !p.hear(f.body) { return false } } else {
+        p.goes()
+        return true
+    } }
+    if p.box.broken { p.goes() }
+    true
 }
 
 /// Says to the visitor what went wrong, if they haven't heard anything yet.
@@ -209,10 +245,7 @@ priv fn Pipe.step(mut p: Pipe, e: std.sys.PollEvent, mut buf: std.bytes.Bytes, n
                 .Later => break
                 .Ended => {
                     if visitor { return false }
-                    hang_up(p.program)
-                    p.program = -1
-                    if !p.answered && p.pass is .Head(_) { let _ = refuse(mut p, 502, "container_unreachable") }
-                    if p.pass is .Frames { push_frame(mut p.down, 8, [3, 232]) }
+                    p.goes()
                     break
                 }
                 .Some(_) => {
@@ -223,11 +256,12 @@ priv fn Pipe.step(mut p: Pipe, e: std.sys.PollEvent, mut buf: std.bytes.Bytes, n
                     }
                     if visitor {
                         if p.pass is .Frames { if !p.unwrap(buf) { return false } } else { p.up.push_bytes(buf) }
-                    } else if !p.hear(buf) { return send_out(p.visitor, mut p.down) && p.down.len() > 0 }
+                    } else if !p.take(buf) { return send_out(p.visitor, mut p.down) && p.down.len() > 0 } else if p.program < 0 { break }
                 }
             }
         }
         if p.program >= 0 && !send_out(p.program, mut p.up) { p.up.clear() }
+        if p.answered { p.has_answer() }
         if !send_out(p.visitor, mut p.down) { return false }
     }
     p.program >= 0 || p.down.len() > 0
@@ -258,7 +292,7 @@ priv fn both(bits: u64) -> std.sys.Interest {
 pub fn Pipe.stay(mut p: Pipe) { p.patient = true }
 
 /// What the other side said before the visitor was there.
-pub fn Pipe.hear_first(mut p: Pipe, more: Vec<u8>) { if more.len() > 0 { push_frame(mut p.down, 2, more) } }
+pub fn Pipe.hear_first(mut p: Pipe, more: Vec<u8>) { if more.len() > 0 { if p.framed { p.box.add(more) } else { push_frame(mut p.down, 2, more) } } }
 
 /// What the program says. False if it makes no sense.
 priv fn Pipe.hear(mut p: Pipe, more: [u8]) -> bool needs { std.sys.Net } {
@@ -291,7 +325,7 @@ priv fn Pipe.hear(mut p: Pipe, more: [u8]) -> bool needs { std.sys.Net } {
                 p.down.push_bytes(p.part)
                 p.part.clear()
                 // After a switch to another protocol both may be silent for as long as they like.
-                if head[9..12] == "101" { p.patient = true }
+                if piece(head, 9, 12) == "101" { p.patient = true }
                 p.pass = .Bytes
                 return true
             }
@@ -303,7 +337,7 @@ priv fn Pipe.hear(mut p: Pipe, more: [u8]) -> bool needs { std.sys.Net } {
 /// The head of an answer as the visitor gets it, and if it is the real one.
 pub fn answer_head(head: str, add: str) -> (str, bool) {
     let lines = head.split("\r\n")
-    let status = if head.len() >= 12 { head[9..12].clone() } else { "200" }
+    let status = piece(head, 9, 12)
     if status.starts_with("1") && status != "101" { return ("$head\r\n\r\n", false) }
     let out = "${lines[0]}\r\n"
     let framed = false
@@ -366,7 +400,7 @@ priv fn Pipe.unwrap(mut p: Pipe, more: [u8]) -> bool {
 }
 
 test "frames of a visitor" {
-    let p = pipe("", -1, .Frames)
+    let p = pipe("", -1, .Frames, false)
     // "Hello" as the standard has it, in two pieces.
     assert p.unwrap([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f]) && p.up.len() == 0
     assert p.unwrap([0x9f, 0x4d, 0x51, 0x58]) && std.text.from_utf8_lossy(p.up) == "Hello"

@@ -59,7 +59,7 @@ pub fn addresses_of(raw: str) -> Option<str> {
     let s = raw.trim()
     let cut = s.find("/") ?? s.len()
     let ip = std.sys.Ipv4Addr.parse(s[..cut]) ?? return .None
-    let bits: u64 = if cut < s.len() { std.num.parse_u64(s[cut + 1..]) ?? return .None } else { 32 }
+    let bits: u64 = if cut < s.len() { amount(s[cut + 1..]) ?? return .None } else { 32 }
     if bits > 32 { return .None }
     let mask: u32 = if bits == 0 { 0 } else { (0xffff_ffffu64 << (32 - bits) & 0xffff_ffff).to_u32() }
     .Some("${std.sys.Ipv4Addr.text(std.sys.Ipv4Addr.from_bits(ip.bits() & mask))}/$bits")
