@@ -14,7 +14,7 @@ For the server (`server`), nothing of this is in the repository either. `server/
 |---|---|---|
 | Firecracker and its jailer 1.19.0 | as published | Apache-2.0 |
 | Caddy 2.11.9 | as published | Apache-2.0 |
-| Linux 6.18 | built by `server/kernel/build.sh` from kernel.org, unchanged; its settings are in `server/kernel/hut.config` | GPL-2.0 |
+| Linux 6.18 | built by `server/kernel/build.sh` from kernel.org, with the change in `server/kernel/copies.patch`; its settings are in `server/kernel/hut.config` | GPL-2.0 |
 | OpenSSH 10.7 | built by `server/tools/build.sh` from openbsd.org, unchanged | BSD |
 | busybox, certificates, musl | from Alpine Linux | GPL-2.0, MPL-2.0, MIT |
 | Docker, git, e2fsprogs and what they need | from Alpine Linux, in the disk of the builder | Apache-2.0, GPL-2.0 and others |

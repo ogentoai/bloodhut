@@ -33,7 +33,7 @@ The third one lets the server prove by itself that the names are yours, so it ge
 
 - `--disk /dev/nvme1n1` gives the sandboxes a disk of their own. Without it they get a large file on the disk that is there. At Hetzner you can also make the partition while you install Linux: `PART /var/lib/bloodhut xfs all`.
 - `--memory 120` is how many GB all sandboxes that are awake may have together. You may say more than there is, as long as they don't all use it at once.
-- `--no-front` leaves out HTTPS and certificates, for when something of yours already stands in front of `127.0.0.1:7474`.
+- `--no-front` leaves out HTTPS and certificates, for when something of yours already stands in front of `127.0.0.1:7474`. `--front` brings them back.
 
 Run it again at any time, to change an option or to get a newer version. Sandboxes go on meanwhile.
 
@@ -85,9 +85,10 @@ Everybody makes templates of their own through the API, from a Dockerfile or fro
 | | |
 |---|---|
 | What is going on | `bloodhut-server status`, `journalctl -u bloodhut -f` |
-| A newer version | run `install.sh` again. Sandboxes don't notice |
+| A newer version | run `install.sh` again. What is going on gets a moment to end, visitors wait for about a second, and sandboxes don't notice |
 | Restart the whole server | `reboot`. Every sandbox goes to sleep first, with its memory, and goes on afterwards |
-| After a power cut | what ran begins again from its disk, and what slept wakes up |
+| After a power cut | what ran begins again from its disk, and what slept wakes up. The server itself forgets nothing that it has said yes to |
+| Something is left over | a disk that belongs to nobody the server knows is never thrown away at once. It is in `/var/lib/bloodhut/lost` for two weeks, and the log says so |
 | What to back up | `/var/lib/bloodhut`, and `/etc/bloodhut`. Every night each sandbox of Agent37's kind gets a copy of its data, on the same disk |
 | The disk gets full | nothing new begins when little is left. `bloodhut-server template drop NAME` and deleting sandboxes make room |
 | Take it all away | `systemctl disable --now bloodhut-rest bloodhut bloodhut-front`, unmount `/var/lib/bloodhut`, and delete it with `/opt/bloodhut` and `/etc/bloodhut` |
@@ -123,16 +124,27 @@ On a virtual machine with eight processors that itself runs in another one, whic
 
 | | half of them within | 95% within |
 |---|---:|---:|
-| a new sandbox, with its program running | 137 ms | 146 ms |
-| a command | 3 ms | 3 ms |
-| go to sleep, with its memory | 102 ms | 113 ms |
-| wake up, and a command | 79 ms | 99 ms |
-| 48 new sandboxes, 16 at a time | 1.1 s | 1.7 s |
+| a new sandbox, with its program running | 152 ms | 191 ms |
+| a command | 4 ms | 11 ms |
+| go to sleep, with its memory | 107 ms | 150 ms |
+| wake up, and a command | 84 ms | 101 ms |
+| 48 new sandboxes, 16 at a time | 1.1 s | 1.6 s |
+| a page of a sandbox | 1.2 ms | 2.5 ms |
+| a page of a sandbox, for 100 visitors at once | 70 ms | 110 ms |
 
-`tests/many.py` measures this on your server.
+It stays like that with 400 sandboxes on the server that are stopped or asleep. `tests/quick.py`, `tests/many.py` and `tests/lots.py` measure this on your server.
 
 ## Build it yourself
 
 `pack.sh FOLDER` makes the kit that the installer puts on a server: the kernel, the tools, the builder and our two programs from their sources, and Firecracker and Caddy as they are published. It wants a Debian or Ubuntu with [Blood](https://github.com/anomalyco/blood) 0.0.28. Give the result to the installer with `--kit FILE`.
 
-The tests run against a server: `tests/all.py` and `tests/boat.py` ask it everything, `tests/cli.sh`, `tests/boat-cli.sh`, `tests/boat-sdk.*` and `tests/agent37-libs.sh` use the tools of both services, and `tests/install.sh` tries the installer on a fresh Linux. [DESIGN.md](DESIGN.md) says how it works inside.
+The tests run against a server. [DESIGN.md](DESIGN.md) says how it works inside.
+
+| | |
+|---|---|
+| `tests/all.py`, `tests/boat.py` | ask everything of both APIs |
+| `tests/cli.sh`, `tests/boat-cli.sh`, `tests/boat-sdk.*`, `tests/agent37-libs.sh` | use the tools of both services as they are |
+| `tests/odd.py` | sends what nobody expects, everywhere where something can be sent |
+| `tests/breaks.py` | ends the server in the middle of everything, hands over to a newer one, and cuts the power. Only for a server that nobody uses |
+| `tests/install.sh`, `tests/update.sh` | install on a fresh Linux, and bring a newer version |
+| `tests/quick.py`, `tests/many.py`, `tests/lots.py` | measure how long things take, also with many at once and with hundreds of sandboxes |
