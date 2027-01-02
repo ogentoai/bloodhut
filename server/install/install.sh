@@ -251,6 +251,9 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 END
+elif [ -f /etc/systemd/system/$FRONT.service ]; then
+  # Its ports are for somebody else now.
+  systemctl disable -q --now $FRONT 2> /dev/null || true
 fi
 if command -v ufw > /dev/null && ufw status 2> /dev/null | grep -q '^Status: active'; then
   for p in 53 80/tcp 443 24000:24999/tcp; do ufw allow "$p" > /dev/null; done
