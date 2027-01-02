@@ -86,14 +86,18 @@ pub fn must(id: str, home: str) -> Box needs { Book } fails { Fault } {
     b
 }
 
-pub fn hold(id: str, what: str) needs { Now } fails { Fault } {
-    if Now.hold(id, what) { return }
-    if Now.ends() { fail fault(503, "server_restarting", "This server is about to start again. Retry in a moment.") }
-    fail later("Another operation on this instance is still running (${Now.busy(id)}). Retry in a few seconds.")
+/// Holds a sandbox, so that nobody else changes it. What is going on with it usually ends within a moment, so this waits for that a little.
+pub fn hold(id: str, what: str) needs { Now, std.sys.Clock } fails { Fault } {
+    let until = now_ms() + 2_000
+    while !Now.hold(id, what) {
+        if Now.ends() { fail fault(503, "server_restarting", "This server is about to start again. Retry in a moment.") }
+        if now_ms() > until { fail later("Another operation on this instance is still running (${Now.busy(id)}). Retry in a few seconds.") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
 }
 
 /// Holds a sandbox, and gives it as it is then.
-pub fn hold_as(id: str, what: str, fine_: Vec<str>) -> Box needs { Book, Now } fails { Fault } {
+pub fn hold_as(id: str, what: str, fine_: Vec<str>) -> Box needs { Book, Now, std.sys.Clock } fails { Fault } {
     hold(id, what)?
     now_held(id, fine_) catch { Fault { status, code, why, detail } => {
         Now.free(id)

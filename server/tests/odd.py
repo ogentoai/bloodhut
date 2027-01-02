@@ -39,7 +39,11 @@ def one(what, method, path, body=None, key=None, raw_body=None):
     note(what, r)
     if method == 'POST' and r[0] in (201, 202) and isinstance(r[1], dict):
         if path == '/v1/instances' or path.endswith('/fork'):
-            with LOCK: GONE.append(('/v1/instances/', r[1].get('id')))
+            with LOCK: GONE.append(r[1].get('id'))
+        # Some get a name of their own, or none.
+        for b in [r[1].get('sandbox')] + (r[1].get('sandboxes') or []):
+            if path.startswith('/api/v1/sandboxes') and isinstance(b, dict):
+                with LOCK: GONE.append(b.get('id'))
     return r
 
 
@@ -168,8 +172,8 @@ def clear():
     """Everything of this test goes, also what an earlier one left behind."""
     h = {'Authorization': 'Bearer ' + BOAT}
     with cf.ThreadPoolExecutor(12) as pool:
-        list(pool.map(lambda b: ask('DELETE', '/v1/instances/' + b['id']), [b for b in ok(ask('GET', '/v1/instances'))['data'] if b.get('name') == 'odd' or b['id'] in {x for _, x in GONE}]))
-        if SPEC: list(pool.map(lambda b: ask('DELETE', '/api/v1/sandboxes/' + b['id'], None, {**h, 'X-Ascii-Confirm-Delete': b['id']}), [b for b in ask('GET', '/api/v1/sandboxes?limit=200', None, h)[1]['sandboxes'] if b.get('name') == 'odd']))
+        list(pool.map(lambda b: ask('DELETE', '/v1/instances/' + b['id']), [b for b in ok(ask('GET', '/v1/instances'))['data'] if b.get('name') == 'odd' or b['id'] in GONE]))
+        if SPEC: list(pool.map(lambda b: ask('DELETE', '/api/v1/sandboxes/' + b['id'], None, {**h, 'X-Ascii-Confirm-Delete': b['id']}), [b for b in ask('GET', '/api/v1/sandboxes?limit=200', None, h)[1]['sandboxes'] if b.get('name') == 'odd' or b['id'] in GONE]))
     for t in ok(ask('GET', '/v1/templates'))['data']:
         if t['name'] not in ('node',) and not t['name'].startswith(('agent37-', 'hut-', 'boat-')): ask('DELETE', f'/v1/templates/{t["name"]}')
     for k in ask('GET', '/v1/secrets')[1].get('data', []): ask('DELETE', f'/v1/secrets/{k["name"]}')
