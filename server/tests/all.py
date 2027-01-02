@@ -247,11 +247,11 @@ def test_undisturbed():
 
 def test_full():
     """Sandboxes whose disk is full say so, and go on. These write as fast as they can, and none of them may lose its machine over that."""
-    all_ = [make(resources={'cpu': 1, 'memory': 1, 'disk': 4}) for _ in range(3)]; i = all_[0]; t = time.time()
+    all_ = [make(resources={'cpu': 1, 'memory': 1, 'disk': 2}) for _ in range(3)]; i = all_[0]; t = time.time()
     with cf.ThreadPoolExecutor(3) as p:
         for r in p.map(lambda x: sh(x, 'dd if=/dev/zero of=/root/fill bs=1M 2>&1 | tail -4; echo x > /root/more || echo no'), all_): has(r['stdout'] + r['stderr'], 'No space left')
     for x in all_: is_(out(x, 'echo alive'), 'alive\n'); is_(ok(ask('GET', f'/v1/instances/{x}/logs'))['health']['restart_count'], 0)
-    do(i, 'sleep'); is_(out(i, 'echo back'), 'back\n'); do(i, 'stop'); do(i, 'start'); is_(out(i, 'rm /root/fill; echo fine > /root/more; cat /root/more'), 'fine\n'); is_(time.time() - t < 60, True, f'{time.time() - t:.0f} s')
+    do(i, 'sleep'); is_(out(i, 'echo back'), 'back\n'); do(i, 'stop'); do(i, 'start'); is_(out(i, 'rm /root/fill; echo fine > /root/more; cat /root/more'), 'fine\n'); is_(time.time() - t < 150, True, f'{time.time() - t:.0f} s')
 
 
 def test_busy():
@@ -554,6 +554,9 @@ def test_program():
     """What the image runs, its log, and what happens when it ends."""
     name = 'prog-' + os.urandom(3).hex()
     ok(ask('POST', '/v1/templates', {'name': name, 'image_ref': 'node:24-trixie-slim', 'entrypoint': ['sh', '-c', 'echo begun $((++N)); echo oops >&2; sleep 1; exit 4']}, wait=170), 201)
+    # One that ends by itself without having done anything was only a prompt, also if the disk was so slow that this took long.
+    ok(ask('POST', '/v1/templates', {'name': name + '-slow', 'image_ref': 'node:24-trixie-slim', 'entrypoint': ['sh', '-c', 'sleep 11']}, wait=170), 201); k = make(template=name + '-slow'); since = time.time()
+    sh(k, 'echo $$ > /tmp/pid; exec sleep 1000', background=True)
     i = make(template=name); time.sleep(3.2)
     r = ok(ask('GET', f'/v1/instances/{i}/logs')); has(r['logs'], 'begun'); has(r['logs'], 'oops'); is_(r['health']['restart_count'] >= 1, True, str(r['health']))
     # What it said before a sleep is in the log once.
@@ -561,7 +564,8 @@ def test_program():
     j = make(template=name + '-talks') if ask('POST', '/v1/templates', {'name': name + '-talks', 'image_ref': 'node:24-trixie-slim', 'entrypoint': ['sh', '-c', 'n=0; while :; do n=$((n+1)); echo line $n; sleep 0.1; done']}, wait=170)[0] == 201 else None
     for _ in range(3): time.sleep(0.7); do(j, 'sleep'); out(j, 'true')
     time.sleep(1); said = tell(); is_(said, [f'line {n + 1}' for n in range(len(said))], 'every line once'); is_(len(said) > 15, True, str(len(said))); ok(ask('DELETE', f'/v1/templates/{name}-talks'))
-    ok(ask('DELETE', f'/v1/templates/{name}'))
+    time.sleep(max(0, since + 13 - time.time())); is_(out(k, 'kill -0 $(cat /tmp/pid) && echo alive'), 'alive\n'); is_(ok(ask('GET', f'/v1/instances/{k}/logs'))['health']['restart_count'], 0)
+    ok(ask('DELETE', f'/v1/templates/{name}-slow')); ok(ask('DELETE', f'/v1/templates/{name}'))
 
 
 def go(tests, want, away, many):

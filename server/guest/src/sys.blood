@@ -23,6 +23,7 @@ pub extern service Sys {
     fn chroot(path: std.ffi.CStr) -> i32 = "chroot"
     fn exec(file: u64, argv: u64, envp: u64) -> i32 = "execve"
     fn wait(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 = "waitpid"
+    fn wait_used(pid: i32, @ptr mut status: [i32], flags: i32, @ptr mut used: [i64]) -> i32 = "wait4"
     fn kill(pid: i32, signal: i32) -> i32 = "kill"
     fn signal(signal: i32, handler: u64) -> u64 = "signal"
     fn unshare(flags: i32) -> i32 = "unshare"

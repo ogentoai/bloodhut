@@ -197,14 +197,18 @@ priv fn watch(pid: i32, began: i64) needs { Sys } {
     let told = false
     let buf: [u8; 128] = [0; 128]
     let status: [i32; 1] = [0]
+    // How long it was on a processor comes first: seconds and millionths, for itself and then for what Linux did for it.
+    let used: [i64; 18] = [0; 18]
     while true {
         while true {
-            let n = Sys.wait(-1, mut status, 1)
+            let n = Sys.wait_used(-1, mut status, 1, mut used)
             if n <= 0 { break }
             if n != pid { continue }
             let code = if status[0] & 127 == 0 { status[0] >> 8 & 255 } else { 128 + (status[0] & 127) }
-            // A shell or a prompt without a terminal ends at once, and nothing is wrong then. The sandbox stays.
-            if told || code != 0 || now_ms() - began > 10_000 { Sys.exit(code) }
+            // A shell or a prompt without a terminal ends at once, and nothing is wrong then. The sandbox stays. On a slow disk it can take long
+            // until one is even read, so then it counts that it hardly did anything.
+            let worked = (used[0] + used[2]) * 1000 + (used[1] + used[3]) / 1000
+            if told || code != 0 || now_ms() - began > (if worked < 1_000 { 120_000i64 } else { 10_000 }) { Sys.exit(code) }
             done = true
         }
         if Sys.read(news, mut buf) < 4 { continue }

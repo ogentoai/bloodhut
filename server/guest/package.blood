@@ -7,6 +7,6 @@ Package {
     caps: [.Fs, .Clock, .Env, .Stdio, .Process]
     deps: [Dep { name: "hut.wire", source: .Path { path: "../wire" } }]
     ffi: Ffi {
-        symbols: ["socket", "bind", "listen", "accept4", "connect", "setsockopt", "getsockopt", "shutdown", "fcntl", "poll", "read", "write", "close", "pipe2", "dup2", "fork", "_exit", "setsid", "chdir", "chroot", "execve", "waitpid", "kill", "signal", "syscall", "unshare", "setns", "mount", "umount2", "sethostname", "setgroups", "setgid", "setuid", "ioctl", "sync", "sigprocmask", "signalfd", "statfs", "getpid", "mmap", "memcpy", "open", "mkdir", "fchmod", "chmod", "chown", "lchown", "rename", "unlink", "rmdir", "symlink", "readlink", "clock_gettime", "clock_settime", "umask", "lstat", "stat", "setrlimit"]
+        symbols: ["socket", "bind", "listen", "accept4", "connect", "setsockopt", "getsockopt", "shutdown", "fcntl", "poll", "read", "write", "close", "pipe2", "dup2", "fork", "_exit", "setsid", "chdir", "chroot", "execve", "waitpid", "wait4", "kill", "signal", "syscall", "unshare", "setns", "mount", "umount2", "sethostname", "setgroups", "setgid", "setuid", "ioctl", "sync", "sigprocmask", "signalfd", "statfs", "getpid", "mmap", "memcpy", "open", "mkdir", "fchmod", "chmod", "chown", "lchown", "rename", "unlink", "rmdir", "symlink", "readlink", "clock_gettime", "clock_settime", "umask", "lstat", "stat", "setrlimit"]
     }
 }
