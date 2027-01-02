@@ -104,6 +104,7 @@ pub fn Home.begin(mut h: Home) needs { Sys } {
     h.began = now_ms()
     let out = pipes() ?? return
     let word = pipes() ?? return
+    let _ = Sys.fchmod(out[1], 0o666)
     let master: i32 = -1
     let pid = Sys.fork()
     if pid < 0 {

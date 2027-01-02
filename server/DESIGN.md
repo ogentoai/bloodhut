@@ -1,13 +1,13 @@
 # How the server works
 
-One server with KVM becomes a home for sandboxes. It speaks Agent37's API and boat's, so programs that know those need another address
-and nothing else.
+One server with KVM becomes a home for sandboxes. It has a small API of its own, the same as on a Mac (`huts.blood`), and speaks Agent37's
+(`a37.blood`) and boat's (`boat*.blood`), so programs that know those need another address and nothing else.
 
 ## Parts
 
 | Part | Where | What it does |
 |---|---|---|
-| `bloodhut-server` | `host` (Blood, static) | The only program that the outside talks to: both APIs, the addresses of ports, sleep and wake, templates, backups, webhooks, crons, names |
+| `bloodhut-server` | `host` (Blood, static) | The only program that the outside talks to: the three APIs, the addresses of ports, sleep and wake, templates, backups, webhooks, crons, names |
 | the agent | `guest` (Blood, static) | The first program in every machine. Mounts the disks, starts the image's program, runs commands, opens ports |
 | Firecracker and its jailer | downloaded | One machine, one process, one user of its own, in a jail |
 | the kernel | `kernel` | Linux 6.18 with everything built in, and one small change for copies (below) |

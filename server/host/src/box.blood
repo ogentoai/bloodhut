@@ -60,6 +60,8 @@ pub struct Box {
     pub restarts: u64 = 0
     /// Its own key for SSH.
     pub ssh_key: str = ""
+    /// Where the next command begins, if an earlier one ended somewhere else than where it began. Only Bloodhut's own API knows about this.
+    pub cwd: str = ""
     /// What only boat's API knows about it.
     @std.Json(omit_empty)
     pub boat: Option<Boat> = .None

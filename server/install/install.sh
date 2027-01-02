@@ -318,10 +318,12 @@ END
   [ ! -s $LOG/certificate ] || { echo; echo "What Let's Encrypt said is in $LOG/certificate"; }
 else
   say "Ready"
-  if [ $WITH_FRONT = yes ]; then echo "The API of Agent37 is at https://api.$DOMAIN/v1, and the one of boat.dev at https://api.$DOMAIN/api/v1."
-  else echo "The API of Agent37 is at http://127.0.0.1:7474/v1, and the one of boat.dev at http://127.0.0.1:7474/api/v1. Put your own program in front."; fi
+  if [ $WITH_FRONT = yes ]; then echo "Bloodhut's own API is at https://$DOMAIN, the one of Agent37 at https://api.$DOMAIN/v1, and the one of boat.dev at https://api.$DOMAIN/api/v1."
+  else echo "Bloodhut's own API is at http://127.0.0.1:7474, the one of Agent37 at http://127.0.0.1:7474/v1, and the one of boat.dev at http://127.0.0.1:7474/api/v1. Put your own program in front."; fi
 fi
-[ -z "$key" ] || { echo; echo "Your first key. It is only shown now:"; echo "$key" | tr ',' '\n' | sed -n 's/.*"key":"\([^"]*\)".*/  for Agent37'"'"'s API     \1/p; s/.*"boat_key":"\([^"]*\)".*/  for boat.dev'"'"'s API    \1/p'; }
+[ -z "$key" ] || { echo; echo "Your first key. It is only shown now:"; echo "$key" | tr ',' '\n' | sed -n 's/.*"hut_key":"\([^"]*\)".*/  for Bloodhut'"'"'s own API   \1/p; s/.*"key":"\([^"]*\)".*/  for Agent37'"'"'s API        \1/p; s/.*"boat_key":"\([^"]*\)".*/  for boat.dev'"'"'s API       \1/p'
+  echo; echo "On your own computer:"; echo "  npm install -g https://github.com/ogentoai/bloodhut/releases/latest/download/bloodhut.tgz"
+  echo "  bloodhut login $([ $WITH_FRONT = yes ] && echo "$DOMAIN" || echo ADDRESS) $(echo "$key" | sed 's/.*"hut_key":"\([^"]*\)".*/\1/')"; echo '  bloodhut run "uname -a"'; }
 echo; echo "More keys: bloodhut-server key new NAME. More templates: bloodhut-server template add agent37-hermes. All choices: bloodhut-server --help."
 [ $ready = yes ] || exit 1
 exit 0

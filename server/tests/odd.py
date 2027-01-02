@@ -38,8 +38,8 @@ def one(what, method, path, body=None, key=None, raw_body=None):
         raise Bad(f'{what[:300]}: {type(e).__name__} {e}')
     note(what, r)
     if method == 'POST' and r[0] in (201, 202) and isinstance(r[1], dict):
-        if path == '/v1/instances' or path.endswith('/fork'):
-            with LOCK: GONE.append(r[1].get('id'))
+        if path in ('/v1/instances', '/huts') or path.endswith('/fork'):
+            with LOCK: GONE.extend([r[1].get('id')] + [h['id'] for h in r[1].get('huts', [])])
         # Some get a name of their own, or none.
         for b in [r[1].get('sandbox')] + (r[1].get('sandboxes') or []):
             if path.startswith('/api/v1/sandboxes') and isinstance(b, dict):
@@ -85,6 +85,26 @@ def agent37(i):
         for n in ('cpu', 'memory', 'disk') if 'resources' in body else ():
             for v in VALUES: yield method, path, dict(body, resources=dict(small['resources'], **{n: v}))
         for raw in (b'', b'\xff\xfe', b'[' * 200_000, b'{"a":' * 100_000, b'{"a":1', b'null', b'[]', b'"x"', b'{"a":1}{"b":2}', b'{"' + b'\xe9' * 9 + b'":1}'): yield method, path, raw
+
+
+def own(i):
+    """And of Bloodhut's own."""
+    for v in TEXTS + NUMBERS:
+        x = quoted(v); f = quoted('/tmp/odd/' + v)
+        if x.strip('.') == '': continue
+        for p in ('/huts/{}', '/templates/{}', f'/huts/{i}/{{}}', f'/huts/{i}/ports/{{}}', f'/huts/{i}/connect/{{}}', f'/huts/{i}/files?path={{}}', f'/huts/{i}/logs?lines={{}}'): yield 'GET', p.format(x), None
+        for p in ('/huts/{}', '/templates/{}', f'/huts/{i}/ports/{{}}'): yield 'DELETE', p.format(x), None
+        yield 'PUT', f'/huts/{i}/files?path={f}&mode={x}', 'x'; yield 'PUT', f'/huts/{i}/files?path={f}', 'x'; yield 'GET', f'/huts/{i}/files?path={f}', None; yield 'DELETE', f'/huts/{i}/files?path={f}', None; yield 'PUT', f'/templates/{x}?description={x}', {'image': '-'}; yield 'POST', f'/huts/{i}/{x}', {}
+    bodies = [('POST', '/huts', {'name': 'odd', 'cpu': 1, 'memory': 1, 'disk': 10, 'template': 'node', 'env': {}, 'files': {}, 'internet': True, 'ports': [], 'sleep_after': 900, 'delete_after': 0, 'cmd': 'true', 'timeout_ms': 0, 'only': 'linux'}),
+              ('PATCH', f'/huts/{i}', {'name': 'odd', 'env': {}, 'internet': True, 'sleep_after': 0, 'delete_after': 0}), ('POST', f'/huts/{i}/run', {'cmd': 'true', 'cwd': '/', 'env': {}, 'stdin': '', 'user': 'root', 'timeout_ms': 9000, 'stream': True}),
+              ('POST', f'/huts/{i}/fork', {'count': 1, 'name': 'odd'}), ('POST', f'/huts/{i}/save', {'name': 'x', 'description': 'x', 'memory': False}), ('POST', f'/huts/{i}/ports', {'port': 3000}), ('POST', '/ssh-keys', {'key': 'x', 'name': 'x'}), ('PUT', '/templates/odd', {'image': '-'})]
+    for method, path, body in bodies:
+        for k in body:
+            for v in VALUES:
+                # What would really make another hut isn't asked for again and again.
+                if (path == '/huts' or path.endswith('/fork')) and k not in ('count', 'cpu', 'memory', 'disk', 'template') and random.random() > 0.12: continue
+                yield method, path, dict(body, **{k: v})
+        for raw in (b'', b'\xff\xfe', b'[' * 200_000, b'{"a":' * 100_000, b'{"a":1', b'null', b'[]', b'"x"', b'{"' + b'\xe9' * 9 + b'":1}'): yield method, path, raw
 
 
 def boat(box):
@@ -147,8 +167,9 @@ def heads(i):
     """Heads of HTTP that a good program never sends."""
     api = f'Host: api.{DOMAIN}\r\nAuthorization: Bearer {KEY}\r\n'.encode(); get = b'GET /v1/instances HTTP/1.1\r\n'
     yield from (b'', b'\r\n\r\n', b'\x00' * 100, b'GET\r\n\r\n', b'GET / HTTP/9.9\r\n\r\n', b'GET  / HTTP/1.1\r\n\r\n', b'\xff\xfe / HTTP/1.1\r\n\r\n', b'GET /\xe9\xe9 HTTP/1.1\r\n' + api + b'\r\n', b'GET /%e9%00%zz%?%e9=%e9&&=& HTTP/1.1\r\n' + api + b'\r\n', b'GET /v1/instances?' + b'&' * 5000 + b' HTTP/1.1\r\n' + api + b'\r\n')
-    for h in (b'Content-Length: 18446744073709551615', b'Content-Length: 99999999999999999999999', b'Content-Length: -1', b'Content-Length: \xe9', b'Transfer-Encoding: \xe9', b'Transfer-Encoding: chunked', b'Host: \xe9', b'Host: ', b'Host: :', b'Host: [::1]:80', b'Cookie: ' + b'\xe9' * 99, b'Cookie: a37_token', b'X-Forwarded-For: \xe9\xe9', b'X-Forwarded-For: ,,,', b'X-Agent37-Key: \xe9\xe9\xe9', b'X-Agent37-Key: Bearer', b'X-Agent37-Internal: \xe9', b'\xe9: \xe9', b': x', b'x', b'X-Admin: \xe9', b'Expect: 100-continue\r\nContent-Length: 3', b'Connection: \xe9', b'Idempotency-Key: ' + b'\xe9' * 50, b'If-None-Match: \xe9', b'Range: bytes=\xe9-'):
+    for h in (b'Content-Length: 18446744073709551615', b'Content-Length: 99999999999999999999999', b'Content-Length: -1', b'Content-Length: \xe9', b'Transfer-Encoding: \xe9', b'Transfer-Encoding: chunked', b'Host: \xe9', b'Host: ', b'Host: :', b'Host: [::1]:80', b'Cookie: ' + b'\xe9' * 99, b'Cookie: a37_token', b'X-Forwarded-For: \xe9\xe9', b'X-Forwarded-For: ,,,', b'X-Agent37-Key: \xe9\xe9\xe9', b'X-Agent37-Key: Bearer', b'X-Agent37-Internal: \xe9', b'\xe9: \xe9', b': x', b'x', b'X-Admin: \xe9', b'Expect: 100-continue\r\nContent-Length: 3', b'Connection: Upgrade\r\nUpgrade: \xe9', b'Connection: \xe9', b'Idempotency-Key: ' + b'\xe9' * 50, b'If-None-Match: \xe9', b'Range: bytes=\xe9-'):
         yield get + api + h + b'\r\n\r\n'; yield b'POST /v1/instances HTTP/1.1\r\n' + api + h + b'\r\n\r\n{"template":"\xe9"}'; yield b'GET / HTTP/1.1\r\n' + h + b'\r\n\r\n'
+    for u in (b'\xe9', b'tcp', b'a' * 3000, b'websocket'): yield b'GET /huts/' + i.encode() + b'/connect/1 HTTP/1.1\r\n' + api + b'Connection: Upgrade\r\nUpgrade: ' + u + b'\r\n\r\n\xff\xfe'; yield b'GET /huts/' + i.encode() + b'/connect/ssh HTTP/1.1\r\n' + api + b'Upgrade: ' + u + b'\r\n\r\n\xff\xfe'
     for c in (b'ffffffffffffffff\r\nx', b'fffffffffffff\r\nx', b'\xe9\r\nx', b'-1\r\nx', b'5;\xe9=\xe9\r\nhello\r\n0\r\n\xe9: \xe9\r\n\r\n', b'5\r\nhel', b'0\r\n', b'\r\n\r\n'): yield b'POST /v1/instances HTTP/1.1\r\n' + api + b'Transfer-Encoding: chunked\r\n\r\n' + c
     for bearer in (b'', b'\xe9', b'sk_live_', b'sk_live_\xe9\xe9', b'boat_', b'boat_\xe9', b'a b c', b'\x01'): yield b'GET /v1/instances HTTP/1.1\r\nHost: api.' + DOMAIN.encode() + b'\r\nAuthorization: Bearer ' + bearer + b'\r\n\r\n'; yield b'GET /api/v1/sandboxes HTTP/1.1\r\nHost: api.' + DOMAIN.encode() + b'\r\nAuthorization: Bearer ' + bearer + b'\r\n\r\n'
     d = DOMAIN.encode(); x = i.encode(); t = ['é', '1234567é', '12345678é', '123456789é', '6b3829d9.é', '6b3829d9é' + 'a' * 60, 'ffffffff.' + 'a' * 64, 'ffffffff' * 9, '.' * 73, '']
@@ -189,7 +210,7 @@ def main():
             if ask('GET', f'/api/v1/sandboxes/{box}', None, h)[1]['sandbox']['state'] in ('ready', 'running'): break
             time.sleep(0.1)
     lies = int(A.out(i, 'i=0; while [ ! -s /tmp/lies ] && [ $i -lt 100 ]; do i=$((i+1)); sleep 0.1; done; cat /tmp/lies'))
-    todo = [(f'{m} {p} {str(b)[:200]}', m, p, b, KEY) for m, p, b in agent37(i)] + ([(f'{m} {p} {str(b)[:200]}', m, p, b, BOAT) for m, p, b in boat(box)] if SPEC else [])
+    todo = [(f'{m} {p} {str(b)[:200]}', m, p, b, KEY) for m, p, b in [*agent37(i), *own(i)]] + ([(f'{m} {p} {str(b)[:200]}', m, p, b, BOAT) for m, p, b in boat(box)] if SPEC else [])
     random.shuffle(todo); most = float(os.environ.get('SECONDS', '45')); count = 0
 
     def do(t):
