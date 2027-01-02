@@ -15,10 +15,12 @@ else
 printf 'FROM %s\nRUN apt-get update -q && apt-get install -y -q --no-install-recommends systemd systemd-sysv iproute2 kmod curl ca-certificates sudo && apt-get clean\nRUN systemctl mask getty@.service systemd-udevd.service systemd-networkd-wait-online.service systemd-networkd.service systemd-resolved.service || true\nSTOPSIGNAL SIGRTMIN+3\nCMD ["/sbin/init"]\n' "$FROM" > "$W/Dockerfile"
 docker build -q -t "$N" "$W" > /dev/null
 docker rm -f "$N" "$N-acme" > /dev/null 2>&1 || true
-docker run -d --name "$N" --hostname server --privileged --cgroupns private --tmpfs /run --tmpfs /tmp -v "$KIT:/kit.tar.zst:ro" "$N" > /dev/null
-trap '[ -n "${KEEP:-}" ] || docker rm -f "$N" "$N-acme" > /dev/null 2>&1' EXIT
+# A network of its own, so that it still has the same address after it began again.
+docker network inspect "$N" > /dev/null 2>&1 || docker network create "$N" > /dev/null
+docker run -d --name "$N" --network "$N" --hostname server --privileged --cgroupns private --tmpfs /run --tmpfs /tmp -v "$KIT:/kit.tar.zst:ro" "$N" > /dev/null
+trap '[ -n "${KEEP:-}" ] || { docker rm -f "$N" "$N-acme"; docker network rm "$N"; } > /dev/null 2>&1' EXIT
 ip=$(docker inspect -f '{{.NetworkSettings.IPAddress}}' "$N" 2> /dev/null || true); [ -n "$ip" ] || ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$N")
-docker run -d --name "$N-acme" -e PEBBLE_VA_NOSLEEP=1 ghcr.io/letsencrypt/pebble:latest -dnsserver "$ip:53" > /dev/null
+docker run -d --name "$N-acme" --network "$N" -e PEBBLE_VA_NOSLEEP=1 ghcr.io/letsencrypt/pebble:latest -dnsserver "$ip:53" > /dev/null
 acme=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$N-acme")
 docker cp -q "$N-acme:/test/certs/pebble.minica.pem" "$W/acme.pem" && docker cp -q "$W/acme.pem" "$N:/root/acme.pem"
 i=0; until inside systemctl is-system-running 2> /dev/null | grep -q 'running\|degraded'; do i=$((i+1)); [ $i -lt 150 ] || { echo "systemd doesn't start"; exit 1; }; sleep 0.2; done
@@ -31,7 +33,7 @@ key=$(grep -o 'sk_live_[0-9a-f]*' "$W/out"); [ -n "$key" ] || { cat "$W/out"; ex
 echo "$key" | inside sh -c 'cat > /root/key'
 fi
 curl -fsSk "https://$acme:15000/roots/0" > "$W/root.pem"
-api() { m=$1; p=$2; shift 2; curl -sS --cacert "$W/root.pem" --resolve "api.$D:443:$ip" -X "$m" -H "Authorization: Bearer $key" -H 'Content-Type: application/json' "https://api.$D$p" "$@"; }
+api() { m=$1; p=$2; shift 2; curl -sS --max-time 60 --cacert "$W/root.pem" --resolve "api.$D:443:$ip" -X "$m" -H "Authorization: Bearer $key" -H 'Content-Type: application/json' "https://api.$D$p" "$@"; }
 api GET /health | grep -q true || { echo "no answer over HTTPS"; exit 1; }
 say "HTTPS with a certificate for all" "ok: $(echo | openssl s_client -connect "$ip:443" -servername "x.$D" 2> /dev/null | openssl x509 -noout -ext subjectAltName | tail -1 | tr -d ' ')"
 [ "$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --resolve "api.$D:80:$ip" "http://api.$D/v1/me")" = "308 https://api.$D/v1/me" ] || { echo "http doesn't lead to https"; exit 1; }
@@ -76,7 +78,7 @@ if [ -n "${id:-}" ]; then
   deep=$(api POST /v1/instances -d '{"resources":{"cpu":1,"memory":1,"disk":4}}' | sed 's/.*"id":"\([a-z0-9]*\)".*/\1/')
   for x in "$id" "$deep"; do api POST "/v1/instances/$x/exec" -d '{"command":"echo in memory > /dev/shm/word; echo on disk > ~/word; cat /proc/sys/kernel/random/boot_id"}' > "$W/boot-$x"; done
   api POST "/v1/instances/$deep/sleep" -d '{}' > /dev/null
-  docker restart -t 60 "$N" > /dev/null; again "$id"; echo "$r" | grep -q "in memory" && echo "$r" | grep -q "$(boot "$W/boot-$id")" || { echo "$r"; inside journalctl -u bloodhut -u bloodhut-rest -n 30 --no-pager -o cat; exit 1; }
+  s=$(date +%s); docker restart -t 60 "$N" > /dev/null; s=$(($(date +%s) - s)); [ $s -lt 30 ] || { echo "it took $s s to stop"; inside journalctl -b -1 -u bloodhut -u bloodhut-rest -n 20 --no-pager -o cat; exit 1; }; again "$id"; echo "$r" | grep -q "in memory" && echo "$r" | grep -q "$(boot "$W/boot-$id")" || { echo "$r"; inside journalctl -u bloodhut -u bloodhut-rest -n 30 --no-pager -o cat; exit 1; }
   say "the whole server starts again" "ok, the sandbox goes on $took ms later"
   again "$deep"; echo "$r" | grep -q "in memory" && echo "$r" | grep -q "$(boot "$W/boot-$deep")" || { echo "$r"; exit 1; }
   say "what slept wakes up as it was" ok

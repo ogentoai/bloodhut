@@ -155,6 +155,8 @@ Description=Bloodhut, a home for sandboxes
 After=network-online.target nftables.service
 Wants=network-online.target
 RequiresMountsFor=$DATA
+# However often it ends: it begins again. Otherwise systemd gives up after five times.
+StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=$CONF/server.conf
@@ -225,6 +227,7 @@ END
 Description=The front door of Bloodhut, with HTTPS
 After=network-online.target bloodhut.service
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 User=$FRONT

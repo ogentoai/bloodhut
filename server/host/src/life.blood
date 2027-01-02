@@ -354,7 +354,7 @@ pub fn rouse(id: str) needs { World } fails { Fault } {
     }
     forget_memory(id)
     rise(id)?
-    if why.len() == 0 { return }
+    if why.len() == 0 { why = "This server stopped before all of it was on the disk." }
     let now = now_s()
     let _ = amend(id, { mut x => x.reason = .Some(Reason { code: "memory_not_restored", message: "The memory from before the sleep could not be restored, so the instance booted fresh. Its files are kept.", detail: why.clone(), operation: "wake", at: now }) })
 }
