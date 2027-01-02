@@ -28,6 +28,7 @@ pub fn care() needs { World } {
                 _ => {}
             }
         }
+        if turns % 5 == 0 { look_at_space() }
         if turns % 60 == 0 {
             at_night(now)
             // Another firewall on this server may have cleared everything away, and ours with it.
@@ -165,6 +166,7 @@ priv fn mend(id: str) needs { World } fails { Fault } {
 /// Finds the machines that went on while this server was away, and clears away what belongs to nobody.
 pub fn settle_in() needs { World } {
     let home = Book.home()
+    look_at_space()
     let known: Set<str> = Set.new()
     for b in boxes() {
         if b.jail.len() == 0 { continue }

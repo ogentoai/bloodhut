@@ -188,6 +188,7 @@ pub fn create(move b: Box, from: str) -> Box needs { World } fails { Fault } {
 
 /// Writes a new sandbox down, if there is room for it. It is there from now on, and has no machine yet.
 pub fn announce(move b: Box) needs { World } fails { Fault } {
+    if is_full() { fail fault(409, "capacity_unavailable", DISK_FULL) }
     b.status = "provisioning"
     b.since = now_s()
     b.ssh_key = new_ssh_key()

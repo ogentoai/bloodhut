@@ -401,7 +401,7 @@ cat root/etc/passwd > out/passwd 2> /dev/null || true
 need=$$(du -s -B1048576 --apparent-size root | cut -f1); inodes=$$(( $$(find root | wc -l) + 655360 ))
 truncate -s $$(( need * 11 / 10 + 10240 + 256 ))M out/disk
 mkfs.ext4 -q -F -m 0 -N $$inodes -E lazy_itable_init=1,lazy_journal_init=1 -d root out/disk
-umount root; docker container prune -f > /dev/null; docker image prune -f > /dev/null; docker builder prune -f --max-used-space 30gb > /dev/null 2>&1 || true
+umount root; docker container prune -f > /dev/null; docker image prune -f > /dev/null; docker builder prune -f --max-used-space 15gb > /dev/null 2>&1 || true
 "
 
 /// Gives a builder an empty folder to work in.
@@ -417,6 +417,7 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
     defer std.sys.Fs.close_quiet(move log)
     let .Some(t) = find<Template>(TEMPLATES, "system/$BUILDER") else { fail fault(503, "try_again", "The builder isn't ready yet.") }
     let .Some(r) = t.newest() else { fail fault(503, "try_again", "The builder isn't ready yet.") }
+    if is_full() { fail fault(409, "capacity_unavailable", DISK_FULL) }
     let s = strength()
     let room = most_memory().saturating_sub(awake())
     let box_ = Box { id: word_of(10), home: "system", status: "", template: BUILDER, image: r.image.clone(), kind: "vm", mount: "/data", cpu: std.num.clamp(s.cpus / 2, 2, 8), memory: std.num.clamp(room, 2, 8), disk: 80, created: now_s(), name: "builder for ${b.name}", boat: .None }
@@ -472,24 +473,38 @@ priv fn one_build(b: Build) -> (u64, str) needs { World } fails { Fault } {
         // Somebody else's commands ran in there, so only this one file is taken, and only if it is a real file.
         let _ = shell("set -e; cd ${sh(to)}; tar --zstd -xS --no-same-owner -f disk.zst disk; [ -f disk ] && [ ! -L disk ] || { echo 'The disk is not a file.' >&2; exit 1; }; chmod 600 disk; mv disk system; rm disk.zst")?
         let image = image_from(facts, std.text.from_utf8_lossy(passwd), disk, if b.ref_.len() > 0 { b.ref_.clone() } else { "" })?
-        // The next build may use the layers that this one made, and nothing else of it: no files, and above all no passwords.
-        let clean = try sweep_up(box1)
-        if clean is .Err(f) { fail silent(f.why) }
-        let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 20 }, 30_000)?
-        let _ = shell("mkdir -p ${sh("${Book.home()}/cache")}")?
-        let copied = try clone_file("${disks_of(box1.id)}/data", "$cache.new")
-        let _ = try answer_to(talk, 'y', [], 20_000)
-        if copied is .Ok(_) { std.sys.Fs.rename("$cache.new", cache) ?? () }
+        // The next build may use the layers that this one made, and nothing else of it: no files, and above all no passwords. An image
+        // from somewhere else has nothing that another build needs.
+        if b.ref_.len() == 0 {
+            let clean = try sweep_up(box1)
+            if clean is .Err(f) { fail silent(f.why) }
+            let _ = answer_to_json(talk, 'z', hut.wire.Hold { seconds: 20 }, 30_000)?
+            let _ = shell("mkdir -p ${sh("${Book.home()}/cache")}")?
+            let copied = try clone_file("${disks_of(box1.id)}/data", "$cache.new")
+            let _ = try answer_to(talk, 'y', [], 20_000)
+            if copied is .Ok(_) { std.sys.Fs.rename("$cache.new", cache) ?? () }
+            // A disk never gets smaller again. When this one is too large, the next build begins without it.
+            if (std.num.parse_u64((shell("du -s -BG ${sh(cache)} | tr -dc '0-9\n' | head -c 6") ?? "0").trim()) ?? 0) > 25 { std.sys.Fs.remove(cache) ?? () }
+        }
         let now = now_s()
         let key = "${b.home}/${b.name}"
         let t1 = find<Template>(TEMPLATES, key) ?? Template { home: b.home.clone(), name: b.name.clone(), created: now, updated: now }
+        // If it was another name for one, it is one of its own now.
+        t1.alias = ""
         let n = last_number(t1) + 1
         t1.revisions.push(Revision { n, image: image.clone(), created: now })
         t1.updated = now
         if b.port > 0 { t1.port = b.port }
         if b.about.len() > 0 { t1.description = b.about.clone() }
         if b.entrypoint.len() > 0 { t1.entrypoint = b.entrypoint.clone() }
+        // Nobody can ask for an older version of a template that is for everybody.
+        let over: Vec<str> = []
+        if b.home == "system" { for i in 0..t1.revisions.len().saturating_sub(2) { if !t1.revisions[i].gone {
+            t1.revisions[i].gone = true
+            over.push(t1.revisions[i].image.disk.clone())
+        } } }
         keep(TEMPLATES, key, t1)
+        for d in over { drop_image(d) }
         (n, image.digest.clone())
     } catch { Silent { why } => {
         std.sys.Fs.remove_tree(to) ?? ()

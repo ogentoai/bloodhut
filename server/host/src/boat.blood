@@ -38,6 +38,10 @@ pub fn oops(f: Fault, id: str) -> Reply {
             if detail.len() == 0 { detail = "{\"retryable\":false}" }
         }
         "invalid_api_key" => code = "unauthorized"
+        "server_restarting" => {
+            code = "service_unavailable"
+            if detail.len() == 0 { detail = "{\"retryable\":true,\"retryAfter\":30}" }
+        }
         "provisioning_failed" => status = 500
         _ => {}
     }

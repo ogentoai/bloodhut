@@ -28,6 +28,22 @@ pub fn room_for(memory: u64, already: u64) needs { Book, std.sys.Fs } fails { Fa
     if now + memory > most { fail fault(409, "instance_limit_reached", "This server runs at most $most GB of memory at once. $now GB are running now, and this would add $memory GB. Stop or sleep another instance first.") }
 }
 
+/// Looks how full the disk of this server is.
+pub fn look_at_space() needs { World } {
+    let w = (shell("df -BG --output=avail,size ${sh(Book.home())} | tail -n 1 | tr -d G") ?? "").trim().split(" ")
+    let n: Vec<u64> = [std.num.parse_u64(x) ?? 0 for x in w if x.len() > 0]
+    if n.len() == 2 { Now.note_space(n[0], n[1]) }
+}
+
+/// The disks of sandboxes only take what is in them. If that were more than there is, all of them would break at once, so nothing new
+/// comes when little is left.
+pub fn is_full() -> bool needs { Now } {
+    let (left, all) = Now.space()
+    all > 0 && left < std.num.min(20, std.num.max(all / 25, 3))
+}
+
+pub const DISK_FULL: str = "The disk of this server is almost full. Delete sandboxes, snapshots or templates that nobody needs any more."
+
 /// An empty disk of this many GB, ready to be used. The first of each size is made, the others are copies.
 pub fn blank(gb: u64, to: str) needs { Book, Os, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Silent } {
     let dir = "${Book.home()}/blanks"
@@ -270,6 +286,7 @@ pub fn rouse(id: str) needs { World } fails { Fault } {
 
 /// Copies both disks while nothing changes on them.
 pub fn copy_disks(b: Box, to: str) needs { World } fails { Silent } {
+    if is_full() { fail silent(DISK_FULL) }
     let at = disks_of(b.id)
     std.sys.Fs.make_dir_all(to) ?? fail silent("There is no room for a copy.")
     let talk = talk_of(Book.home(), b.jail)
@@ -284,6 +301,7 @@ pub fn copy_disks(b: Box, to: str) needs { World } fails { Silent } {
 
 /// Copies a running machine with its memory. It stands still meanwhile.
 pub fn copy_alive(b: Box, to: str) needs { World } fails { Silent } {
+    if is_full() { fail silent(DISK_FULL) }
     let home = Book.home()
     let root = jail_of(home, b.jail)
     let at = disks_of(b.id)

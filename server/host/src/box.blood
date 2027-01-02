@@ -179,6 +179,9 @@ pub shareable service Now {
     /// Adds figures about a sandbox, one for each minute.
     fn measure(id: str, m: Mark)
     fn measured(id: str) -> Vec<Mark>
+    /// How much room is left on the disk of this server, and how much it has, in GB. Somebody looks every few seconds.
+    fn note_space(left: u64, all: u64)
+    fn space() -> (u64, u64)
     /// The ports for SSH that are open now, and if one is.
     fn opened(ports: Vec<u64>)
     fn is_open(port: u64) -> bool
@@ -197,6 +200,8 @@ priv struct Desk {
     inside: Map<str, u64> = Map.new()
     marks: Map<str, Vec<Mark>> = Map.new()
     ports: Vec<u64> = []
+    left: u64 = 0
+    all: u64 = 0
     meant: Map<i32, str> = Map.new()
 }
 
@@ -255,6 +260,13 @@ pub layer Now.Here: Now needs { std.sys.Clock } {
         })
     }
     fn measured(id: str) -> Vec<Mark> { std.sync.Shared.with_mutex(book, { b => b.marks.lookup(id) ?? [] }) }
+    fn note_space(left: u64, all: u64) {
+        std.sync.Shared.with_mutex(book, { mut b =>
+            b.left = left
+            b.all = all
+        })
+    }
+    fn space() -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => (b.left, b.all) }) }
     fn opened(ports: Vec<u64>) { std.sync.Shared.with_mutex(book, { mut b => b.ports = ports.clone() }) }
     fn is_open(port: u64) -> bool { std.sync.Shared.with_mutex(book, { b => b.ports.contains(port) }) }
     fn meant(raw: i32, id: str) { std.sync.Shared.with_mutex(book, { mut b => b.meant.insert(raw, id.clone()) }) }

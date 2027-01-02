@@ -56,6 +56,9 @@ pub fn admin(mut l: Line, a: Ask) -> Reply needs { World } {
                 j.n("cpus", s.cpus)
                 j.n("memory_gb", most_memory())
                 j.n("memory_used_gb", awake())
+                let (left, whole) = Now.space()
+                j.n("disk_gb", whole)
+                j.n("disk_left_gb", left)
                 j.raw("sandboxes", list([show(b) for b in all]))
                 reply(200, j.end())
             }
