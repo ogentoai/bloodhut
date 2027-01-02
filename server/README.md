@@ -1,6 +1,6 @@
 # Bloodhut on a server of your own
 
-One rented server becomes a home for sandboxes. Each sandbox is a virtual machine of its own, and the server speaks the APIs of [Agent37](https://www.agent37.com/docs/agents-api/overview.md) and of [boat.dev](https://docs.boat.dev). What works with one of those works here with another address: their command line tools, their libraries, and your own code.
+One rented server becomes a home for sandboxes. Each sandbox is a virtual machine of its own, and the server speaks the APIs of [Agent37](https://www.agent37.com/docs/agents-api/overview.md) and of [boat.dev](https://docs.boat.dev). What works with one of those works here with another address: their command line tools, their libraries, and your own code. Neither of the two has anything to do with Bloodhut.
 
 > **Nobody outside has reviewed the security of this yet.** The walls around a sandbox are Firecracker's, which Amazon uses for Lambda. What stands in front of them is new. Read [Who can do what](#who-can-do-what) before you let strangers in.
 
@@ -136,7 +136,7 @@ It stays like that with 400 sandboxes on the server that are stopped or asleep. 
 
 ## Build it yourself
 
-`pack.sh FOLDER` makes the kit that the installer puts on a server: the kernel, the tools, the builder and our two programs from their sources, and Firecracker and Caddy as they are published. It wants a Debian or Ubuntu with [Blood](https://github.com/anomalyco/blood) 0.0.28. Give the result to the installer with `--kit FILE`.
+`pack.sh FOLDER` makes the kit that the installer puts on a server: the kernel, the tools, the builder and our two programs from their sources, and Firecracker and Caddy as they are published. It wants a Debian or Ubuntu with [Blood](https://github.com/anomalyco/blood) 0.0.28. Give the result to the installer with `--kit FILE`. If you hand it out, `sources.py FOLDER` gathers the sources that have to go with it.
 
 The tests run against a server. [DESIGN.md](DESIGN.md) says how it works inside.
 

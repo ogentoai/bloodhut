@@ -21,4 +21,4 @@ For the server (`server`), nothing of this is in the repository either. `server/
 
 The images of Agent37's templates are downloaded from ghcr.io/agent37-platform when somebody asks for one. They are MIT, and what is in them has licences of its own.
 
-The kernel, Debian and Node are not in this repository. Whoever hands out a finished disk also has to offer the sources that go with it.
+The kernel, Debian and Node are not in this repository. Whoever hands out a finished disk or kit also has to offer the sources that go with it. For the kit, `server/sources.py` gathers them, and every release has them next to it in `bloodhut-server-sources.tar`.
