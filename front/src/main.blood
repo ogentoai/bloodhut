@@ -1,6 +1,6 @@
 namespace bloodhut
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.3.0"
 
 const HELP: str = "Bloodhut gives agents small Linux machines. They start as a simulated shell, and become real Linux when they have to.
 
@@ -136,7 +136,7 @@ priv fn serve(o: Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std
             say("Preparing the machine that all others are a copy of. This happens once …")
             prepare()?
         }
-        provide { Shells.Crew("$me/bloodhut-quick", 8), Yard.Here } {
+        provide { Shells.Crew("$me/bloodhut-quick", 8), Yard.Here, Hearts.Here } {
             let stop = std.sync.Atomic.new<bool>(false)
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer signals.close() ?? ()
@@ -227,9 +227,12 @@ priv fn keep_warm(most: u64, stop: std.sync.Atomic<bool>) needs { Yard, Where, s
 }
 
 /// Puts huts to sleep that nobody uses, and deletes snapshots that nobody needs.
-priv fn look_after(sleep_after: u64, stop: std.sync.Atomic<bool>) needs { Yard, Where, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+priv fn look_after(sleep_after: u64, stop: std.sync.Atomic<bool>) needs { Yard, Hearts, Where, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let turns: u64 = 0
     while !stop.load(.Relaxed) {
         std.sys.Clock.sleep(std.time.millis(250))
+        turns += 1
+        if turns % 60 == 0 { Hearts.beat() }
         for s in Yard.discarded() { let _ = try linux().forget(s) }
         let now = std.sys.Clock.now() / 1_000_000
         for h in Yard.all() {

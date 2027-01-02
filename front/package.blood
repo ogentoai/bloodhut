@@ -1,7 +1,7 @@
 /// Bloodhut: small Linux machines for agents. A hut starts as a simulated shell, and becomes real Linux when it has to.
 Package {
     name: "bloodhut"
-    version: "0.1.0"
+    version: "0.3.0"
     src: "src"
     entry: "bloodhut.main"
     caps: [.Stdio, .Env, .Fs, .Net, .Process, .Clock, .Scheduler, .Random]
